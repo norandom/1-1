@@ -1672,7 +1672,9 @@ mod tests {
     fn openh264_is_loaded_at_run_time_and_never_compiled_in() {
         let lock_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
         let lock = std::fs::read_to_string(&lock_path)
-            .unwrap_or_else(|e| panic!("read {}: {e}", lock_path.display()));
+            .unwrap_or_else(|e| panic!("read {}: {e}", lock_path.display()))
+            // A Windows checkout may have CRLF line ends.
+            .replace("\r\n", "\n");
         let package = |name: &str| {
             lock.split("[[package]]")
                 .find(|entry| entry.contains(&format!("name = \"{name}\"\n")))

@@ -443,7 +443,10 @@ mod tests {
         fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
             for entry in fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
-                out.push(path.strip_prefix(root).unwrap().display().to_string());
+                // `/` on every OS, so the expected trees read the same on Windows.
+                let relative = path.strip_prefix(root).unwrap();
+                let parts: Vec<_> = relative.iter().map(|part| part.to_string_lossy()).collect();
+                out.push(parts.join("/"));
                 if path.is_dir() {
                     walk(root, &path, out);
                 }
@@ -586,13 +589,10 @@ mod tests {
         assert_eq!(
             tree(dir.path()),
             vec![
-                "openh264".to_string(),
-                "openh264/0.0.0-test".into(),
-                "openh264/0.0.0-test/libopenh264-test.so".into(),
-            ]
-            .into_iter()
-            .map(|p| PathBuf::from(p).display().to_string())
-            .collect::<Vec<_>>(),
+                "openh264",
+                "openh264/0.0.0-test",
+                "openh264/0.0.0-test/libopenh264-test.so",
+            ],
             "no staging residue"
         );
         let json = serde_json::to_value(&status).unwrap();
