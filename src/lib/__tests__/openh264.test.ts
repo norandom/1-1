@@ -16,13 +16,13 @@ beforeEach(() => invokeMock.mockReset());
 // The JSON shapes of the Rust status test (`not_installed_names_the_source_and_size`).
 const notInstalled: OpenH264Status = {
   state: 'notInstalled',
-  release: '2.6.0',
+  release: '2.7.0',
   host: 'ciscobinary.openh264.org',
-  url: 'https://ciscobinary.openh264.org/libopenh264-2.6.0-linux64.8.so.bz2',
-  downloadBytes: 634264,
+  url: 'https://ciscobinary.openh264.org/libopenh264-2.7.0-linux64.8.so.bz2',
+  downloadBytes: 628667,
 };
-const installed: OpenH264Status = { state: 'installed', release: '2.6.0', path: '/data/openh264/2.6.0/lib.so' };
-const mismatch: OpenH264Status = { state: 'mismatch', release: '2.6.0', path: '/data/openh264/2.6.0/lib.so' };
+const installed: OpenH264Status = { state: 'installed', release: '2.7.0', path: '/data/openh264/2.7.0/lib.so' };
+const mismatch: OpenH264Status = { state: 'mismatch', release: '2.7.0', path: '/data/openh264/2.7.0/lib.so' };
 const unavailable: OpenH264Status = { state: 'unavailable' };
 
 describe('H.264 decoder row', () => {
@@ -31,8 +31,8 @@ describe('H.264 decoder row', () => {
       'Checking…',
       'Unavailable on this platform',
       'Not installed',
-      'Installed (OpenH264 2.6.0)',
-      'The file does not match OpenH264 2.6.0 and is not used',
+      'Installed (OpenH264 2.7.0)',
+      'The file does not match OpenH264 2.7.0 and is not used',
     ]);
   });
 
@@ -53,7 +53,7 @@ describe('H.264 decoder row', () => {
     expect(text).toContain('Cisco');
     expect(text).toContain('ciscobinary.openh264.org');
     expect(text).toContain('about 630 KB');
-    expect(text).toContain('OpenH264 2.6.0');
+    expect(text).toContain('OpenH264 2.7.0');
   });
 
   it('rounds sizes for people', () => {

@@ -3,29 +3,26 @@
 //!
 //! Cisco's patent licence covers only Cisco's own binaries fetched from
 //! Cisco by the user's machine, so 1-1 never ships or compiles OpenH264.
-//! `openh264-sys2` 0.8.1 calls loading a library of another version than
-//! its bindings undefined behaviour, so exactly one release is accepted,
+//! `openh264-sys2` calls loading a library of another version than its
+//! bindings undefined behaviour, so exactly one release is accepted,
 //! checked by the SHA-256 of the decompressed library.
 //!
-//! Why 2.6.0 (checked 5 December 2026):
-//! - `openh264-sys2` 0.8.1 `upstream/VERSION` names cisco/openh264 commit
-//!   c2e7c4a3b9bfc767b83631cc9bdfb17bfd2705c6. GitHub's compare
-//!   v2.6.0...c2e7c4a3 shows it four commits after the v2.6.0 tag
-//!   (652bdb77), none under `codec/api`: a decoder fix, a LoongArch file
-//!   and meson's soversion 7 -> 8.
-//! - Its `codec/api/wels/codec_ver.h` says 2.6.0; its
-//!   `tests/reference/reference.txt` names `openh264-2.6.0-win64.dll`; its
-//!   `src/blobs/hashes.txt` lists only 2.6.0 files.
-//! - Cisco's v2.6.0 release lists these files on ciscobinary.openh264.org;
-//!   the Linux libraries carry soname `libopenh264.so.8` (ABI 8).
+//! Why 2.7.0 (checked 5 December 2026):
+//! - `ironrdp-egfx` 0.5.0 depends on `openh264 = "0.9"`; with its
+//!   `openh264-libloading` feature Cargo resolves `openh264` and
+//!   `openh264-sys2` 0.9.10, the newest 0.9 releases.
+//! - `openh264-sys2` 0.9.10 `upstream/VERSION` names cisco/openh264 commit
+//!   1bca62311e447fd9c39fc93de2c4b96cd5ce971c, which is the v2.7.0 tag
+//!   itself (GitHub compare v2.7.0...1bca6231: identical). Its
+//!   `codec/api/wels/codec_ver.h` says 2.7.0 and its
+//!   `tests/reference/reference.txt` names `libopenh264-2.7.0-linux64.8.so`.
+//! - Cisco's v2.7.0 release (22 October 2026) lists these files on
+//!   ciscobinary.openh264.org with a `<file>.signed.sha256.txt` each; the
+//!   Linux libraries carry soname `libopenh264.so.8` (ABI 8).
 //! - Each SHA-256 below was computed from the file served over HTTPS and
-//!   decompressed; Cisco's `<file>.signed.md5.txt` matched every one, and
-//!   so did openh264-rs's `hashes.txt` (master, commit c6d569e1).
-//!
-//! For task 8: 0.8.1's own `hashes.txt` lists the Linux files under wrong
-//! `.7.so` names with one placeholder hash (fixed upstream in c6d569e1),
-//! so its checked `from_blob_path` refuses Cisco's Linux libraries; the
-//! macOS and Windows hashes there equal the ones pinned here.
+//!   decompressed. It equals Cisco's `.signed.sha256.txt` and the entry in
+//!   0.9.10's `src/blobs/hashes-2.7.0.txt`, so its checked `from_blob_path`
+//!   (which also accepts 2.6.0 files; 1-1 does not) loads every one.
 
 use std::future::Future;
 use std::io::{self, Read};
@@ -37,8 +34,8 @@ use sha2::{Digest, Sha256};
 
 use crate::store::atomic_write::write_atomic;
 
-/// The release whose API matches `openh264-sys2` 0.8.1.
-pub const RELEASE: &str = "2.6.0";
+/// The release `openh264-sys2` 0.9.10's bindings are generated from.
+pub const RELEASE: &str = "2.7.0";
 /// Cisco's download host; the confirmation names it.
 pub const HOST: &str = "ciscobinary.openh264.org";
 
@@ -62,52 +59,61 @@ pub struct CiscoBinary {
 }
 
 // SHA-256 of the .bz2 files as served on 5 December 2026, for anyone
-// re-checking; not enforced, since Cisco re-uploads (Last-Modified is
-// October 2026 for a February 2025 release) and only the library matters:
-// linux64     27ab53323c110b76214c1c72222f459d17febbcd1e252136cadc292b0308d75b
-// linux-arm64 a78aea7970150f46bcd3bb7994c9e6dd90bd7a9ea785920f5a73f6964e3fcda7
-// win64       dab5f2a872777f9a58b69bfa9fbcf20d9f82f2d6ec91383fd70bff49bd34ac9f
-// mac-arm64   6db362ee5abdab572311aeadb96d3f44b0617d9a4a4b9f4db4cb5ac4d968da71
-// mac-x64     38b2ed6d1d45b6a3e408c734173f2d67ab44a10d0e154ff3489b89877cd60e7e
+// re-checking; not enforced, since Cisco may recompress on re-upload and
+// only the library matters:
+// linux64     44ad0dd2c5af2bac84d26f89f2eb4e268708b8739323d15d33837f7221ce4980
+// linux-arm64 74c7a1d02003d80daf2b4bc7bbb02f73e5548debd4c158b495e1f83d80ebd136
+// win64       7073fda55e904ac515f787d9728c4bcf9965ec7c91c9f84eae3f260ef9b9b37c
+// win-arm64   ec1b54b99089654cc58e0065ca6c65fc2f422f7956e2aec802c271704fa10e36
+// mac-arm64   c9f2338359093a3e0628e01717be373c6948994a6070a706d303f052013e2b5f
+// mac-x64     ad0da308841f532c14eaf6aee7c2284761862c834561ad2b7af1bfaae13b9130
 
 pub const LINUX_X86_64: CiscoBinary = CiscoBinary {
     release: RELEASE,
-    file_name: "libopenh264-2.6.0-linux64.8.so",
-    url: "https://ciscobinary.openh264.org/libopenh264-2.6.0-linux64.8.so.bz2",
-    download_bytes: 634_264,
-    sha256: "2f0cde7c6a6abcf5cae76942894ea42897fa677bce4ed6c91a24dd1b041d5f04",
+    file_name: "libopenh264-2.7.0-linux64.8.so",
+    url: "https://ciscobinary.openh264.org/libopenh264-2.7.0-linux64.8.so.bz2",
+    download_bytes: 628_667,
+    sha256: "1522f873a482923c5ec018a4415e1866898197528828c50f90fd300c94620df3",
 };
 
 pub const LINUX_AARCH64: CiscoBinary = CiscoBinary {
     release: RELEASE,
-    file_name: "libopenh264-2.6.0-linux-arm64.8.so",
-    url: "https://ciscobinary.openh264.org/libopenh264-2.6.0-linux-arm64.8.so.bz2",
-    download_bytes: 619_371,
-    sha256: "12e7b33623667cdab0e575170c147b1b36eadb77d0d2aa7ceb5afd3e58902140",
+    file_name: "libopenh264-2.7.0-linux-arm64.8.so",
+    url: "https://ciscobinary.openh264.org/libopenh264-2.7.0-linux-arm64.8.so.bz2",
+    download_bytes: 629_040,
+    sha256: "9ac664b0154fd0868491c2a904397b8a05779874c0603b8b1f16ad15de1ffd82",
 };
 
 pub const WINDOWS_X86_64: CiscoBinary = CiscoBinary {
     release: RELEASE,
-    file_name: "openh264-2.6.0-win64.dll",
-    url: "https://ciscobinary.openh264.org/openh264-2.6.0-win64.dll.bz2",
-    download_bytes: 452_053,
-    sha256: "2076cb5675ec6c1a4c70e7a2a322552f547b6eeed649d6dfcd9e02a543b24691",
+    file_name: "openh264-2.7.0-win64.dll",
+    url: "https://ciscobinary.openh264.org/openh264-2.7.0-win64.dll.bz2",
+    download_bytes: 456_237,
+    sha256: "0ef5e7f3b38753b15c13afa0418d4d7805fa228e6adfd3e425bbf758cff1c288",
+};
+
+pub const WINDOWS_AARCH64: CiscoBinary = CiscoBinary {
+    release: RELEASE,
+    file_name: "openh264-2.7.0-win-arm64.dll",
+    url: "https://ciscobinary.openh264.org/openh264-2.7.0-win-arm64.dll.bz2",
+    download_bytes: 366_313,
+    sha256: "2f8f11a40d1450fd5c7afc1c5e38b9f6ba6c95c47582845b16c0bfe154ed75a4",
 };
 
 pub const MACOS_AARCH64: CiscoBinary = CiscoBinary {
     release: RELEASE,
-    file_name: "libopenh264-2.6.0-mac-arm64.dylib",
-    url: "https://ciscobinary.openh264.org/libopenh264-2.6.0-mac-arm64.dylib.bz2",
-    download_bytes: 482_124,
-    sha256: "052e98bfcf7a9167d22f3bbb3f5988ef79065591f36af8b52924b22b13624551",
+    file_name: "libopenh264-2.7.0-mac-arm64.dylib",
+    url: "https://ciscobinary.openh264.org/libopenh264-2.7.0-mac-arm64.dylib.bz2",
+    download_bytes: 467_536,
+    sha256: "2e1ae3cd10c08328ca03a1f304fd2a1a2a7e5658c6d5a8582101a963f7995ef0",
 };
 
 pub const MACOS_X86_64: CiscoBinary = CiscoBinary {
     release: RELEASE,
-    file_name: "libopenh264-2.6.0-mac-x64.dylib",
-    url: "https://ciscobinary.openh264.org/libopenh264-2.6.0-mac-x64.dylib.bz2",
-    download_bytes: 529_614,
-    sha256: "e3dc8bc01fe69363f61fd3c02fd27798537a585eadd38cd808f303d1ee505a19",
+    file_name: "libopenh264-2.7.0-mac-x64.dylib",
+    url: "https://ciscobinary.openh264.org/libopenh264-2.7.0-mac-x64.dylib.bz2",
+    download_bytes: 545_598,
+    sha256: "31d38bcbe9348e9b44ca38dd08fa1e2af79ffce6521276449ef05e3cd39136f4",
 };
 
 /// The pinned library for an OS and architecture as Rust names them
@@ -117,6 +123,7 @@ pub fn for_target(os: &str, arch: &str) -> Option<&'static CiscoBinary> {
         ("linux", "x86_64") => Some(&LINUX_X86_64),
         ("linux", "aarch64") => Some(&LINUX_AARCH64),
         ("windows", "x86_64") => Some(&WINDOWS_X86_64),
+        ("windows", "aarch64") => Some(&WINDOWS_AARCH64),
         ("macos", "aarch64") => Some(&MACOS_AARCH64),
         ("macos", "x86_64") => Some(&MACOS_X86_64),
         _ => None,
@@ -370,10 +377,11 @@ mod tests {
     use std::io::Write;
     use std::sync::Mutex;
 
-    const ALL: [&CiscoBinary; 5] = [
+    const ALL: [&CiscoBinary; 6] = [
         &LINUX_X86_64,
         &LINUX_AARCH64,
         &WINDOWS_X86_64,
+        &WINDOWS_AARCH64,
         &MACOS_AARCH64,
         &MACOS_X86_64,
     ];
@@ -448,11 +456,12 @@ mod tests {
     }
 
     #[test]
-    fn pins_the_five_targets_to_cisco_https_urls_and_sha256() {
+    fn pins_six_targets_to_cisco_https_urls_and_sha256() {
         let targets = [
             ("linux", "x86_64"),
             ("linux", "aarch64"),
             ("windows", "x86_64"),
+            ("windows", "aarch64"),
             ("macos", "aarch64"),
             ("macos", "x86_64"),
         ];
@@ -481,7 +490,6 @@ mod tests {
     #[test]
     fn other_targets_have_no_cisco_binary() {
         for (os, arch) in [
-            ("windows", "aarch64"),
             ("windows", "x86"),
             ("linux", "arm"),
             ("freebsd", "x86_64"),
@@ -520,8 +528,8 @@ mod tests {
             Some(
                 dir.path()
                     .join("openh264")
-                    .join("2.6.0")
-                    .join("openh264-2.6.0-win64.dll")
+                    .join("2.7.0")
+                    .join("openh264-2.7.0-win64.dll")
             )
         );
     }
@@ -535,20 +543,20 @@ mod tests {
         assert_eq!(
             status,
             Status::NotInstalled {
-                release: "2.6.0",
+                release: "2.7.0",
                 host: "ciscobinary.openh264.org",
                 url: LINUX_X86_64.url,
-                download_bytes: 634_264,
+                download_bytes: 628_667,
             }
         );
         assert_eq!(
             serde_json::to_value(&status).unwrap(),
             serde_json::json!({
                 "state": "notInstalled",
-                "release": "2.6.0",
+                "release": "2.7.0",
                 "host": "ciscobinary.openh264.org",
-                "url": "https://ciscobinary.openh264.org/libopenh264-2.6.0-linux64.8.so.bz2",
-                "downloadBytes": 634264,
+                "url": "https://ciscobinary.openh264.org/libopenh264-2.7.0-linux64.8.so.bz2",
+                "downloadBytes": 628667,
             })
         );
         assert_eq!(
