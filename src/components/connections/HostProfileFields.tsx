@@ -1,6 +1,6 @@
 import type { HostProfile } from '../../types';
 import { IDLE_PREVIEW_HELP, IDLE_PREVIEW_LABEL } from '../../lib/idle-preview';
-import { TRANSFER_PACE_HELP, TRANSFER_PACE_OPTIONS, SCALE_PERCENT_OPTIONS, SCALING_HELP, SCALING_OPTIONS, CLIPBOARD_OPTIONS, CLIPBOARD_HELP, COLOR_DEPTH_HELP, COLOR_DEPTH_OPTIONS, COMPRESSION_HELP, COMPRESSION_OPTIONS, GRAPHICS_HELP, GRAPHICS_OPTIONS, COMPOSITION_HELP, EXPERIENCE_HELP, NETWORK_HELP, NETWORK_OPTIONS, PRESETS, VISUAL_OPTIONS, experiencePreset, presetName, type ExperiencePreset } from '../../lib/host-experience';
+import { TRANSFER_PACE_HELP, TRANSFER_PACE_OPTIONS, SCALE_PERCENT_OPTIONS, SCALING_HELP, SCALING_OPTIONS, CLIPBOARD_OPTIONS, CLIPBOARD_HELP, COLOR_DEPTH_HELP, COLOR_DEPTH_OPTIONS, COMPRESSION_HELP, COMPRESSION_OPTIONS, GRAPHICS_HELP, GRAPHICS_OPTIONS, KEYS_HELP, KEYS_OPTIONS, COMPOSITION_HELP, EXPERIENCE_HELP, NETWORK_HELP, NETWORK_OPTIONS, PRESETS, VISUAL_OPTIONS, experiencePreset, presetName, type ExperiencePreset } from '../../lib/host-experience';
 import { Switch } from '@/components/ui/switch';
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
@@ -123,8 +123,6 @@ export function HostProfileFields({ profile, fontSmoothing, onChange }: Props) {
 
 const SECURITY_HELP = 'Automatic encrypts with TLS and signs in with NLA where the host offers it. Legacy is for hosts that refuse both: RC4 encryption that is easy to break and no check that the host is the right one, so someone on the network path could read the session and the password. Use it only on a network you trust; shared folders stay off.';
 
-const KEYS_HELP = 'Automatic sends typed characters as characters, so they match your layout whatever the remote uses; shortcuts and named keys go as keys. Physical keys sends every key by its position, as older versions did; use it for servers that ignore character input.';
-
 /** Spec rdp-keyboard-layout, task 1.3. */
 function KeyboardFields({ profile, onChange }: { profile: HostProfile; onChange: (profile: HostProfile) => void }) {
   const [layouts, setLayouts] = useState<KeyboardLayout[]>([]);
@@ -149,8 +147,7 @@ function KeyboardFields({ profile, onChange }: { profile: HostProfile; onChange:
     </p>
     <label className="flex items-center justify-between gap-3 text-sm">Keys
       <select className={selectClass} aria-describedby="keyboard-keys-help" value={profile.keyboardKeys} onChange={(e) => onChange({ ...profile, keyboardKeys: e.target.value as HostProfile['keyboardKeys'] })}>
-        <option value="automatic">Automatic</option>
-        <option value="physical">Physical keys</option>
+        {KEYS_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </select>
     </label>
     <p id="keyboard-keys-help" className="text-xs text-muted-foreground">{KEYS_HELP}</p>

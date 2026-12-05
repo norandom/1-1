@@ -43,6 +43,9 @@ export const GRAPHICS_OPTIONS: readonly [HostProfile['graphics'], string][] = [
   ['remotefx', 'RemoteFX (no graphics pipeline)'],
 ];
 export const GRAPHICS_HELP = 'Automatic keeps text sharp with ClearCodec and is how 1-1 has always connected. The H.264 choices need Cisco\'s OpenH264 decoder, which you download in the app settings; without it 1-1 offers no H.264 and says so in the session details. RemoteFX turns the graphics pipeline off and is lossy. Reconnect to apply.';
+export const KEYS_OPTIONS: readonly [HostProfile['keyboardKeys'], string][] = [['automatic', 'Automatic'], ['physical', 'Physical keys']];
+export const KEYS_HELP = 'Automatic sends typed characters as characters, so they match your layout whatever the remote uses; shortcuts and named keys go as keys. Physical keys sends every key by its position, as older versions did; use it for servers that ignore character input.';
+export const KEYS_FORCED_HELP = 'This server takes no character input, so every key goes as a physical key.';
 export const COLOR_DEPTH_HELP = 'Requests color depth for standard bitmap updates. The graphics pipeline uses its own formats; the server may override this request. Reconnect to apply.';
 export const COMPRESSION_HELP = 'Requests RDP bulk compression, independently of graphics codecs. Off does not disable bitmap or graphics compression. Reconnect to apply.';
 export type ExperiencePreset = 'low' | 'balanced' | 'quality';

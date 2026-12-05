@@ -6,7 +6,7 @@ import { resumeDisplay } from '../../lib/tauri';
 import { useConnectionStore } from '../../stores/connectionStore';
 import { selectIsWriteBlocked, useLibraryStore } from '../../stores/libraryStore';
 import { normalizeHostProfile } from '../../lib/host-profile';
-import { SCALE_PERCENT_OPTIONS, SCALING_HELP, SCALING_OPTIONS, CLIPBOARD_OPTIONS, CLIPBOARD_HELP, COLOR_DEPTH_HELP, COLOR_DEPTH_OPTIONS, COMPRESSION_HELP, COMPRESSION_OPTIONS, COMPOSITION_HELP, EXPERIENCE_HELP, NETWORK_HELP, NETWORK_OPTIONS, PRESETS, VISUAL_OPTIONS, experiencePreset } from '../../lib/host-experience';
+import { SCALE_PERCENT_OPTIONS, SCALING_HELP, SCALING_OPTIONS, CLIPBOARD_OPTIONS, CLIPBOARD_HELP, COLOR_DEPTH_HELP, COLOR_DEPTH_OPTIONS, COMPRESSION_HELP, COMPRESSION_OPTIONS, KEYS_FORCED_HELP, KEYS_HELP, KEYS_OPTIONS, COMPOSITION_HELP, EXPERIENCE_HELP, NETWORK_HELP, NETWORK_OPTIONS, PRESETS, VISUAL_OPTIONS, experiencePreset } from '../../lib/host-experience';
 import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubTrigger, DropdownMenuSubContent, DropdownMenuPortal, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuCheckboxItem, DropdownMenuItem } from '@/components/ui/dropdown-menu';
 
@@ -116,6 +116,20 @@ export function SessionOptionsMenu({ connection, session }: { connection: Connec
             <p className="px-2 py-1 text-xs text-muted-foreground">{IDLE_PREVIEW_HELP}</p>
             {session?.status === 'connected' && session.idlePreviewState === 'unsupported' &&
               <p className="px-2 py-1 text-xs text-muted-foreground">This host does not support pausing display updates.</p>}
+          </DropdownMenuSubContent>
+          </DropdownMenuPortal>
+        </DropdownMenuSub>
+        <DropdownMenuSub>
+          <DropdownMenuSubTrigger>Keyboard</DropdownMenuSubTrigger>
+          <DropdownMenuPortal>
+          <DropdownMenuSubContent className="w-80" data-local-input onEscapeKeyDown={(event) => event.stopPropagation()}>
+            <DropdownMenuLabel>Keys</DropdownMenuLabel>
+            <DropdownMenuRadioGroup value={profile.keyboardKeys} onValueChange={(keyboardKeys) => void save({ hostProfile: { keyboardKeys: keyboardKeys as HostProfile['keyboardKeys'] } })}>
+              {KEYS_OPTIONS.map(([key, label]) => <DropdownMenuRadioItem key={key} value={key} disabled={disabled} onSelect={(e) => e.preventDefault()}>{label}</DropdownMenuRadioItem>)}
+            </DropdownMenuRadioGroup>
+            <p className="px-2 py-2 text-xs text-muted-foreground">{KEYS_HELP} Applies at once.</p>
+            {session?.status === 'connected' && session.charactersUnsupported === true &&
+              <p className="px-2 py-1 text-xs text-muted-foreground">{KEYS_FORCED_HELP}</p>}
           </DropdownMenuSubContent>
           </DropdownMenuPortal>
         </DropdownMenuSub>
