@@ -127,3 +127,73 @@ it('captures remote paste, releases held modifiers, suppresses keyup and leaves 
   target.tagName = 'INPUT'; target.dispatchEvent(new Key('keydown')); expect(paste).toHaveBeenCalledTimes(1);
   stopClipboard(); stopKeys(); vi.unstubAllGlobals();
 });
+
+it('entering the session announces the local clipboard quietly and never sends back what came from the remote', async () => {
+  let local: string | { png: string } = 'local text';
+  const publish = vi.fn(async () => {}); const state = vi.fn(); const paste = vi.fn(async () => {});
+  const controller = createClipboardController({ direction: 'bidirectional', read: async () => local, write: async (payload) => { local = payload; }, publish, request: async () => {}, paste, state });
+  await controller.toRemote(false, true);
+  expect(publish.mock.calls).toEqual([['local text']]);
+  expect(state).not.toHaveBeenCalled();
+  // Unchanged: nothing is sent again.
+  await controller.toRemote(false, true);
+  expect(publish).toHaveBeenCalledTimes(1);
+  // A remote copy lands locally (with Windows line ends); entering again keeps the remote's own formats.
+  await controller.receive('remote\r\ntext');
+  local = 'remote\ntext';
+  await controller.toRemote(false, true);
+  expect(publish).toHaveBeenCalledTimes(1);
+  // A new local copy is announced; Ctrl+V always publishes and pastes.
+  local = 'copied locally';
+  await controller.toRemote(false, true);
+  await controller.toRemote(true);
+  expect(publish.mock.calls.slice(1)).toEqual([['copied locally'], ['copied locally']]);
+  expect(paste).toHaveBeenCalledTimes(1);
+});
+
+it('a quiet announcement keeps failures out of the status bar and a paste right after it still pastes', async () => {
+  const state = vi.fn();
+  const failing = createClipboardController({ direction: 'bidirectional', read: async () => { throw new Error('empty clipboard'); }, write: async () => {}, publish: async () => {}, request: async () => {}, paste: async () => {}, state });
+  await failing.toRemote(false, true);
+  expect(state).not.toHaveBeenCalled();
+  const off = createClipboardController({ direction: 'remoteToLocal', read: async () => 'x', write: async () => {}, publish: async () => {}, request: async () => {}, paste: async () => {}, state });
+  await off.toRemote(false, true);
+  expect(state).not.toHaveBeenCalled();
+
+  let accept!: () => void;
+  const publish = vi.fn(() => new Promise<void>((resolve) => { accept = resolve; }));
+  const paste = vi.fn(async () => {});
+  const controller = createClipboardController({ direction: 'bidirectional', read: async () => 'text', write: async () => {}, publish, request: async () => {}, paste, state: vi.fn() });
+  const announcing = controller.toRemote(false, true);
+  const pasting = controller.toRemote(true);
+  await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1));
+  accept(); await announcing;
+  await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(2));
+  accept(); await pasting;
+  expect(paste).toHaveBeenCalledTimes(1);
+});
+
+it('focus entering the session canvas, or the window with it focused, announces the clipboard quietly', () => {
+  const target = Object.assign(new EventTarget(), { tagName: 'WINDOW' });
+  const canvas = Object.assign(new EventTarget(), { tagName: 'CANVAS' });
+  const field = Object.assign(new EventTarget(), { tagName: 'INPUT' });
+  const documentTarget = Object.assign(new EventTarget(), { activeElement: canvas as unknown });
+  const toRemote = vi.fn(async () => {});
+  const focusIn = (on: EventTarget) => { const event = new Event('focusin'); Object.defineProperty(event, 'target', { value: on }); documentTarget.dispatchEvent(event); };
+  const stop = subscribeClipboardInput(target as unknown as Window, documentTarget as unknown as Document, 'bidirectional', () => true, { toRemote });
+  focusIn(canvas);
+  expect(toRemote).toHaveBeenLastCalledWith(false, true);
+  focusIn(field);
+  target.dispatchEvent(new Event('focus'));
+  expect(toRemote).toHaveBeenCalledTimes(2);
+  documentTarget.activeElement = field;
+  target.dispatchEvent(new Event('focus'));
+  expect(toRemote).toHaveBeenCalledTimes(2);
+  stop();
+  focusIn(canvas);
+  expect(toRemote).toHaveBeenCalledTimes(2);
+  const receiving = subscribeClipboardInput(target as unknown as Window, documentTarget as unknown as Document, 'remoteToLocal', () => true, { toRemote });
+  documentTarget.activeElement = canvas; focusIn(canvas);
+  expect(toRemote).toHaveBeenCalledTimes(2);
+  receiving();
+});

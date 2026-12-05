@@ -31,23 +31,47 @@ export function createClipboardController(deps: Dependencies) {
       return await Promise.race([work, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Clipboard operation timed out. Retry resync; reconnect if the remote channel remains unresponsive.')), 10000); })]);
     } finally { clearTimeout(timer); }
   }
+  // The announcement on entering the session, so a paste right after it can wait for it.
+  let quietRun: Promise<void> | null = null;
+  // What both sides last held, so entering the session does not send back
+  // what just came from the remote (that would drop its richer formats).
+  let lastSynced: string | undefined;
+  const key = (payload: ClipboardPayload) => typeof payload === 'string' ? `text:${payload.replace(/\r\n/g, '\n')}` : `png:${payload.png}`;
   return {
-    async toRemote(paste = false) {
-      if (disposed || busy) return;
-      if (!sendsClipboard(deps.direction)) { report('error', 'Sending clipboard is disabled for this session.'); return; }
+    /**
+     * Announce the local clipboard to the remote. `paste` also pastes there
+     * (Ctrl+V in the session). `quiet` is the announcement on entering the
+     * session: no status messages, and nothing sent when the remote already
+     * holds the same content.
+     */
+    async toRemote(paste = false, quiet = false) {
+      if (disposed) return;
+      if (busy) {
+        if (quiet || !quietRun) return;
+        await quietRun;
+        if (disposed || busy) return;
+      }
+      const say = (kind: ClipboardState['kind'], message: string) => { if (!quiet) report(kind, message); };
+      if (!sendsClipboard(deps.direction)) { say('error', 'Sending clipboard is disabled for this session.'); return; }
       busy = true; sending = true; const current = ++revision;
-      report('busy', 'Reading local clipboard…');
-      try {
-        const text = await bounded(deps.read());
-        if (disposed || current !== revision) return;
-        validateClipboardPayload(text);
-        report('busy', 'Waiting for remote clipboard acknowledgement…');
-        await bounded(deps.publish(text));
-        if (disposed || current !== revision) return;
-        report('accepted', 'Remote accepted clipboard formats.');
-        if (paste) await deps.paste();
-      } catch (error) { if (current === revision) report('error', error instanceof Error ? error.message : typeof error === 'string' ? error : 'Clipboard transfer failed. Retry resync.'); }
-      finally { if (current === revision) { busy = false; sending = false; } }
+      const run = (async () => {
+        say('busy', 'Reading local clipboard…');
+        try {
+          const text = await bounded(deps.read());
+          if (disposed || current !== revision) return;
+          validateClipboardPayload(text);
+          if (quiet && lastSynced === key(text)) return;
+          say('busy', 'Waiting for remote clipboard acknowledgement…');
+          await bounded(deps.publish(text));
+          if (disposed || current !== revision) return;
+          lastSynced = key(text);
+          say('accepted', 'Remote accepted clipboard formats.');
+          if (paste) await deps.paste();
+        } catch (error) { if (current === revision) say('error', error instanceof Error ? error.message : typeof error === 'string' ? error : 'Clipboard transfer failed. Retry resync.'); }
+        finally { if (current === revision) { busy = false; sending = false; } }
+      })();
+      if (quiet) quietRun = run;
+      try { await run; } finally { if (quietRun === run) quietRun = null; }
     },
     async fromRemote() {
       if (disposed || busy) return;
@@ -70,7 +94,7 @@ export function createClipboardController(deps: Dependencies) {
         const write = writeTail.then(async () => { if (!disposed && current === revision) await deps.write(text); });
         writeTail = write.catch(() => {});
         await bounded(write);
-        if (!disposed && current === revision) { report('copied', 'Remote content copied to local clipboard.'); received?.(); }
+        if (!disposed && current === revision) { lastSynced = key(text); report('copied', 'Remote content copied to local clipboard.'); received?.(); }
       } catch { if (current === revision) { receiveFailed?.(); report('error', 'Cannot write the local clipboard. Retry resync from remote.'); } }
     },
     fail(message: string) { report('error', message); },
