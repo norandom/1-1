@@ -147,7 +147,9 @@ Most of my work in this fork went into ClearCodec. I made it the preferred codec
 - Compression and codec choices tuned for slow links, with receive/send rates and totals in the performance HUD
 - Client-issued bandwidth-saver pause: stop display updates from the session, and hosts that ignore the pause are reported within seconds. Typing or moving the mouse keeps the pause for five more seconds, so waking the display does not fight your input
 - Per-host idle preview (Windows preview build): after five idle minutes a busy unattended desktop refreshes about once a minute while a quiet editor stays live; returning to the tab or sending input restores live updates
-- ClearCodec is the preferred codec, and H.264/AVC is never advertised or decoded. H.264 smears small text, which is fine for video and bad for code; ClearCodec keeps terminal text crisp while still compressing well on slow links
+- ClearCodec is the preferred codec: the per-host Graphics setting defaults to Automatic, which offers no H.264. H.264 smears small text, which is fine for video and bad for code; ClearCodec keeps terminal text crisp while still compressing well on slow links
+- H.264 is opt-in per host: AVC444 for mixed text and motion, AVC420 for video on slow links. On Linux it is decoded with VA-API through GStreamer when that is installed; otherwise with Cisco's OpenH264, which 1-1 downloads only when you ask in Settings, Display (OpenH264 Video Codec provided by Cisco Systems, Inc.; the licence notices ship with the app). Without a decoder the session falls back to Automatic and the performance HUD says why
+- RemoteFX as a third per-host choice: it connects without the graphics pipeline and is lossy
 - Per-host bulk compression (off, RDP4, RDP5, RDP6, RDP6.1) on top of the graphics codec, and per-host color depth (15/16/24/32 bpp) to trade fidelity for bytes; both apply on reconnect
 
 **Interface**

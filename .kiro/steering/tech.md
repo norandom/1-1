@@ -48,7 +48,8 @@ Rust 1.94+ via rustup; Node/package-manager versions follow repository preflight
 
 ## Key Technical Decisions
 
-- **IronRDP as the only RDP stack** — no custom protocol code; non-AVC codecs with standard bitmap fallback. H.264/AVC transport was removed. CodecPolicy owns advertisement and unsupported-codec behavior; experience preferences must not alter it.
+- **IronRDP as the only RDP stack** — no custom protocol code. CodecPolicy owns advertisement and unsupported-codec behavior from the per-host Graphics choice: Automatic (default; ClearCodec/planar/RFX Progressive, H.264 off), AVC420, AVC444, or RemoteFX without the graphics pipeline. Other experience preferences must not alter it.
+- **H.264 decoders load at run time, never compiled in** — VA-API through GStreamer on Linux (feature `vaapi`, GStreamer only recommended by the `.deb`), else Cisco's OpenH264 2.7.0, downloaded only on request and checksum-pinned (its notice ships in `src-tauri/licenses/`). Without a ready decoder the connection falls back to Automatic and the HUD says why.
 - **Actor-per-session** — no shared mutex contention; `SessionHandle` + mpsc commands; drop handle = kill task.
 - **Dual frame paths** — GPU surface renders behind the webview (dormant display path), IPC packets render on webview canvas (visible path); keep both fed until GPU path is promoted.
 - **Local-first persistence** — pretty-printed JSON (`connections.json`, `settings.json`); secrets only in OS keychain.

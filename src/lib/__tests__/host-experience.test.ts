@@ -22,7 +22,7 @@ it('offers the graphics choice with help that says which values need the decoder
   for (const value of ['automatic', 'avc420', 'avc444', 'remotefx']) expect(html).toContain(`value="${value}"`);
   expect(html).toMatch(/<option value="avc420" selected="">/);
   expect(html).toContain('aria-describedby="graphics-help"');
-  for (const words of ['ClearCodec', 'OpenH264', 'app settings', 'lossy']) expect(html).toContain(words);
+  for (const words of ['ClearCodec', 'GStreamer', 'OpenH264', 'app settings', 'lossy']) expect(html).toContain(words);
   expect({ ...DEFAULT_HOST_PROFILE, graphics: 'remotefx' as const, ...experiencePreset('low').hostProfile }.graphics).toBe('remotefx');
 });
 

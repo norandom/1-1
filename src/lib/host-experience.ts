@@ -42,7 +42,7 @@ export const GRAPHICS_OPTIONS: readonly [HostProfile['graphics'], string][] = [
   ['automatic', 'Automatic (default)'], ['avc420', 'H.264 AVC420'], ['avc444', 'H.264 AVC444'],
   ['remotefx', 'RemoteFX (no graphics pipeline)'],
 ];
-export const GRAPHICS_HELP = 'Automatic keeps text sharp with ClearCodec and is how 1-1 has always connected. The H.264 choices need Cisco\'s OpenH264 decoder, which you download in the app settings; without it 1-1 offers no H.264 and says so in the session details. RemoteFX turns the graphics pipeline off and is lossy. Reconnect to apply.';
+export const GRAPHICS_HELP = 'Automatic keeps text sharp with ClearCodec and is how 1-1 has always connected. The H.264 choices need a decoder: on Linux 1-1 uses VA-API through GStreamer when it is installed, otherwise Cisco\'s OpenH264, which you download in the app settings. Without one, 1-1 offers no H.264 and says so in the session details. RemoteFX turns the graphics pipeline off and is lossy. Reconnect to apply.';
 /** One row of the Graphics guide: scores from 1 to 3 and what the value suits. */
 export interface GraphicsGuideRow { value: HostProfile['graphics']; text: 1 | 2 | 3; motion: 1 | 2 | 3; bandwidth: 1 | 2 | 3; goodFor: string }
 /**

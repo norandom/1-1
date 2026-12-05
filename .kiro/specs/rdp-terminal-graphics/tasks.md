@@ -50,6 +50,7 @@ Amendment of 5 December 2026, approved by the maintainer the same day:
   - Pull request to IronRDP for `decode_avc420` with a test against the full conversion and the measurement; adopt with the next `ironrdp-egfx` release, no fork.
   - _Requirements: 7.1, 7.2_
 - [ ] 12. Measure and document
+  - 5 December 2026: documentation updated and measurement prepared (`measurements.md`, the per-connection log line `Session <id> graphics <choice> decoder <name>: received … bytes, sent … bytes over … s …`); results pending the maintainer's runs on the lamco and Windows hosts.
   - Bytes, CPU and a small-text screenshot per value on the lamco and Windows hosts into `measurements.md`; then update steering (`tech.md`, `product.md`), README and ARCHITECTURE.
   - _Depends: 8, 9_
   - _Requirements: 9.1, 9.2_
