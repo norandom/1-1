@@ -1546,6 +1546,11 @@ impl SessionActor {
                             return DisconnectReason::ConnectionLost;
                         }
                     };
+                    // Spec rdp-terminal-graphics 4.7: fast-path encodings (RemoteFX
+                    // surface bits without the graphics pipeline) in the details.
+                    for codec in &desktop.codecs {
+                        codec_policy.note_fast_path_codec(*codec);
+                    }
 
                     // Task 9.3 (Req 9.6/9.7): terminal codec/decode error
                     // check. The EGFX handler (inside the stage's graphics
@@ -8407,6 +8412,82 @@ mod tests {
                 graphics.h264_not_offered.as_deref(),
                 Some("decoder not installed — download it in Settings")
             );
+            disconnect_and_wait(&egfx).await;
+        }
+
+        // Spec rdp-terminal-graphics task 9 (requirements 4.4, 4.7): a host
+        // set to RemoteFX has no graphics pipeline; a RemoteFX frame in
+        // fast-path surface bits, fragmented as a full screen is, reaches the
+        // canvas, and the details name RemoteFX on the fast-path channel.
+        #[tokio::test(start_paused = true)]
+        async fn remotefx_surface_bits_without_the_pipeline_reach_the_canvas_and_the_details() {
+            use crate::rdp::h264::connection::graphics_in_force;
+            use crate::store::connections::GraphicsChoice;
+            use ironrdp_pdu::fast_path::{
+                EncryptionFlags, FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode,
+            };
+            let manager = SessionManager::new();
+            let frame = desktop_updates::surface_frame(
+                3,
+                W,
+                H,
+                &desktop_updates::remotefx_gray_tile_message(W, H),
+            );
+            let (first, rest) = frame.split_at(frame.len() / 3);
+            let (next, last) = rest.split_at(rest.len() / 2);
+            let server_frames = [
+                (Fragmentation::First, first),
+                (Fragmentation::Next, next),
+                (Fragmentation::Last, last),
+            ]
+            .into_iter()
+            .map(|(fragmentation, data)| {
+                let body = encode_vec(&FastPathUpdatePdu {
+                    fragmentation,
+                    update_code: UpdateCode::SurfaceCommands,
+                    compression_flags: None,
+                    compression_type: None,
+                    data,
+                })
+                .unwrap();
+                let mut wire =
+                    encode_vec(&FastPathHeader::new(EncryptionFlags::empty(), body.len())).unwrap();
+                wire.extend(body);
+                wire
+            })
+            .collect();
+            let egfx = create_egfx_session_on(
+                &manager,
+                "remotefx-fast-path",
+                server_frames,
+                SharedFrame::new(u32::from(W), u32::from(H)),
+                true,
+                false,
+                graphics_in_force(GraphicsChoice::RemoteFx, || {
+                    unreachable!("RemoteFX asks for no decoder")
+                }),
+            )
+            .await;
+
+            wait_for_packets(&egfx, |n| n >= 1).await;
+            let pixels = parse_packet(&egfx.packets.lock().unwrap()[0]).pixels;
+            let (pixels, _) = pixels.as_chunks::<4>();
+            let gray = pixels[0];
+            assert!(
+                pixels.iter().all(|p| *p == gray)
+                    && gray[0] == gray[1]
+                    && gray[1] == gray[2]
+                    && gray[3] == 255
+                    && (100..=156).contains(&gray[0]),
+                "one mid-gray tile reaches the canvas: {gray:?}"
+            );
+            let graphics = graphics_with_codecs(&manager, &egfx).await;
+            assert_eq!(graphics.codecs, ["remotefx"]);
+            assert_eq!(graphics.channels, ["fast-path"]);
+            assert_eq!(graphics.choice, Some(GraphicsChoice::RemoteFx));
+            let info = manager.get_session_info(&egfx.session.id).await.unwrap();
+            assert_eq!(info.last_error, None, "no decode error ends the session");
+            assert_eq!(info.status, SessionState::Connected);
             disconnect_and_wait(&egfx).await;
         }
 

@@ -35,7 +35,8 @@ Amendment of 5 December 2026, approved by the maintainer the same day:
   - `openh264-libloading` feature; load once per process on the first connection that needs it; pass it to `GraphicsPipelineClient::new` for AVC420/AVC444; publish "decoder not installed" and the decoder in use in the session's graphics details; the overlay names AVC420/AVC444. Tests with a fake decoder: advertisement falls back without a ready decoder; AVC frames reach the image.
   - _Depends: 6, 7_
   - _Requirements: 4.3, 4.7, 5.1_
-- [ ] 9. RemoteFX without the graphics pipeline
+- [x] 9. RemoteFX without the graphics pipeline
+  - Done 5 December 2026: the session loop reads the headers of each fast-path bitmap and surface-bits update (single or first fragment, not bulk-compressed) and names them in the session's Codecs (`remotefx` for RemoteFX surface bits, `uncompressed`, `planar`, `interleaved`, other ids by number), checked with a fragmented gray RemoteFX tile through the real session loop to the canvas, not yet against the lamco or Windows hosts.
   - RemoteFX client container in `fastpath_bitmap()` for the RemoteFX value; codec observation labels RemoteFX surface bits. Verify against the lamco host (and Windows with the graphics pipeline off on the client) that frames arrive and text is legible.
   - _Depends: 6_
   - _Requirements: 4.4, 4.7_

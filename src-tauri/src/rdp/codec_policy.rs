@@ -476,6 +476,41 @@ impl fmt::Display for ObservedCodec {
     }
 }
 
+/// The encoding of a fast-path update in a session without the graphics
+/// pipeline, read from its headers by `rdp::session::desktop_updates`:
+/// ironrdp-session decodes these updates without saying which codec they
+/// used (spec rdp-terminal-graphics, requirement 4.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastPathCodec {
+    /// One TS_BITMAP_DATA rectangle of a bitmap update ([MS-RDPBCGR]
+    /// 2.2.9.1.1.3.1.2.2).
+    Bitmap { compressed: bool, bpp: u16 },
+    /// TS_SURFCMD_SET_SURF_BITS / STREAM_SURF_BITS with the codecID the
+    /// client gave the codec in its Bitmap Codecs set ([MS-RDPBCGR]
+    /// 2.2.9.2.1.1).
+    SurfaceBits(u8),
+}
+
+impl fmt::Display for FastPathCodec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            // ironrdp-session reads compressed 32 bpp bitmaps as RDP 6.0
+            // planar and lower depths as interleaved RLE (`fast_path.rs`
+            // `process_bitmap_update`).
+            Self::Bitmap {
+                compressed: false, ..
+            } => f.write_str("uncompressed"),
+            Self::Bitmap { bpp: 32, .. } => write!(f, "{}", SupportedCodec::Planar),
+            Self::Bitmap { .. } => f.write_str("interleaved"),
+            // CODEC_ID_NONE and the RemoteFX id `CodecPolicy::remotefx_codec`
+            // advertises; any other id by number, as `ObservedCodec::Other`.
+            Self::SurfaceBits(0) => write!(f, "{}", SupportedCodec::Uncompressed),
+            Self::SurfaceBits(3) => write!(f, "{}", SupportedCodec::RemoteFx),
+            Self::SurfaceBits(id) => write!(f, "codec-{:#04x}", id),
+        }
+    }
+}
+
 /// Consecutive failed-frame observations that stop the session (Req 9.7:
 /// "three consecutive EGFX frames fail to decode").
 pub const MAX_CONSECUTIVE_DECODE_FAILURES: u32 = 3;
@@ -717,6 +752,14 @@ impl CodecErrorPolicy {
 
     pub fn note_progressive_wire(&self) {
         self.note_observed_codec("rfx-progressive");
+    }
+
+    /// Loop-side: the encoding of a fast-path bitmap or surface-bits update,
+    /// so a session without the graphics pipeline (the RemoteFX choice, or a
+    /// server that does not open it) names what the server sends
+    /// (requirement 4.7).
+    pub fn note_fast_path_codec(&self, codec: FastPathCodec) {
+        self.note_observed_codec(&codec.to_string());
     }
 
     fn note_observed_codec(&self, codec: &str) {
@@ -1576,6 +1619,47 @@ mod tests {
                 ObservedCodec::from_wire_codec1(Codec1Type::ClearCodec)
             ),
             "channel selection and observed codec must render distinctly in logs"
+        );
+    }
+
+    // Requirement 4.7: without the graphics pipeline the session details name
+    // fast-path encodings with the same labels as the pipeline's, so RemoteFX
+    // reads "remotefx" either way; the RemoteFX surface-bits id is the one
+    // `fastpath_bitmap()` advertises.
+    #[test]
+    fn fast_path_codecs_are_labelled_like_the_pipeline_codecs() {
+        let label = |codec: FastPathCodec| codec.to_string();
+        let remotefx_id = CodecPolicy::new(GraphicsChoice::RemoteFx)
+            .fastpath_bitmap()
+            .codecs
+            .0[0]
+            .id;
+        assert_eq!(label(FastPathCodec::SurfaceBits(remotefx_id)), "remotefx");
+        assert_eq!(
+            label(FastPathCodec::SurfaceBits(remotefx_id)),
+            ObservedCodec::from_wire_codec1(Codec1Type::RemoteFx).to_string()
+        );
+        assert_eq!(label(FastPathCodec::SurfaceBits(0)), "uncompressed");
+        assert_eq!(label(FastPathCodec::SurfaceBits(0x0a)), "codec-0x0a");
+        let bitmap = |compressed, bpp| label(FastPathCodec::Bitmap { compressed, bpp });
+        assert_eq!(bitmap(true, 32), "planar");
+        assert_eq!(bitmap(true, 16), "interleaved");
+        assert_eq!(bitmap(false, 32), "uncompressed");
+
+        let policy = CodecErrorPolicy::for_codecs(CodecPolicy::new(GraphicsChoice::RemoteFx));
+        policy.note_fast_path_codec(FastPathCodec::SurfaceBits(remotefx_id));
+        policy.note_fast_path_codec(FastPathCodec::SurfaceBits(remotefx_id));
+        policy.note_fast_path_codec(FastPathCodec::Bitmap {
+            compressed: true,
+            bpp: 32,
+        });
+        let observation = policy.observation();
+        assert_eq!(observation.codecs, ["remotefx", "planar"]);
+        assert_eq!(observation.choice, Some(GraphicsChoice::RemoteFx));
+        assert_eq!(
+            policy.terminal_error(),
+            None,
+            "an observation, not a verdict"
         );
     }
 

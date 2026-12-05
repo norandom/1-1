@@ -6,11 +6,14 @@ use ironrdp_pdu::fast_path::{
     FastPathHeader, FastPathUpdate, FastPathUpdatePdu, Fragmentation, UpdateCode,
 };
 use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
+use ironrdp_pdu::rdp::headers::CompressionFlags;
 use ironrdp_pdu::surface_commands::SurfaceCommand;
 use ironrdp_session::{
     ActiveStage, ActiveStageOutput, SessionError, SessionErrorExt as _, SessionResult,
     image::DecodedImage,
 };
+
+use crate::rdp::codec_policy::FastPathCodec;
 
 /// A new output begins as transparent zero. Check completed copies for actual
 /// pixels. A software cursor preserves destination alpha, except its invert
@@ -33,11 +36,96 @@ pub(super) fn has_drawn_pixels(
     })
 }
 
+/// The encodings named by the headers at the start of a fast-path Bitmap or
+/// Surface Commands update (spec rdp-terminal-graphics, requirement 4.7).
+///
+/// ironrdp-session decodes these updates without saying which codec they
+/// used, so the headers are read here, as far as `data` holds them whole:
+/// the first fragment of a large RemoteFX update names its codec too.
+pub(super) fn wire_codecs(update_code: UpdateCode, data: &[u8]) -> Vec<FastPathCodec> {
+    // [MS-RDPBCGR] 2.2.9.1.1.3.1.2.2 TS_BITMAP_DATA flags.
+    const BITMAP_COMPRESSION: u16 = 0x0001;
+    // [MS-RDPBCGR] 2.2.9.1.2.1.10.1 TS_SURFCMD cmdType values.
+    const SET_SURFACE_BITS: u16 = 0x0001;
+    const FRAME_MARKER: u16 = 0x0004;
+    const STREAM_SURFACE_BITS: u16 = 0x0006;
+    // [MS-RDPBCGR] 2.2.9.2.1.1 TS_BITMAP_DATA_EX flags.
+    const EX_COMPRESSED_BITMAP_HEADER_PRESENT: u8 = 0x01;
+
+    let u16_at = |at: usize| {
+        data.get(at..at.checked_add(2)?)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let mut codecs = Vec::new();
+    let mut note = |codec| {
+        if !codecs.contains(&codec) {
+            codecs.push(codec);
+        }
+    };
+    match update_code {
+        UpdateCode::Bitmap => {
+            // TS_UPDATE_BITMAP_DATA: updateType, numberRectangles, then each
+            // TS_BITMAP_DATA: destination (8), width, height, bitsPerPixel,
+            // flags, bitmapLength, and bitmapLength bytes.
+            let mut at = 4;
+            for _ in 0..u16_at(2).unwrap_or(0) {
+                let (Some(bpp), Some(flags), Some(len)) =
+                    (u16_at(at + 12), u16_at(at + 14), u16_at(at + 16))
+                else {
+                    break;
+                };
+                note(FastPathCodec::Bitmap {
+                    compressed: flags & BITMAP_COMPRESSION != 0,
+                    bpp,
+                });
+                at += 18 + usize::from(len);
+            }
+        }
+        UpdateCode::SurfaceCommands => {
+            let mut at = 0usize;
+            loop {
+                match u16_at(at) {
+                    // cmdType, destination (8), then TS_BITMAP_DATA_EX: bpp,
+                    // flags, reserved, codecID, width, height,
+                    // bitmapDataLength (u32), the optional 24-byte
+                    // TS_COMPRESSED_BITMAP_HEADER_EX, and the data.
+                    Some(SET_SURFACE_BITS | STREAM_SURFACE_BITS) => {
+                        let Some(ex) = data.get(at + 10..at + 22) else {
+                            break;
+                        };
+                        note(FastPathCodec::SurfaceBits(ex[3]));
+                        let header = if ex[1] & EX_COMPRESSED_BITMAP_HEADER_PRESENT != 0 {
+                            24
+                        } else {
+                            0
+                        };
+                        let len = u32::from_le_bytes([ex[8], ex[9], ex[10], ex[11]]);
+                        match usize::try_from(len)
+                            .ok()
+                            .and_then(|len| (at + 22 + header).checked_add(len))
+                        {
+                            Some(next) => at = next,
+                            None => break,
+                        }
+                    }
+                    Some(FRAME_MARKER) => at += 8,
+                    _ => break,
+                }
+            }
+        }
+        _ => {}
+    }
+    codecs
+}
+
 #[derive(Default)]
 pub(super) struct DesktopUpdate {
     pub(super) bytes: usize,
     pub(super) painted: bool,
     pub(super) pointer_seen: bool,
+    /// Encodings of this PDU's bitmap and surface-bits updates, where their
+    /// headers are readable (requirement 4.7).
+    pub(super) codecs: Vec<FastPathCodec>,
 }
 
 impl DesktopUpdate {
@@ -56,6 +144,22 @@ impl DesktopUpdate {
             return;
         }
         self.bytes += update.data.len();
+        // Headers are at the start of the whole update, so only a single or
+        // first fragment shows them; bulk-compressed data would need a second
+        // decompressor with the stage's history, so it stays unnamed.
+        if matches!(
+            update.fragmentation,
+            Fragmentation::Single | Fragmentation::First
+        ) && update
+            .compression_flags
+            .is_none_or(|flags| !flags.contains(CompressionFlags::COMPRESSED))
+        {
+            for codec in wire_codecs(update.update_code, update.data) {
+                if !self.codecs.contains(&codec) {
+                    self.codecs.push(codec);
+                }
+            }
+        }
         if !matches!(
             update.fragmentation,
             Fragmentation::Last | Fragmentation::Single
@@ -239,4 +343,320 @@ pub(super) fn process(
         }
     }
     Ok((outputs, desktop))
+}
+
+/// One 64x64 RemoteFX tile with all-zero coefficients (mid gray), the tile of
+/// the graphics pipeline test in `rdp::egfx`, as a RemoteFX message in
+/// surface bits: outside the graphics pipeline ironrdp-session (`rfx.rs`)
+/// needs the header messages first ([MS-RDPRFX] 2.2.2.1).
+#[cfg(test)]
+pub(super) fn remotefx_gray_tile_message(width: u16, height: u16) -> Vec<u8> {
+    use ironrdp_pdu::codecs::rfx::{
+        Block, ChannelsPdu, CodecChannel, CodecVersionsPdu, ContextPdu, EntropyAlgorithm,
+        FrameBeginPdu, FrameEndPdu, OperatingMode, Quant, RegionPdu, RfxChannel, RfxRectangle,
+        SyncPdu, Tile, TileSetPdu,
+    };
+
+    let mut component = vec![0u8; 4096];
+    let len = ironrdp_graphics::rlgr::encode(EntropyAlgorithm::Rlgr3, &[0; 4096], &mut component)
+        .expect("zero coefficients encode");
+    component.truncate(len);
+    let tile = Tile {
+        y_quant_index: 0,
+        cb_quant_index: 0,
+        cr_quant_index: 0,
+        x: 0,
+        y: 0,
+        y_data: &component,
+        cb_data: &component,
+        cr_data: &component,
+    };
+    [
+        Block::Sync(SyncPdu),
+        Block::CodecVersions(CodecVersionsPdu),
+        Block::Channels(ChannelsPdu(vec![RfxChannel {
+            width: i16::try_from(width).unwrap(),
+            height: i16::try_from(height).unwrap(),
+        }])),
+        Block::CodecChannel(CodecChannel::Context(ContextPdu {
+            flags: OperatingMode::IMAGE_MODE,
+            entropy_algorithm: EntropyAlgorithm::Rlgr3,
+        })),
+        Block::CodecChannel(CodecChannel::FrameBegin(FrameBeginPdu {
+            index: 0,
+            number_of_regions: 1,
+        })),
+        Block::CodecChannel(CodecChannel::Region(RegionPdu {
+            rectangles: vec![RfxRectangle {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }],
+        })),
+        Block::CodecChannel(CodecChannel::TileSet(TileSetPdu {
+            entropy_algorithm: EntropyAlgorithm::Rlgr3,
+            quants: vec![Quant::default()],
+            tiles: vec![tile],
+        })),
+        Block::CodecChannel(CodecChannel::FrameEnd(FrameEndPdu)),
+    ]
+    .iter()
+    .flat_map(|block| encode_vec(block).expect("RemoteFX block encodes"))
+    .collect()
+}
+
+/// Surface Commands data: a frame begin marker, one SetSurfaceBits with
+/// `codec_id` over `width`x`height`, and the frame end marker, as a server
+/// sends a RemoteFX frame ([MS-RDPBCGR] 2.2.9.2.1, 2.2.9.2.3).
+#[cfg(test)]
+pub(super) fn surface_frame(codec_id: u8, width: u16, height: u16, data: &[u8]) -> Vec<u8> {
+    use ironrdp_pdu::geometry::ExclusiveRectangle;
+    use ironrdp_pdu::surface_commands::{
+        ExtendedBitmapDataPdu, FrameAction, FrameMarkerPdu, SurfaceBitsPdu,
+    };
+    let marker = |frame_action| {
+        SurfaceCommand::FrameMarker(FrameMarkerPdu {
+            frame_action,
+            frame_id: Some(1),
+        })
+    };
+    [
+        marker(FrameAction::Begin),
+        SurfaceCommand::SetSurfaceBits(SurfaceBitsPdu {
+            destination: ExclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            },
+            extended_bitmap_data: ExtendedBitmapDataPdu {
+                bpp: 32,
+                codec_id,
+                width,
+                height,
+                header: None,
+                data,
+            },
+        }),
+        marker(FrameAction::End),
+    ]
+    .iter()
+    .flat_map(|command| encode_vec(command).expect("surface command encodes"))
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ironrdp_graphics::image_processing::PixelFormat;
+    use ironrdp_pdu::bitmap::{BitmapData, BitmapUpdateData, Compression};
+    use ironrdp_pdu::fast_path::EncryptionFlags;
+    use ironrdp_pdu::surface_commands::{BitmapDataHeader, ExtendedBitmapDataPdu, SurfaceBitsPdu};
+
+    const W: u16 = 64;
+    const H: u16 = 64;
+    const REMOTEFX: FastPathCodec = FastPathCodec::SurfaceBits(3);
+
+    fn update(
+        fragmentation: Fragmentation,
+        code: UpdateCode,
+        data: &[u8],
+    ) -> FastPathUpdatePdu<'_> {
+        FastPathUpdatePdu {
+            fragmentation,
+            update_code: code,
+            compression_flags: None,
+            compression_type: None,
+            data,
+        }
+    }
+
+    fn wire(update: &FastPathUpdatePdu<'_>) -> Vec<u8> {
+        let body = encode_vec(update).unwrap();
+        let mut bytes =
+            encode_vec(&FastPathHeader::new(EncryptionFlags::empty(), body.len())).unwrap();
+        bytes.extend(body);
+        bytes
+    }
+
+    // Requirement 4.7 with the RemoteFX choice: a RemoteFX frame in surface
+    // bits, split into fragments as a full screen is, reaches the image, and
+    // its first fragment names the codec.
+    #[test]
+    fn remotefx_surface_bits_in_fragments_reach_the_image_and_name_remotefx() {
+        let mut stage = crate::rdp::client::active_stage_from_connection_result(
+            crate::rdp::baseline::synthetic_connection_result(W, H),
+        );
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, W, H);
+        let frame = surface_frame(3, W, H, &remotefx_gray_tile_message(W, H));
+        // The first fragment ends inside the RemoteFX data, past the header.
+        let (first, rest) = frame.split_at(40);
+        let (next, last) = rest.split_at(rest.len() / 2);
+
+        let mut codecs = Vec::new();
+        let mut painted = false;
+        let mut regions = Vec::new();
+        for (fragmentation, data) in [
+            (Fragmentation::First, first),
+            (Fragmentation::Next, next),
+            (Fragmentation::Last, last),
+        ] {
+            let (outputs, desktop) = process(
+                &mut stage,
+                &mut image,
+                Action::FastPath,
+                &wire(&update(fragmentation, UpdateCode::SurfaceCommands, data)),
+                1003,
+            )
+            .expect("every fragment is processed without a decode error");
+            codecs.push(desktop.codecs);
+            painted |= desktop.painted;
+            regions.extend(outputs.into_iter().filter_map(|out| match out {
+                ActiveStageOutput::GraphicsUpdate(rect) => Some(rect),
+                _ => None,
+            }));
+        }
+
+        assert_eq!(codecs, [vec![REMOTEFX], vec![], vec![]]);
+        assert!(painted, "the last fragment paints the desktop");
+        assert!(
+            regions
+                .iter()
+                .any(|rect| *rect != InclusiveRectangle::empty()),
+            "the tile reaches the session output: {regions:?}"
+        );
+        let (pixels, _) = image.data().as_chunks::<4>();
+        assert!(
+            pixels.iter().all(|p| p == &pixels[0]),
+            "one gray tile over the whole image"
+        );
+        let gray = pixels[0];
+        assert!(
+            gray[0] == gray[1]
+                && gray[1] == gray[2]
+                && gray[3] == 255
+                && (100..=156).contains(&gray[0]),
+            "mid gray: {gray:?}"
+        );
+    }
+
+    #[test]
+    fn wire_codecs_reads_every_surface_header_it_holds_whole() {
+        let data = [0u8; 16];
+        let mut commands = surface_frame(0, 4, 1, &data);
+        commands.extend(
+            encode_vec(&SurfaceCommand::StreamSurfaceBits(SurfaceBitsPdu {
+                destination: ironrdp_pdu::geometry::ExclusiveRectangle {
+                    left: 0,
+                    top: 0,
+                    right: 4,
+                    bottom: 1,
+                },
+                extended_bitmap_data: ExtendedBitmapDataPdu {
+                    bpp: 32,
+                    codec_id: 3,
+                    width: 4,
+                    height: 1,
+                    header: Some(BitmapDataHeader {
+                        high_unique_id: 0,
+                        low_unique_id: 0,
+                        tm_milliseconds: 0,
+                        tm_seconds: 0,
+                    }),
+                    data: &data,
+                },
+            }))
+            .unwrap(),
+        );
+        commands.extend(surface_frame(0x0a, 4, 1, &data));
+        assert_eq!(
+            wire_codecs(UpdateCode::SurfaceCommands, &commands),
+            [
+                FastPathCodec::SurfaceBits(0),
+                REMOTEFX,
+                FastPathCodec::SurfaceBits(0x0a)
+            ],
+            "markers and the optional bitmap header are stepped over; repeats once"
+        );
+
+        // A fragment that ends inside the first header names nothing; one that
+        // ends inside its data names it.
+        let frame = surface_frame(3, W, H, &[0; 64]);
+        assert_eq!(
+            wire_codecs(UpdateCode::SurfaceCommands, &frame[..8 + 13]),
+            []
+        );
+        assert_eq!(
+            wire_codecs(UpdateCode::SurfaceCommands, &frame[..8 + 22]),
+            [REMOTEFX]
+        );
+        assert_eq!(wire_codecs(UpdateCode::SurfaceCommands, &[]), []);
+        assert_eq!(wire_codecs(UpdateCode::Orders, &frame), []);
+    }
+
+    #[test]
+    fn wire_codecs_names_each_bitmap_rectangle_encoding() {
+        let rect = |bits_per_pixel, compression_flags| BitmapData {
+            rectangle: InclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: 1,
+                bottom: 0,
+            },
+            width: 2,
+            height: 1,
+            bits_per_pixel,
+            compression_flags,
+            compressed_data_header: None,
+            bitmap_data: &[0; 8],
+        };
+        let compressed = Compression::BITMAP_COMPRESSION | Compression::NO_BITMAP_COMPRESSION_HDR;
+        let data = encode_vec(&BitmapUpdateData {
+            rectangles: vec![
+                rect(32, compressed),
+                rect(16, compressed),
+                rect(32, Compression::empty()),
+                rect(32, compressed),
+            ],
+        })
+        .unwrap();
+        let bitmap = |compressed, bpp| FastPathCodec::Bitmap { compressed, bpp };
+        assert_eq!(
+            wire_codecs(UpdateCode::Bitmap, &data),
+            [bitmap(true, 32), bitmap(true, 16), bitmap(false, 32)]
+        );
+        // Only the rectangles whose header is whole.
+        assert_eq!(
+            wire_codecs(UpdateCode::Bitmap, &data[..4 + 18]),
+            [bitmap(true, 32)]
+        );
+        assert_eq!(wire_codecs(UpdateCode::Bitmap, &data[..4 + 17]), []);
+    }
+
+    // Bulk-compressed data and later fragments carry no readable header;
+    // flushed but uncompressed data is plain.
+    #[test]
+    fn only_plain_single_or_first_fragments_are_read() {
+        let frame = surface_frame(3, W, H, &[0; 64]);
+        let observe = |fragmentation, flags: Option<CompressionFlags>| {
+            let mut desktop = DesktopUpdate::default();
+            let mut pdu = update(fragmentation, UpdateCode::SurfaceCommands, &frame);
+            pdu.compression_flags = flags;
+            desktop.observe_fast_path(&pdu, &[]);
+            desktop.codecs
+        };
+        assert_eq!(observe(Fragmentation::Single, None), [REMOTEFX]);
+        assert_eq!(observe(Fragmentation::First, None), [REMOTEFX]);
+        assert_eq!(observe(Fragmentation::Next, None), []);
+        assert_eq!(observe(Fragmentation::Last, None), []);
+        assert_eq!(
+            observe(Fragmentation::Single, Some(CompressionFlags::FLUSHED)),
+            [REMOTEFX]
+        );
+        assert_eq!(
+            observe(Fragmentation::Single, Some(CompressionFlags::COMPRESSED)),
+            []
+        );
+    }
 }
