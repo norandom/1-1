@@ -31,10 +31,14 @@ export function subscribeClipboardInput(target: Window, documentTarget: Document
   };
   const focusIn = (event: FocusEvent) => entered(event.target);
   const windowFocus = (event: Event) => { if (event.target === target) entered((documentTarget as Document).activeElement ?? null); };
-  documentTarget.addEventListener('focusin', focusIn as EventListener, true);
-  target.addEventListener('focus', windowFocus);
-  target.addEventListener('keydown', down, true);
-  target.addEventListener('keyup', up, true);
-  documentTarget.addEventListener('paste', paste, true);
-  return () => { target.removeEventListener('keydown', down, true); target.removeEventListener('keyup', up, true); documentTarget.removeEventListener('paste', paste, true); documentTarget.removeEventListener('focusin', focusIn as EventListener, true); target.removeEventListener('focus', windowFocus); };
+  // One signal removes every listener. Removing the capture listeners one by
+  // one did not take under Node 22 and 24 (CI's tests), only under Node 26.
+  const listening = new AbortController();
+  const capture = { capture: true, signal: listening.signal };
+  documentTarget.addEventListener('focusin', focusIn as EventListener, capture);
+  target.addEventListener('focus', windowFocus, { signal: listening.signal });
+  target.addEventListener('keydown', down, capture);
+  target.addEventListener('keyup', up, capture);
+  documentTarget.addEventListener('paste', paste, capture);
+  return () => listening.abort();
 }
