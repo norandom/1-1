@@ -46,6 +46,7 @@ Amendment of 5 December 2026, approved by the maintainer the same day:
   - _Depends: 8_
   - _Requirements: 6.1, 6.2, 6.3, 6.4_
 - [ ] 11. Upstream: AVC420 converts only the changed areas
+  - Checked 5 December 2026: upstream already does it. `paint_avc420` calls `Yuv420Frame::region_to_rgba` on each `regionRect` clipped to surface and picture (Devolutions/IronRDP#2551, `5d3130bd`, merged 2 December 2026), released with `ironrdp-egfx` 0.5.1 (release PR #2622, still open). No pull request from 1-1 is needed; what remains is adopting 0.5.1 once published and measuring the AVC420 conversion again.
   - Pull request to IronRDP for `decode_avc420` with a test against the full conversion and the measurement; adopt with the next `ironrdp-egfx` release, no fork.
   - _Requirements: 7.1, 7.2_
 - [ ] 12. Measure and document
