@@ -5155,6 +5155,7 @@ dependencies = [
  "ironrdp-tls",
  "ironrdp-tokio",
  "keyring",
+ "libloading 0.8.9",
  "log",
  "md-5 0.10.6",
  "nix 0.31.4",

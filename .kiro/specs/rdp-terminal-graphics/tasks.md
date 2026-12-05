@@ -40,7 +40,8 @@ Amendment of 5 December 2026, approved by the maintainer the same day:
   - RemoteFX client container in `fastpath_bitmap()` for the RemoteFX value; codec observation labels RemoteFX surface bits. Verify against the lamco host (and Windows with the graphics pipeline off on the client) that frames arrive and text is legible.
   - _Depends: 6_
   - _Requirements: 4.4, 4.7_
-- [ ] 10. VA-API decoder on Linux
+- [x] 10. VA-API decoder on Linux
+  - Done 5 December 2026: `rdp/h264/gstreamer.rs` (feature `vaapi`, on by default, Linux only) opens `libgstreamer-1.0`/`libgstapp-1.0` with `libloading` (24 C functions, nothing linked), decodes with `appsrc ! h264parse ! vah264dec ! appsink` and the spike's SPS rewrite, now raising `max_dec_frame_buffering` to one more than the reference frames because x264's streams were held back otherwise; each connection tries VA-API, then Cisco (hashed only then), then none, and the `.deb` recommends GStreamer and `gstreamer1.0-plugins-bad`; on Intel UHD 630 eleven streams decoded 120/120 with every picture equal to Cisco's where Cisco decodes them, not yet against a real server.
   - Move the spike's GStreamer decoder and SPS rewrite into `rdp/h264/gstreamer.rs` behind the `vaapi` feature, GStreamer loaded at run time; choose VA-API, else Cisco, else none at connect. Tests: SPS rewrite unit tests from the spike; with GStreamer present, the spike's streams decode 120/120 and match the Cisco decoder. Packaging: GStreamer and `gstreamer1.0-plugins-bad` (the `va` plugin) as Recommends in the `.deb`.
   - _Depends: 8_
   - _Requirements: 6.1, 6.2, 6.3, 6.4_

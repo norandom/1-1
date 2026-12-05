@@ -146,6 +146,37 @@ pub fn cisco_decoder(
     }
 }
 
+/// The decoder of one connection attempt: VA-API through GStreamer on Linux
+/// when it starts (requirement 6.1, task 10), otherwise Cisco's library from
+/// the path `cisco_status` has just verified.
+pub fn find_decoder(cisco_status: impl FnOnce() -> Status) -> Result<ReadyDecoder, NotOffered> {
+    let cisco = || cisco_decoder(cisco_status(), load_openh264);
+    #[cfg(all(feature = "vaapi", target_os = "linux"))]
+    {
+        hardware_or_cisco(super::gstreamer::vaapi_decoder, cisco)
+    }
+    #[cfg(not(all(feature = "vaapi", target_os = "linux")))]
+    {
+        cisco()
+    }
+}
+
+/// The hardware decoder when it starts, otherwise Cisco's. Why the hardware
+/// one is not used goes to the log; the session details give Cisco's
+/// decoder or Cisco's reason, which says what the user can do. `cisco` runs
+/// only without the hardware decoder, so a connection that has one does not
+/// hash Cisco's file.
+#[cfg(all(feature = "vaapi", target_os = "linux"))]
+pub fn hardware_or_cisco<E: fmt::Display>(
+    hardware: impl FnOnce() -> Result<ReadyDecoder, E>,
+    cisco: impl FnOnce() -> Result<ReadyDecoder, NotOffered>,
+) -> Result<ReadyDecoder, NotOffered> {
+    hardware().or_else(|reason| {
+        log::info!("VA-API decoder not used: {reason}");
+        cisco()
+    })
+}
+
 /// Loads Cisco's library at run time (requirement 5.1). `openh264`'s checked
 /// loader hashes the file again against the releases its bindings know
 /// before it opens it.
@@ -156,7 +187,7 @@ pub fn load_openh264(path: &Path) -> DecoderResult<Box<dyn H264Decoder>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::cell::RefCell;
     use std::path::PathBuf;
 
@@ -410,7 +441,7 @@ mod tests {
 
     /// Splits an Annex B stream before each NAL unit that starts a new
     /// picture (an IDR or non-IDR slice), keeping SPS and PPS with it.
-    fn access_units(stream: &[u8]) -> Vec<&[u8]> {
+    pub(in crate::rdp::h264) fn access_units(stream: &[u8]) -> Vec<&[u8]> {
         let starts: Vec<usize> = (0..stream.len().saturating_sub(3))
             .filter(|&i| stream[i..i + 3] == [0, 0, 1])
             .collect();

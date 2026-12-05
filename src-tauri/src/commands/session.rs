@@ -63,19 +63,20 @@ fn share_source(
 }
 
 /// The H.264 decoder of each connection attempt (spec rdp-terminal-graphics
-/// task 8): Cisco's library, loaded only from the path its status has just
-/// verified against the pinned checksum. The session actor has no app
-/// handle, so it gets this closure, like the folder grants.
+/// tasks 8 and 10): VA-API through GStreamer on Linux when it starts, else
+/// Cisco's library, loaded only from the path its status has just verified
+/// against the pinned checksum. The session actor has no app handle, so it
+/// gets this closure, like the folder grants.
 fn h264_source(app: AppHandle) -> crate::rdp::h264::connection::DecoderSource {
     use crate::rdp::h264::{cisco::CiscoOpenH264, connection};
     use tauri::Manager as _;
     Arc::new(move || {
-        let status = app
-            .try_state::<CiscoOpenH264>()
-            .map_or(crate::rdp::h264::cisco::Status::Unavailable, |cisco| {
-                cisco.status()
-            });
-        connection::cisco_decoder(status, connection::load_openh264)
+        connection::find_decoder(|| {
+            app.try_state::<CiscoOpenH264>()
+                .map_or(crate::rdp::h264::cisco::Status::Unavailable, |cisco| {
+                    cisco.status()
+                })
+        })
     })
 }
 

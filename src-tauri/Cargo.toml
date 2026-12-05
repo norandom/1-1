@@ -22,6 +22,13 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 # in. Never default: production builds reject mock-session requests
 # (Req 12.2/12.10) and register none of the debug commands.
 test-support = []
+# H.264 with VA-API through GStreamer on Linux (rdp/h264/gstreamer.rs; spec
+# rdp-terminal-graphics, requirement 6). On by default: GStreamer is opened
+# at run time, never linked, so building needs no GStreamer and the app
+# starts and connects without it (Cisco's decoder, or none, is used then).
+# Does nothing on Windows and macOS.
+default = ["vaapi"]
+vaapi = ["dep:libloading"]
 
 [build-dependencies]
 tauri-build = { version = "2.7.4", features = [] }
@@ -149,6 +156,9 @@ wayland-backend = { version = "0.3", features = ["client_system"] }
 # wp_fractional_scale_v1 (staging) and wp_viewporter: exact pixels at 1.6.
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 webkit2gtk = "2.0"
+# Opens GStreamer at run time for the `vaapi` feature; the version
+# openh264-sys2 already uses to open Cisco's library.
+libloading = { version = "0.8", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The native renderer's layer below the WKWebView (spec rdp-native-renderer,
