@@ -1,0 +1,483 @@
+# Design: H.264 pictures on the GPU
+
+## Overview
+
+**Purpose**: for hosts set to H.264, the decoded picture reaches the native layer without the CPU color conversion (step 1) and, with a hardware decoder, without passing through main memory at all (step 2), on Windows, Linux and macOS.
+
+**Users**: people who work against H.264 hosts, and the maintainer, who wants one set of interfaces for the three systems.
+
+**Impact**: today upstream `ironrdp-egfx` decodes, converts to RGBA on the CPU and composites; 1-1 only sees RGBA. This design puts a small processor of 1-1's own, the tap, in front of the upstream client. The tap takes the H.264 updates out of the graphics stream, sends their pictures to the GPU, and keeps the CPU picture correct for everything that reads it. All other codecs still go through upstream unchanged.
+
+### Goals
+- The same pixels as today (requirement 1), with less CPU time per session (requirement 9.3).
+- Two seams shared by all platforms: a decoder yields a `Picture`; the layer takes a `Picture`. Per platform only one decoder and one import function.
+- No fork of IronRDP, public upstream API only.
+- Every stage ends with a measurement and can stay off by default.
+
+### Non-Goals
+- A GPU compositor for EGFX surfaces. Upstream's compositor stays the owner of the CPU picture.
+- Other codecs, the canvas renderer, what 1-1 advertises, new settings.
+- Decoding H.264 on the GPU by parsing slices in 1-1 (D3D12 Video, Vulkan Video).
+- Hardware decoding with a read-back on Windows and macOS as an interim step.
+
+## Boundary Commitments
+
+### This Spec Owns
+- The tap: which graphics updates 1-1 handles itself (AVC420, AVC444, AVC444v2 in `WireToSurface1`) and how the rest is forwarded.
+- The held region: which pixels of a surface are newer on the GPU than in the CPU picture, and paying them back.
+- The `Picture` contract between decoders and the layer, and the per-session GPU picture.
+- The hardware decoders of Windows and macOS, the no-read-back mode of the Linux decoder, and the import of their surfaces.
+- The choice of the picture path, its failure handling and its line in the session's details.
+- `measurements.md` and `validation.md` of this spec.
+
+### Out of Boundary
+- `CodecPolicy`, the per-host Graphics setting and the decoder download (`rdp-terminal-graphics`).
+- The native layer's attachment, geometry, presentation and its fallback decision (`rdp-native-renderer`); this spec only adds what the render thread draws.
+- Upstream's compositor, cache and capability exchange.
+- RGBA frames of other codecs: `SharedFrame`'s damage path keeps its behavior and its protection tests.
+
+### Allowed Dependencies
+- `ironrdp-egfx`, `ironrdp-graphics`, `ironrdp-session`, `ironrdp-dvc` at their pinned versions, public API only.
+- `wgpu` and `wgpu-hal`; `windows`; `objc2` and its framework crates (new: VideoToolbox, CoreVideo, CoreMedia, Metal, IOSurface); GStreamer through the existing run-time FFI.
+- Direction: `renderer` (picture, region, converter, import) ← `rdp::h264` (decoders) ← `rdp::egfx` (tap) ← `rdp::session`. `renderer` never imports from `rdp`.
+- Not allowed: a second H.264 decoder compiled in or bundled; protocol parsing that upstream's types do not do; `unsafe` outside `renderer/import/` and the platform decoder modules.
+
+### Revalidation Triggers
+- A version change of any `ironrdp-*` crate (the tap relies on `composite_graphics_pipeline`, ZGFX wrapping and the PDU types).
+- A wgpu upgrade (import functions, plane views).
+- A change of `SharedFrame`'s update contract or of how the render thread chooses the session to present.
+- A new reader of the session's CPU picture (it must pay back the held region first).
+- A new graphics command upstream that reads or writes surfaces.
+
+## Architecture
+
+### Existing Architecture Analysis
+- The graphics channel is one upstream `GraphicsPipelineClient` with 1-1's handler and decoder (`rdp/egfx.rs:174`). `ActiveStage` drains it into the session's `DecodedImage`; `present_image_update` copies damage into `SharedFrame` or into IPC packets (`rdp/session.rs:784`).
+- The render thread shows one session from one picture texture and uploads RGBA damage (`renderer/gpu.rs:384`, `515`). `YuvConverter` and `FrameSource::Yuv420` exist, are exact against upstream, and are unused.
+- Decoders are chosen per connection by `graphics_in_force` and handed over as `Box<dyn H264Decoder>` (`rdp/h264/connection.rs:97`).
+- Upstream documents the placement used here: a processor of the application under the graphics channel's name that forwards to the pipeline, with `composite_graphics_pipeline` called by the application (`ironrdp-session` `active_stage.rs:1156`).
+
+### Architecture Pattern & Boundary Map
+
+```mermaid
+graph TB
+    Host[Graphics channel] --> Tap[GfxTap]
+    Tap -->|other PDUs unchanged| Up[Upstream client and compositor]
+    Tap -->|H264 bytes| Dec[PictureDecoder]
+    Dec -->|Picture| Tap
+    Tap -->|PictureOps and held region| SF[SharedFrame]
+    Up -->|RGBA regions| Img[DecodedImage]
+    Img -->|damage| SF
+    SF --> RT[Render thread]
+    RT -->|planes or imported surface| Conv[YuvConverter and Avc444]
+    Conv --> GP[Session GPU picture]
+    RT -->|RGBA damage outside held region| GP
+    GP --> Layer[Native layer]
+    RT -->|read back held pixels| Tap
+    Tap -->|uncompressed update| Up
+```
+
+- **Pattern**: a tap in front of the upstream pipeline, plus a debt register (the held region) between the GPU picture and the CPU picture.
+- **Two modes per update, one decoder per connection.** The tap decodes every H.264 update of the connection, so the decoder's state never splits. What follows the decoding is chosen per update: *GPU* (a `PictureOp` to the layer, the rectangles join the held region) or *CPU* (planes are converted with upstream's own functions and written into the upstream surface as an uncompressed update, which is today's result).
+- **Why the result is right** (requirements 1.1–1.3): a pixel outside the held region was last written by upstream, and the CPU picture has it. A pixel inside was last written by an H.264 picture, and the pictures are drawn in arrival order, each clipped to its rectangles. The render thread uploads RGBA damage only outside the held region.
+- **Steering compliance**: IronRDP stays the only RDP stack; `CodecPolicy` stays the single source of what is advertised; one actor per session; decoders load at run time or belong to the system.
+
+### Technology Stack
+
+| Layer | Choice / Version | Role in Feature | Notes |
+|-------|------------------|-----------------|-------|
+| Protocol | `ironrdp-egfx` =0.5.0, `ironrdp-graphics` =0.11.0, `ironrdp-session` =0.13.0 | PDU types, ZGFX, compositor, CPU reference conversions | Public API only |
+| GPU | wgpu 24 for step 1; upgraded before step 2 | Conversion, per-session picture, read-back, surface import | Upgrade is its own task group |
+| Windows decoder | Media Foundation H.264 decoder, D3D11, `windows` =0.62.2 | Step 2 | Probe first; system component |
+| macOS decoder | VideoToolbox through `objc2-video-toolbox` | Step 2 | New dependencies, macOS only |
+| Linux decoder | GStreamer `vah264dec` through the existing FFI, DMA-BUF output | Step 2 | GStreamer ≥ 1.24 for DMA-BUF; else step 1 |
+| Frontend | `src/types.ts`, `src/lib/hud-format.ts` | One line in the session's details | No setting |
+
+## File Structure Plan
+
+### Directory Structure
+```
+src-tauri/src/
+├── renderer/
+│   ├── picture.rs            # Picture, DecoderSurface, PictureOp, View, PicturePath: the shared contract
+│   ├── region.rs             # Region: disjoint rectangles with union, subtraction, intersection
+│   ├── yuv.rs                # (modified) converter takes plane views and rectangles
+│   ├── avc444.rs             # GPU state and passes for AVC444, mirrors upstream Yuv444Frame
+│   ├── avc444.wgsl           # integer shader for the two views and the 4:4:4 conversion
+│   ├── session_picture.rs    # per-session RGBA texture, drawing PictureOps, read-back
+│   ├── import.rs             # import(device, surface) -> ImportedPlanes, cfg per platform
+│   └── import/
+│       ├── dx12.rs           # shared NV12 handle -> plane views (Windows)
+│       ├── metal.rs          # IOSurface planes -> two textures (macOS)
+│       └── vulkan.rs         # DMA-BUF -> plane views (Linux)
+├── rdp/
+│   ├── egfx/
+│   │   ├── tap.rs            # GfxTap: DvcProcessor in front of the upstream client
+│   │   └── held.rs           # per-surface held regions, eligibility, paying back
+│   └── h264/
+│       ├── picture.rs        # PictureDecoder trait, PlanesDecoder adapter, choose_picture_path
+│       ├── media_foundation.rs  # Windows hardware decoder
+│       └── video_toolbox.rs     # macOS hardware decoder
+probes/
+├── windows-mf-h264/          # one picture per access unit, shared handle into D3D12, D3D12-aware check
+└── macos-vt-h264/            # synchronous decode, IOSurface planes into Metal
+.kiro/specs/rdp-h264-zero-copy/
+├── measurements.md           # requirement 9
+└── validation.md             # requirement 10
+```
+
+### Modified Files
+- `src-tauri/src/rdp/egfx.rs` — installs the tap in place of the client when the picture path asks for it; declares `mod tap; mod held;`.
+- `src-tauri/src/rdp/session.rs` — when the tap is installed, calls `composite_graphics_pipeline` after each `ActiveStage::process` and presents the result; pays back the held region in `use_canvas`.
+- `src-tauri/src/rdp/h264/connection.rs` — `GraphicsInForce` carries the picture decoder and the `PicturePath`; `find_decoder` tries the hardware decoder of the platform first.
+- `src-tauri/src/rdp/h264/gstreamer.rs` — a second output mode that negotiates DMA-BUF and returns surfaces.
+- `src-tauri/src/rdp/codec_policy.rs` — `GraphicsObservation` gains `picture_path` and `picture_path_reason`.
+- `src-tauri/src/rdp/session/summary.rs` — pictures per path, read-backs, time from received data to presented picture.
+- `src-tauri/src/renderer/shared_frame.rs` — `push_pictures`, `take_update`, `read_back`; the RGBA damage API is unchanged.
+- `src-tauri/src/renderer/gpu.rs` — processes pictures of every native session, presents the visible session's picture, serves read-backs; removes the dead `upload_source`.
+- `src-tauri/src/renderer/display_path.rs` — publishes the render adapter's identity for the decoders.
+- `src-tauri/Cargo.toml` — macOS framework crates; `windows` features for Media Foundation and D3D11; later the wgpu version.
+- `src/types.ts`, `src/lib/hud-format.ts`, their tests — the picture path line.
+- `docs/` (codec guide, architecture), `.kiro/steering/tech.md` — once a step is the default somewhere.
+
+## System Flows
+
+```mermaid
+sequenceDiagram
+    participant H as Host
+    participant T as GfxTap
+    participant U as Upstream client
+    participant R as Render thread
+    H->>T: WireToSurface1 AVC420 rects
+    T->>T: decode, rects join held region
+    T->>R: PictureOp
+    R->>R: convert into session picture, clipped to rects
+    H->>T: SurfaceToSurface reading a held area
+    T->>R: read back held pixels
+    R-->>T: RGBA rectangles
+    T->>U: WireToSurface1 Uncompressed
+    T->>T: held region emptied
+    T->>U: SurfaceToSurface unchanged
+```
+
+- **A reader pays back first.** Readers are `SurfaceToSurface` and `SurfaceToCache` whose source touches the held region, `use_canvas`, and a surface that stops being eligible. The whole held region of the surface is paid back, not only the touched part: one mechanism, and readers are expected to be rare.
+- **A writer shrinks the region.** Any forwarded update that writes a destination (`WireToSurface1` of another codec, `WireToSurface2`, `SolidFill`, `CacheToSurface`, the destination of `SurfaceToSurface`) is subtracted. `DeleteSurface`, `CreateSurface` and `ResetGraphics` empty it.
+- **Eligible for the GPU mode**: the session has a GPU picture, the surface is mapped to the output without scaling and not to a window, and the read-back count of the session is below the limit. Otherwise the update takes the CPU mode.
+
+## Requirements Traceability
+
+| Requirement | Summary | Components | Interfaces | Flows |
+|-------------|---------|------------|------------|-------|
+| 1.1 | Same pixels, AVC420 and AVC444 | YuvConverter, Avc444, PictureDecoder | reference tests against upstream | — |
+| 1.2 | Readers of an H.264 area | GfxTap, HeldRegions, SessionPicture | `read_back`, uncompressed update | sequence above |
+| 1.3 | Overlap with other codecs | HeldRegions, render thread | `take_update` (damage, pictures, held) | boundary map |
+| 1.4 | Fall back per case | HeldRegions eligibility, CPU mode | `Disposition` | — |
+| 1.5 | Other readers of the picture | session `use_canvas`, IPC | pay back before reading | — |
+| 2.1 | Conversion on the GPU | GfxTap, SessionPicture, YuvConverter | `PictureOp` | boundary map |
+| 2.2 | Every decoder, three systems | PlanesDecoder | `PictureDecoder` | — |
+| 2.3 | AVC420 and AVC444 | Avc444 | `View` | — |
+| 2.4 | Canvas keeps today's path | `choose_picture_path` | tap not installed | — |
+| 3.1 | Hardware decoder, no copy to memory | platform decoders, import | `DecoderSurface`, `import` | — |
+| 3.2 | Windows, Linux, macOS | `media_foundation`, `gstreamer`, `video_toolbox` | same | — |
+| 3.3 | System decoders only | `media_foundation`, `video_toolbox` | — | — |
+| 3.4 | No hardware decoder or none free | `find_decoder` | falls to `PlanesDecoder` | — |
+| 3.5 | Surface unusable by the layer's GPU | render thread, tap | `DecoderSurface::download`, `PictureOutput` | — |
+| 3.6 | Every picture returned, equal to Cisco | platform decoders | probe and stream test | — |
+| 4.1 | Order of paths | `choose_picture_path` | `PicturePath` | — |
+| 4.2 | No setting | — | — | — |
+| 4.3 | Environment variable | `choose_picture_path` | `ONE_ONE_H264_PICTURE` | — |
+| 4.4 | Codec asked for is unchanged | `graphics_in_force` | path chosen after the policy | — |
+| 5.1 | Start failure | `find_decoder`, `choose_picture_path` | next path | — |
+| 5.2 | Failure while running | tap, render thread, session | see Error Handling | — |
+| 5.3 | Fallback to the canvas | session `use_canvas`, SessionPicture | `read_back` | — |
+| 5.4 | Reason in the details | `GraphicsObservation` | `picture_path_reason` | — |
+| 6.1 | Decoder and path in the details | `GraphicsObservation`, `hud-format.ts` | `picturePath` | — |
+| 6.2 | Codec still named | tap | reports the codec to the handler's policy | — |
+| 7.1 | Step 1 identical everywhere | renderer modules without `cfg` | — | — |
+| 7.2 | Platform without step 2 runs step 1 | `find_decoder` | — | — |
+| 7.3 | One platform does not change another | `cfg` modules behind `PictureDecoder` and `import` | — | — |
+| 7.4 | Same choice, failures, details | `choose_picture_path`, tap | — | — |
+| 8.1 | No fork | GfxTap | public API only | — |
+| 8.2 | Proposal upstream | upstream task | claim hook, pre-read hook | — |
+| 8.3 | Wait for a release where needed | — | nothing here needs one | — |
+| 9.1 | Baseline first | `summary.rs`, scripts | `measurements.md` | — |
+| 9.2 | Repeat per step and platform | same | same | — |
+| 9.3 | Default only if better | `choose_picture_path` defaults | per-platform constant | — |
+| 9.4 | Otherwise today's path stays | same | same | — |
+| 10.1 | Real hosts per platform | — | `validation.md` | — |
+| 10.2 | Sessions, resize, reconnect, scale, failure | — | `validation.md` | — |
+| 10.3 | Record what was not checked | — | `validation.md` | — |
+
+## Components and Interfaces
+
+| Component | Layer | Intent | Req Coverage | Key Dependencies | Contracts |
+|-----------|-------|--------|--------------|------------------|-----------|
+| Picture contract | renderer | What a decoder yields and the layer takes | 2.2, 3.1, 7.1 | — | Service |
+| Region | renderer | Rectangle set arithmetic | 1.2, 1.3 | — | Service |
+| SessionPicture | renderer | Per-session GPU picture, drawing, read-back | 1.2, 1.3, 2.1, 5.3 | YuvConverter (P0), import (P1) | Service, State |
+| Avc444 | renderer | The two AVC444 views on the GPU | 1.1, 2.3 | SessionPicture (P0) | State |
+| import | renderer, per platform | A decoder surface as two plane views | 3.1, 3.5, 7.3 | wgpu-hal (P0) | Service |
+| PictureDecoder | rdp::h264 | One picture per access unit | 2.2, 3.1–3.6 | upstream `H264Decoder` (P0) | Service |
+| GfxTap | rdp::egfx | Takes H.264 updates, forwards the rest | 1.2–1.4, 2.1, 6.2, 8.1 | upstream client (P0), PictureDecoder (P0) | Service, State |
+| HeldRegions | rdp::egfx | The debt register and eligibility | 1.2–1.5 | Region (P0) | State |
+| Picture path | rdp::h264 | Choice, reasons, details | 4.1–4.4, 5.1, 5.4, 6.1, 9.3 | display path (P0) | Service |
+
+### renderer
+
+#### Picture contract (`renderer/picture.rs`)
+
+```rust
+/// A decoded H.264 picture, 4:2:0.
+pub enum Picture {
+    /// Planes in main memory (software decoder, hardware decoder with read-back).
+    Planes(YuvFrame),
+    /// A surface of a hardware decoder; alive until dropped.
+    Surface(Box<dyn DecoderSurface>),
+}
+
+pub trait DecoderSurface: Send + fmt::Debug {
+    fn handle(&self) -> &SurfaceHandle;
+    fn visible_size(&self) -> PictureSize;
+    fn matrix(&self) -> YuvMatrix;
+    /// Copies the picture to main memory; used when the layer cannot import it.
+    fn download(&self) -> Result<YuvFrame, PictureError>;
+}
+
+pub enum SurfaceHandle {
+    #[cfg(windows)] SharedNv12(dx12::SharedNv12),
+    #[cfg(target_os = "macos")] IoSurface(metal::IoSurfaceNv12),
+    #[cfg(target_os = "linux")] DmaBuf(vulkan::DmaBufNv12),
+}
+
+/// What an H.264 picture is for.
+pub enum View { Avc420, Avc444Main, Avc444Auxiliary(Avc444Layout) }
+
+/// One picture for some rectangles of the session's output.
+pub struct PictureOp {
+    pub picture: Arc<Picture>,
+    pub view: View,
+    pub surface_origin: OutputPoint,   // where the surface sits in the output
+    pub rects: Vec<SurfaceRect>,       // region rectangles, in surface coordinates
+}
+
+/// How H.264 pictures of a session reach the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum PicturePath { NoCopy, GpuConversion, CpuConversion }
+```
+
+- `YuvFrame` and `YuvMatrix` are the existing types of `yuv.rs`; `FrameSource` is removed (its one variant with a user is `Rgba`).
+- `SurfaceRect`, `OutputPoint` and `PictureSize` are newtypes, so surface and output coordinates cannot be mixed.
+- Invariant: a `Picture` is immutable; dropping the last `Arc` returns a decoder surface to its pool.
+
+#### Region (`renderer/region.rs`)
+
+```rust
+pub struct Region { /* disjoint rectangles */ }
+impl Region {
+    pub fn is_empty(&self) -> bool;
+    pub fn add(&mut self, rect: SurfaceRect);
+    pub fn subtract(&mut self, rect: SurfaceRect);
+    pub fn intersects(&self, rect: SurfaceRect) -> bool;
+    pub fn rects(&self) -> &[SurfaceRect];
+    /// The parts of `rect` that are not in the region.
+    pub fn outside(&self, rect: SurfaceRect) -> Vec<SurfaceRect>;
+}
+```
+
+- Adopt `ironrdp_graphics::rectangle_processing::Region` instead if it offers subtraction; decided in the first task that needs it.
+- Property tests: after any sequence of `add` and `subtract`, membership of every pixel of a small grid equals a bitmap model.
+
+#### SessionPicture (`renderer/session_picture.rs`, with `shared_frame.rs` and `gpu.rs`)
+
+| Field | Detail |
+|-------|--------|
+| Intent | The complete picture of one H.264 session on the GPU |
+| Requirements | 1.2, 1.3, 2.1, 5.3 |
+
+**Responsibilities & Constraints**
+- Created when the first `PictureOp` of a session arrives; from then on the session's RGBA damage is uploaded into it instead of the shared texture.
+- Pictures are drawn in arrival order, each through a scissor per rectangle. RGBA damage is uploaded for `held.outside(damage)` only.
+- The render thread processes the pictures of every native session and presents the visible one, so no decoder surface waits on a hidden session.
+- A surface is imported, converted and released in the same pass; the layer never keeps a decoder surface.
+
+##### Service Interface (session side, on `SharedFrame`)
+```rust
+impl SharedFrame {
+    /// Queues pictures and replaces the held region, atomically with the pending damage.
+    pub fn push_pictures(&self, ops: Vec<PictureOp>, held: Region);
+    /// The pixels of `region` as shown, RGBA. Blocks until the render thread answers.
+    pub fn read_back(&self, region: &Region, wait: Duration) -> Result<Vec<RectPixels>, ReadBackError>;
+}
+// render side
+pub(super) struct Update { pub damage: Option<Damage>, pub pictures: Vec<PictureOp>, pub held: Region }
+impl SharedFrame { pub(super) fn take_update(&self) -> Update; }
+
+pub enum ReadBackError { NoRenderer, TimedOut, Gpu(String) }
+```
+- Preconditions: `push_pictures` is called with the held region as it stands after the same graphics frame's damage was written.
+- Postconditions: `read_back` returns pixels that include every picture pushed before the call.
+- Invariant: `take_damage` and `take_full` keep their behavior for sessions without pictures (protection tests unchanged).
+
+**Implementation Notes**
+- Validation: GPU tests compare the session picture with a CPU model for interleaved RGBA and picture updates; they skip without a GPU, as `yuv.rs` does.
+- Risk: `read_back` blocks the session's thread; the wait is bounded and counted.
+
+#### Avc444 (`renderer/avc444.rs`, `avc444.wgsl`)
+- Mirrors upstream's `Yuv444Frame`: per surface a 4:4:4 state on the GPU, `apply_main_view`, `apply_auxiliary_view` for both layouts, conversion of rectangles with the reverse filter. Integer arithmetic on loaded texels only.
+- The reference is upstream's public `Yuv444Frame`: the test feeds the same views to both and compares every pixel.
+- Until this test passes, AVC444 updates take the CPU mode (requirement 1.4), which uses `Yuv444Frame` itself.
+
+#### import (`renderer/import.rs`, `import/{dx12,metal,vulkan}.rs`)
+```rust
+pub struct ImportedPlanes { pub luma: wgpu::TextureView, pub chroma: wgpu::TextureView /* + what keeps them valid */ }
+pub fn import(device: &wgpu::Device, surface: &dyn DecoderSurface) -> Result<ImportedPlanes, ImportError>;
+```
+- One function, three `cfg` bodies. All `unsafe` of the layer side lives here, each block with a `// SAFETY:` comment naming the invariant (the handle's lifetime, the texture's format and size, the state it is in).
+- `yuv.rs` gains `convert_views(luma, chroma, …)`; planes in memory are uploaded to two textures and take the same call.
+- On `Err`, the render thread calls `download()`, converts the planes, and reports the failure once; the tap then asks the decoder for planes (requirement 3.5).
+
+### rdp::h264
+
+#### PictureDecoder (`rdp/h264/picture.rs`)
+```rust
+pub trait PictureDecoder: Send {
+    /// One picture for one access unit; never holds a picture back.
+    fn decode(&mut self, access_unit: &[u8]) -> DecoderResult<Picture>;
+    fn name(&self) -> &str;
+    fn output(&self) -> PictureOutput;
+    /// Asks for planes from now on; a decoder that only has planes ignores it.
+    fn use_planes(&mut self);
+}
+pub enum PictureOutput { Planes, Surfaces }
+
+/// Any upstream decoder as a picture decoder.
+pub struct PlanesDecoder { /* Box<dyn H264Decoder>, name */ }
+```
+- `PlanesDecoder` wraps what `find_decoder` returns today (Cisco, VA-API with read-back) and copies `Yuv420Frame`'s rows into a `YuvFrame`. This is all of step 1's decoder side, for every platform (requirements 2.2, 7.1).
+- `DecoderResult` and `DecoderError` are upstream's.
+- Platform decoders, each created for the render adapter published by `display_path`:
+  - **Windows** `media_foundation.rs`: the system's H.264 decoder in low-latency mode on a D3D11 device of that adapter; each output slice is copied on the GPU, both planes, into a pooled NV12 texture with a shareable handle. `download` maps that texture.
+  - **macOS** `video_toolbox.rs`: a synchronous decompression session with IOSurface-backed NV12 output; parameter sets come from the existing `sps` parser.
+  - **Linux** `gstreamer.rs`: the existing pipeline with DMA-BUF caps when GStreamer offers them; the buffer is kept until the surface is dropped.
+- A decoder that cannot be created (no hardware decoder, none free, wrong adapter) is not an error of the connection: `find_decoder` goes on to the next (requirements 3.4, 5.1).
+
+#### Picture path (`rdp/h264/picture.rs`, `connection.rs`)
+```rust
+pub struct PictureChoice { pub path: PicturePath, pub reason: PictureReason }
+pub fn choose_picture_path(facts: &PictureFacts) -> PictureChoice;
+```
+- `PictureFacts`: display path in force, the H.264 codec in force (AVC420 or AVC444), the decoder's `PictureOutput`, the platform's defaults, the override from `ONE_ONE_H264_PICTURE`. Its values: `cpu` (today's path), `convert` (step 1 without step 2), `nocopy` (step 2, then step 1, whatever the defaults say). Unset, the measured defaults decide.
+- Order: `NoCopy`, `GpuConversion`, `CpuConversion` (requirement 4.1). `CpuConversion` means the tap is not installed and the upstream client runs as today (2.4).
+- The defaults are constants per platform, per step and per codec, all `CpuConversion` until `measurements.md` qualifies that combination (9.3, 9.4). AVC420 can become a default before AVC444 is measured (maintainer, 5 December 2026).
+- The choice is made after `graphics_in_force`; it reads the policy and never changes it (4.4).
+- `PictureReason` is an enum with `Display`, as `display_path::Reason` is; it fills `picture_path_reason` (5.4).
+
+### rdp::egfx
+
+#### GfxTap (`rdp/egfx/tap.rs`) and HeldRegions (`held.rs`)
+
+| Field | Detail |
+|-------|--------|
+| Intent | Handle H.264 updates in 1-1, keep the CPU picture correct, forward everything else |
+| Requirements | 1.2, 1.3, 1.4, 2.1, 6.2, 8.1 |
+
+**Responsibilities & Constraints**
+- Implements `DvcProcessor` under `ironrdp_egfx::CHANNEL_NAME` and owns the upstream `GraphicsPipelineClient`, which gets a decoder that only answers the capability filter and is never called.
+- Per message: decompress (ZGFX), walk the PDUs with upstream's decoder, forward runs of untouched PDUs re-wrapped as uncompressed segments, return upstream's replies as its own.
+- H.264 `WireToSurface1`: decode with the connection's `PictureDecoder`, then per update choose the GPU mode or the CPU mode (`Disposition`).
+- Tracks per surface: size, mapping to the output, held region.
+- Reports the codec of each handled update to `CodecErrorPolicy`, as the handler does for the others (6.2).
+
+##### Service Interface
+```rust
+impl GfxTap {
+    pub fn new(inner: GraphicsPipelineClient, decoder: Box<dyn PictureDecoder>, sink: PictureSink) -> Self;
+    /// The upstream client, for `composite_graphics_pipeline`.
+    pub fn pipeline_mut(&mut self) -> &mut GraphicsPipelineClient;
+    /// Pays back every held pixel; afterwards every update takes the CPU mode.
+    pub fn leave_gpu(&mut self, why: PictureReason) -> Result<(), ReadBackError>;
+}
+enum Disposition { Gpu, Cpu }
+```
+- `PictureSink` is the session's `SharedFrame` plus the summary counters.
+- Postcondition of every `process` call: for each surface, the upstream surface holds the true pixels outside the held region.
+- Invariant: updates are decoded in arrival order by one decoder, whatever their disposition.
+
+##### State Management
+- State: `HashMap<SurfaceId, SurfaceState { size, mapping, held: Region }>`, the read-back count, `gpu_allowed: bool` set once by `leave_gpu`.
+- Concurrency: the session's thread only. The render thread sees pictures and the held region through `SharedFrame`.
+
+**Implementation Notes**
+- Integration: `session.rs` calls `composite_graphics_pipeline(tap.pipeline_mut(), &mut image)` after each processed PDU and feeds `present_image_update` with the returned regions, which `ActiveStage` no longer reports for this channel.
+- Validation: differential tests. The same PDU stream through (a) the upstream client alone, (b) the tap with every update in the CPU mode, (c) the tap in the GPU mode followed by `leave_gpu`, must give byte-equal `DecodedImage`s. Streams: the existing fake-decoder tests of `egfx.rs`, synthetic streams with overlapping codecs, surface copies and cache commands, and the spike's recorded streams.
+- Risk: draining outside `ActiveStage` (reset handling, window updates); covered by (a) against (b) on streams without H.264.
+
+## Error Handling
+
+| Failure | Response | Requirement |
+|---------|----------|-------------|
+| Hardware decoder cannot be created | Next decoder; the connection proceeds | 3.4, 5.1 |
+| Import of a surface fails | `download()` for this picture, planes from then on; path becomes `GpuConversion` with a reason | 3.5, 5.2 |
+| Hardware decoder fails on an access unit | The stream cannot be resumed by another decoder mid-way: one automatic reconnect with the hardware decoder disabled for this host until the app restarts | 5.2 |
+| Software decoder fails on an access unit | As today (upstream counts and drops the update) | — |
+| Conversion or presentation fails | The native layer's existing failure path; each tap runs `leave_gpu` and the canvas gets the complete picture | 5.2, 5.3 |
+| `read_back` fails (no device) | The host is asked to send the picture again through the existing resume path; the tap continues in the CPU mode; reason recorded | 5.3, 5.4 |
+| Read-backs above the limit | `leave_gpu` for the session; reason recorded | 1.4 |
+
+Errors are enums with `Display` (`PictureError`, `ImportError`, `ReadBackError`, `PictureReason`); nothing on these paths panics or unwraps. Every change of path is logged once with its reason and shown in the details.
+
+## Testing Strategy
+
+- **Unit**: `Region` against a bitmap model; `HeldRegions` for each command (writers shrink, readers pay back, reset empties); `choose_picture_path` for every combination of facts and override; `PlanesDecoder` against upstream's `to_rgba` for the same input.
+- **Exactness (1.1)**: `convert_views` with rectangles against `Yuv420Frame::to_rgba`; `Avc444` against `Yuv444Frame` for both layouts, luma-only and chroma-only frames; odd sizes and rectangles at picture edges.
+- **Differential (1.2–1.5, 8.1)**: the three-way comparison described under GfxTap.
+- **Decoders (3.6)**: each hardware decoder returns one picture per access unit and matches Cisco's on the spike's streams (ignored without the streams, as `vaapi_returns_every_picture_and_matches_cisco`).
+- **Failure injection (5.x)**: an import that fails, a decoder that fails, `ONE_ONE_RENDERER_FAIL_AFTER` with held pixels.
+- **Frontend**: `hud-format` shows the path and its reason.
+- **Per platform (10)**: Windows host and xrdp host; several sessions, resize, reconnect, a second scale, the injected layer failure; recorded in `validation.md`. Linux CI does not stand for Windows or macOS.
+- Commands: `cargo nextest run`, `cargo test --doc`, `npx vitest run`; `cargo fmt --check` and `cargo clippy -- -D warnings` stay the gate.
+
+## Performance & Measurement
+
+- `summary.rs` logs per connection: H.264 pictures per path, read-backs, and the time from the received update to the presented picture (median and 95th percentile).
+- CPU time per session comes from `scripts/windows/Measure-AppCpu.ps1` on Windows, the Linux profiler of `docs/profiling-linux.md`, and a per-second sampler on macOS.
+- Workloads: typing, scrolling a long log, switching terminal tabs, switching windows (as `rdp-terminal-graphics` 1.2), a window drag, a playing video; AVC420 and AVC444; release builds; same resolution and host per comparison.
+- Baseline first (9.1). The maintainer reads it before step 1 is built.
+
+## Rust conventions (steering `tech.md`, "Rust style")
+
+- States are enums, not flags: `Picture`, `View`, `PictureOutput`, `PicturePath`, `Disposition`. No `bool` parameters in the new signatures.
+- Coordinates are newtypes per space; identifiers (`SurfaceId`) are not bare integers in new code.
+- Failures are `Result` with enum errors that implement `Error` and `Display`; no `unwrap()` outside tests.
+- `unsafe` is confined to `renderer/import/*` and the platform decoder modules, behind safe functions, with a `// SAFETY:` comment on each block.
+- No trait where one function per platform does (`import`); one trait where several implementations exist (`PictureDecoder`, `DecoderSurface`).
+- Dead code goes: `FrameSource` and `upload_source` are removed when their replacement lands.
+
+## Stages
+
+Each stage ends with tests and, from stage 2 on, a measurement. A later stage starts only when the one before is accepted.
+
+1. **Baseline**: summary counters, the environment variable, the details line (always "conversion on the CPU"), `measurements.md` for today's path.
+2. **Tap, CPU mode only**: no visible change; differential tests (a) against (b).
+3. **Step 1, AVC420**: region, held regions, session picture, read-back; measured on the three systems.
+4. **Step 1, AVC444**: the GPU combination; measured.
+5. **Upstream proposal**: a hook to claim a `WireToSurface1` update and a way to supply pixels before a surface is read, with the measurements; adopting a release would shrink the tap.
+6. **wgpu upgrade**: before any import code.
+7. **Step 2, Windows**: probe, decoder, import; measured and validated.
+8. **Step 2, macOS**: the same.
+9. **Step 2, Linux**: the same.
+
+Stages 7 to 9 depend only on the contracts of stage 3 and on stage 6, and do not touch each other's files.
+
+## Decisions of the maintainer (5 December 2026)
+
+- **A hardware decoder that fails while running**: one automatic reconnect with the hardware decoder disabled for that host until the app restarts. This is how requirement 5.2 is met for that failure.
+- **Upstream**: the tap is built now, and the hook proposal goes upstream with the measurements.
+- **wgpu**: upgraded after step 1 and before any import code.
+- **Defaults**: per platform, step and codec.
+
+## Open Questions
+
+- **Device loss with held pixels**: whether both hosts resend the picture on the resume request is unverified.
+- **Read-back frequency** on real hosts decides the limit of the eligibility rule; unknown until stage 3 runs.
+- **One picture per access unit** from the Media Foundation and VideoToolbox decoders is expected for these streams and unproven; the probes decide.

@@ -57,6 +57,7 @@ Skills are located in `.opencode/skills/kiro-*/SKILL.md`
 - `kiro-review` — task-local adversarial review protocol used by reviewer subagents
 - `kiro-debug` — root-cause-first debug protocol used by debugger subagents
 - `kiro-verify-completion` — fresh-evidence gate before success or completion claims
+- Rust work (design, implementation, review) follows the beautiful-rust skills where they apply: `rust-best-practices`, `rust-review`, `rust-port` (plugin `beautiful-rust`, https://github.com/morganlinton/BeautifulRust). Scope and precedence: `.kiro/steering/tech.md`, "Rust style".
 
 ## Development Rules
 - 3-phase approval workflow: Requirements → Design → Tasks → Implementation

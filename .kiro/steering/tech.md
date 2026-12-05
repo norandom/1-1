@@ -28,6 +28,13 @@ TypeScript strict mode; no `any`; shared types mirrored manually between `src/ty
 ### Code Quality
 ESLint 9 + typescript-eslint; `cargo fmt --check` and `cargo clippy -- -D warnings` enforced in CI.
 
+### Rust style
+Maintainer decision, 5 December 2026: Rust code that is written, changed or reviewed follows the beautiful-rust skills where they apply (`rust-best-practices` for writing, `rust-review` for reviews, `rust-port` for ports; source: https://github.com/morganlinton/BeautifulRust). Designs and task briefs for Rust work name the rules that shape them.
+- 1-1 is an application, not a library: the skill's application rules apply (concrete types, simple signatures, no speculative generality). Its library-only rules (semver, `#[non_exhaustive]`, sealed traits) do not.
+- Scope is the code a change touches. Existing code is not rewritten for style alone; a spec may take a module as its subject.
+- Rules that matter most here: invalid states unrepresentable (enums over bool flags, newtypes for ids and units), no `bool` parameters in shared signatures, no clone to quiet the borrow checker, `Result` for failures and no `unwrap()` outside tests, a `// SAFETY:` comment on every `unsafe` block and `unsafe` kept in the smallest module behind a safe API (the platform and GPU interop code).
+- Project rules win where they differ: IronRDP's types and traits are used as upstream defines them, and the CI commands above stay the gate.
+
 ### Testing
 Vitest for frontend; `cargo nextest run` plus `cargo test --doc` for backend; Tri-OS built-app E2E is an active-spec target, not an established baseline. Delta work follows red-green-refactor TDD.
 

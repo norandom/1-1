@@ -1,0 +1,241 @@
+# H.264 pictures on the GPU: implementation plan
+
+Group 1 adds what every later stage is measured with and records today's numbers. Group 2 puts the tap in front of the upstream client without changing what the user sees. Groups 3 and 4 are step 1 (conversion on the GPU) for AVC420 and AVC444. Group 5 drafts the upstream proposal. Group 6 upgrades wgpu, group 7 adds the shared contracts of step 2, and groups 8 to 10 are step 2 on Windows, macOS and Linux. After group 7 each of these three fills only its own modules and can run beside the others; `Cargo.toml` and the lock file are the one shared place, so manifest changes are committed one at a time. Each leaf is one to three hours. Today's path keeps working after every task, and no default changes before its measurement.
+
+Work goes to master directly, one commit per task. Rust code follows steering `tech.md`, "Rust style". Implementation runs in Opus subagents: **xhigh** for 2.3, 2.4, 2.5, 3.4, 3.5, 3.7, 3.8, 4.1, 6.2, 7.1, 7.2, 7.3, 8.2, 8.3, 9.2, 9.3, 10.1 and 10.2 (the upstream seam, GPU and `unsafe` interop, concurrency between the session and the render thread); **high** for the others. Tasks marked "on the machine" need the maintainer's hardware and hosts and are not done by an agent alone.
+
+Decisions of the maintainer on 5 December 2026, recorded in the design: the tap is built now and proposed upstream too; a hardware decoder that fails while running leads to one automatic reconnect; wgpu is upgraded after step 1; defaults are per platform, step and codec.
+
+Review record: the independent task-graph review ran twice. The first pass gave twelve fixes, all applied. The second found one blocking gap (no value of the variable could switch step 2 on before it is a default) and five remarks; all are applied here, on the maintainer's word, without a third pass.
+
+- [ ] 1. Baseline and plumbing
+- [ ] 1.1 Choose the picture path
+  - The three paths (no copy, conversion on the GPU, conversion on the CPU) and their reasons as enums; a pure choice function from the display path in force, the H.264 codec in force, the decoder's output kind, the platform's defaults per step and codec, and `ONE_ONE_H264_PICTURE`: `cpu` is today's path, `convert` is step 1 without step 2, `nocopy` is step 2 and then step 1 whatever the defaults say; unset, the defaults decide. All defaults are "conversion on the CPU".
+  - The choice is made after the codec policy, never changes what is advertised, and travels with the connection's graphics-in-force value.
+  - Done when unit tests cover every combination of facts and override, a test shows the advertised capabilities are equal with every value of the variable, and a connection to an H.264 host logs the chosen path and reason once.
+  - _Boundary: Picture path_
+  - _Requirements: 4.1, 4.2, 4.3, 4.4, 7.4, 9.4_
+- [ ] 1.2 Show the path in the session's details
+  - The graphics observation carries the picture path and its reason; mirrored in `src/types.ts`; the HUD formats one line next to the decoder ("Picture: conversion on the CPU").
+  - Done when a session against an H.264 host shows the line, and the frontend tests cover each path with and without a reason.
+  - _Boundary: Picture path, frontend_
+  - _Requirements: 5.4, 6.1_
+- [ ] 1.3 (P) Count pictures and time them
+  - The per-connection graphics summary logs H.264 pictures per path, read-backs, and the time from a received graphics update to its presented picture (median and 95th percentile) on the native layer, for today's path too.
+  - Done when the summary line of an H.264 session on the native layer shows the counts and both times, and unit tests cover the percentile calculation.
+  - _Boundary: summary, render thread timing_
+  - _Depends: 1.1_
+  - _Requirements: 9.1, 9.2_
+- [ ] 1.4 (P) A CPU sampler for macOS
+  - A script under `scripts/macos/` that samples per second the CPU time of 1-1, its WebKit content process and its GPU process, with the same columns as `scripts/windows/Measure-AppCpu.ps1`.
+  - Done when the script runs on the MacBook without admin rights (that run is on the machine) and `measurements.md` names the command used on each of the three systems (the Windows script, the Linux profiler of `docs/profiling-linux.md`, this script).
+  - _Boundary: scripts_
+  - _Requirements: 9.1_
+- [ ] 1.5 Record today's numbers (on the machine)
+  - Release builds; AVC420 and AVC444; typing, scrolling a long log, switching terminal tabs, switching windows, a window drag, a playing video; Windows host and xrdp host; CPU time per session and the times of 1.3. Windows first, then Linux and macOS.
+  - Done when `measurements.md` holds the table for today's path per platform, with resolution, host and build named, and the maintainer has read it before group 3 starts.
+  - _Requirements: 9.1_
+
+- [ ] 2. The tap, without a visible change
+- [ ] 2.1 (P) The picture contract and decoders that yield pictures
+  - The shared contract: a picture with its planes variant, the picture operation (picture, view, origin in the output, rectangles), the views (AVC420, AVC444 main, AVC444 auxiliary with its layout), and the newtypes for surface rectangles, output points and picture sizes. The decoder seam: one picture per access unit, a name, the output kind. An adapter turns any upstream decoder (Cisco, VA-API with read-back) into one.
+  - Done when a test feeds the same access units to an upstream decoder and to its adapter and the planes convert to identical RGBA, and the newtypes do not convert into each other implicitly.
+  - _Boundary: Picture contract, PictureDecoder_
+  - _Depends: 1.1_
+  - _Requirements: 2.2, 7.1_
+- [ ] 2.2 A tap that forwards everything
+  - A channel processor under the graphics channel's name that owns the upstream client, decompresses each message, walks its PDUs with upstream's types, forwards them re-wrapped as uncompressed segments and returns upstream's replies. The upstream client still owns the real decoder at this point.
+  - Done when recorded and synthetic graphics streams (single and multipart messages, capability exchange, frame acknowledgements) give byte-equal replies and equal handler calls through the tap and through the upstream client alone.
+  - _Boundary: GfxTap_
+  - _Requirements: 8.1_
+- [ ] 2.3 Drain the pipeline from the session
+  - With the tap installed (only when the picture path is not "conversion on the CPU"), the session composites the upstream pipeline into its image after each processed PDU, follows a graphics reset, forwards window updates, and presents the returned regions as it does for regions reported by the stage.
+  - Done when the existing graphics tests of the session and of `egfx.rs` pass in both configurations and a differential test gives byte-equal images and equal presented regions for streams without H.264, with and without the tap.
+  - _Boundary: integration (GfxTap, session)_
+  - _Requirements: 1.5, 8.1_
+- [ ] 2.4 AVC420 handled by the tap, converted on the CPU
+  - The tap owns the connection's picture decoder; the upstream client gets a decoder that only answers the capability filter. AVC420: decode, convert with upstream's own function, write the region rectangles into the upstream surface as uncompressed updates. Decode errors are counted and the update dropped, as upstream does. The observed codec is reported as AVC420, not as uncompressed.
+  - The details line shows the path in effect: "conversion on the CPU" for as long as the tap converts every update on the CPU, whatever the variable asks for.
+  - Done when the differential test gives byte-equal images for AVC420 streams (fake decoders and the spike's recorded streams) through the upstream client alone and through the tap, and the status overlay still names AVC420.
+  - _Boundary: GfxTap_
+  - _Requirements: 1.1, 1.4, 6.2_
+- [ ] 2.5 AVC444 handled by the tap, converted on the CPU
+  - AVC444 and AVC444v2: both views through upstream's 4:4:4 frame per surface (luma-only, chroma-only and combined frames), rectangles written as uncompressed updates; the observed codec is reported as AVC444.
+  - Done when the differential test gives byte-equal images for AVC444 and AVC444v2 streams through the upstream client alone and through the tap.
+  - _Boundary: GfxTap_
+  - _Requirements: 1.1, 1.4, 2.3, 6.2_
+
+- [ ] 3. Step 1 for AVC420
+- [ ] 3.1 (P) Rectangle sets
+  - A region of disjoint surface rectangles: add, subtract, intersects, the parts of a rectangle outside it. Use upstream's region type instead if it subtracts.
+  - Done when property tests compare every operation sequence against a bitmap model on a small grid.
+  - _Boundary: Region_
+  - _Depends: 2.1_
+  - _Requirements: 1.2, 1.3_
+- [ ] 3.2 (P) Converter with plane views and rectangles
+  - The converter takes a luma and a chroma view, a visible size and destination rectangles, and writes only those rectangles of the target; planes in memory are uploaded and take the same call. The unused frame-source enum and the dead upload function go.
+  - Done when GPU tests match upstream's CPU conversion pixel for pixel for I420 and NV12, odd sizes, rectangles at the picture's edge and a coded size larger than the visible size; the `protect-yuv` tests still pass.
+  - _Boundary: YuvConverter_
+  - _Depends: 2.1_
+  - _Requirements: 1.1, 2.1, 7.1_
+- [ ] 3.3 Pictures and the held region in the frame store
+  - The session's frame store queues picture operations and holds the held region, replaced atomically with the pending damage; the render side takes damage, pictures and region in one step. The RGBA damage API keeps its behavior.
+  - Done when unit tests show the three are always taken consistently under concurrent writes, and the `protect-shared-frame` tests pass unchanged.
+  - _Boundary: SharedFrame_
+  - _Depends: 2.1, 3.1_
+  - _Requirements: 1.3_
+- [ ] 3.4 One GPU picture per H.264 session
+  - A session's first picture creates its own picture texture; from then on its RGBA damage is uploaded there, only outside the held region, and its pictures are drawn in arrival order, clipped to their rectangles. The render thread processes the pictures of every native session and presents the visible one; sessions without pictures keep the shared texture.
+  - The drawing rules also exist as a CPU model (planes converted with upstream's function), which is the reference of the GPU test and the render-side stand-in of 3.7.
+  - Done when a GPU test with interleaved RGBA and picture updates, across several takes and a session switch, equals the CPU model pixel for pixel, and two sessions (one with pictures, one without) both show correctly when switched.
+  - _Boundary: SessionPicture, render thread_
+  - _Depends: 3.2, 3.3_
+  - _Requirements: 1.3, 2.1_
+- [ ] 3.5 Read back what is shown
+  - The session can ask for the pixels of a region as shown; the render thread answers after drawing every queued picture; the wait is bounded; no renderer, a timeout and a GPU error are distinct failures. Read-backs are counted in the summary.
+  - Done when a GPU test reads back exactly the pixels of the model after queued pictures, and tests cover the three failures without blocking past the bound.
+  - _Boundary: SessionPicture, SharedFrame_
+  - _Requirements: 1.2, 5.3_
+- [ ] 3.6 (P) The held regions of a connection
+  - Per surface: size, mapping to the output, held region. Updates that write a destination shrink it; surface copies and cache stores whose source touches it are readers; delete, create and reset empty it. Eligible for the GPU: the session has a GPU picture, the surface is mapped unscaled to the output and not to a window, read-backs are below the limit.
+  - Done when unit tests cover every graphics command as writer, reader or neither, and every eligibility condition.
+  - _Boundary: HeldRegions_
+  - _Depends: 3.1_
+  - _Requirements: 1.2, 1.3, 1.4_
+- [ ] 3.7 The tap sends AVC420 pictures to the GPU
+  - Per update the tap chooses GPU or CPU by eligibility. GPU: a picture operation to the frame store and the rectangles into the held region. Before a reader is forwarded, the surface's held pixels are read back and written into the upstream surface as an uncompressed update. Leaving the GPU pays back everything and keeps the CPU conversion from then on, with a reason.
+  - The differential test answers read-backs from the CPU model of 3.4, so it runs without a GPU and in CI; where a GPU is present the same test also runs against the real render thread.
+  - Done when the three-way differential test (upstream alone, tap on the CPU, tap on the GPU followed by leaving it) gives byte-equal images for streams with overlapping codecs, surface copies and cache commands on H.264 areas, and a session with `ONE_ONE_H264_PICTURE=convert` shows "conversion on the GPU".
+  - _Boundary: integration (GfxTap, HeldRegions, SharedFrame)_
+  - _Depends: 2.4, 3.4, 3.5, 3.6_
+  - _Requirements: 1.2, 1.3, 1.4, 2.1, 2.4_
+- [ ] 3.8 Fallback and failures of step 1
+  - A switch to the canvas leaves the GPU first, so the canvas gets the complete picture without a reconnect. If the read-back fails, the host is asked to send the picture again through the existing resume path, the tap continues on the CPU, and the details give the reason. A path that cannot start falls to the next one without failing the connection.
+  - Done when the injected layer failure (`ONE_ONE_RENDERER_FAIL_AFTER`) with held pixels ends on the canvas with an image equal to the reference stream's, a forced read-back failure leaves a session that keeps updating with the reason shown, and neither reconnects.
+  - _Boundary: integration (session, GfxTap, render thread)_
+  - _Requirements: 1.5, 5.1, 5.2, 5.3, 5.4_
+- [ ] 3.9 Measure and check step 1 for AVC420 (on the machine)
+  - The measurement of 1.5 repeated with `cpu` and `convert` on the same build, on Windows, Linux and macOS; several sessions at once, a resize, a reconnect, a monitor with another scale, the injected failure; Windows host and xrdp host; read-backs per session noted. The injected failure also answers the design's open question: whether each host sends the picture again on the resume request when held pixels cannot be read back.
+  - A platform's default for AVC420 becomes "conversion on the GPU" only where CPU time is lower and the time to the picture is not longer; where a default changes, the codec guide in `docs/` and steering `tech.md` say so.
+  - Done when `measurements.md` and `validation.md` hold the results per platform, naming what was not checked, and the defaults match them.
+  - _Requirements: 7.1, 7.2, 9.2, 9.3, 9.4, 10.1, 10.2, 10.3_
+
+- [ ] 4. Step 1 for AVC444
+- [ ] 4.1 The two views on the GPU
+  - Per surface a 4:4:4 state on the GPU that mirrors upstream's frame: applying the main view, applying the auxiliary view for both layouts, converting rectangles with the reverse filter; integer arithmetic on loaded texels.
+  - Done when GPU tests equal upstream's frame pixel for pixel for both layouts, luma-only and chroma-only frames, odd sizes and edge rectangles.
+  - _Boundary: Avc444_
+  - _Depends: 3.2_
+  - _Requirements: 1.1, 2.3_
+- [ ] 4.2 AVC444 through the tap on the GPU
+  - Main and auxiliary views become picture operations for the session's GPU picture; the held region and the readers work as for AVC420; the CPU model of 3.4 gains the two views through upstream's frame. Until 4.1 passes on a platform, AVC444 stays on the CPU there.
+  - Done when the three-way differential test passes for AVC444 and AVC444v2 streams with readers and overlapping codecs.
+  - _Boundary: integration (GfxTap, SessionPicture, Avc444)_
+  - _Depends: 2.5, 3.7, 4.1_
+  - _Requirements: 1.2, 2.3_
+- [ ] 4.3 Measure and check step 1 for AVC444 (on the machine)
+  - As 3.9, for AVC444, on the three systems; small colored text compared by screenshot with today's path.
+  - Done when `measurements.md` and `validation.md` hold the results and the AVC444 defaults match them.
+  - _Requirements: 9.2, 9.3, 9.4, 10.1, 10.2, 10.3_
+
+- [ ] 5. Draft the upstream proposal
+  - A hook that lets a handler claim a `WireToSurface1` update, and a way to supply pixels before a surface is read, with the measurements of 1.5, 3.9 and 4.3 and a sketch of how the tap shrinks. Written to `upstream-proposal.md` in this spec; the maintainer posts it.
+  - Done when the file names the two additions with signatures against the pinned upstream version and states what 1-1 keeps doing until a release carries them.
+  - _Depends: 4.3_
+  - _Requirements: 8.2, 8.3_
+
+- [ ] 6. Upgrade wgpu
+- [ ] 6.1 Choose the version
+  - Read the release notes and `wgpu-hal` documentation of the current wgpu for the three imports step 2 needs (a shared handle on DX12, IOSurface planes on Metal, DMA-BUF on Vulkan), NV12 plane views per backend, and how an imported texture's initial state is declared.
+  - Done when `research.md` names the target version and, per backend, the import calls with their signatures as read in that version's documentation.
+  - _Requirements: 3.1_
+- [ ] 6.2 Upgrade and keep the layer equal
+  - Move the renderer and the three native layers to the chosen version without changing behavior.
+  - Done when the Rust tests including `protect-yuv`, `protect-shared-frame` and `protect-display-path` pass, CI is green on the three systems, and a session shows on the native layer of each system (on the machine), recorded in `validation.md`.
+  - _Boundary: renderer, native layers_
+  - _Requirements: 3.1, 7.3_
+
+- [ ] 7. Shared contracts of step 2
+- [ ] 7.1 Decoder surfaces in the renderer
+  - The surface variant of a picture: a platform handle, the visible size, the color matrix, a download to planes. The three handle types (shared NV12 on Windows, IOSurface NV12 on macOS, DMA-BUF NV12 on Linux) and one import function per platform, each returning "not supported" for now. The render thread imports, converts and releases in one pass; if the import fails it downloads that picture, converts the planes and reports the failure once.
+  - Done when a GPU test with a fake surface shows its picture drawn from the download with exactly one failure reported, and the three platforms build with their stubs.
+  - _Boundary: Picture contract, import, render thread_
+  - _Depends: 3.7, 6.2_
+  - _Requirements: 3.1, 3.5, 7.3_
+- [ ] 7.2 Hardware decoders in the decoder search
+  - The render adapter's identity is published for the decoders. The decoder search tries the platform's hardware decoder first, through one hook per platform that reports "not available" for now, and goes on when it cannot be created. The choice yields "no copy" when the decoder outputs surfaces. After a reported import failure the tap asks the decoder for planes and the path becomes "conversion on the GPU" with a reason.
+  - Done when a test with a fake surface decoder shows "no copy" chosen, then after a reported import failure planes from the next access unit on, the changed path and its reason, and no picture lost; with the hooks reporting "not available" the search result equals today's.
+  - _Boundary: integration (PictureDecoder, Picture path, GfxTap)_
+  - _Depends: 7.1_
+  - _Requirements: 3.4, 4.1, 5.1, 5.2, 7.2, 7.4_
+- [ ] 7.3 A hardware decoder that fails while running
+  - On a decode failure of a hardware decoder the session reconnects once by itself with the hardware decoder disabled for that host until the app restarts; the details give the reason (maintainer decision of 5 December 2026, recorded in the design).
+  - Done when a session test with a hardware decoder that fails on the nth access unit shows one reconnect, the software decoder afterwards and the reason, and no second reconnect on a further failure.
+  - _Boundary: session, Picture path_
+  - _Requirements: 5.2, 5.4_
+
+- [ ] 8. Step 2 on Windows
+- [ ] 8.1 (P) Probe the system decoder
+  - `probes/windows-mf-h264`: the Media Foundation H.264 decoder in low-latency mode on a D3D11 device of a chosen adapter; one picture per access unit on the spike's streams; both planes copied on the GPU into a shareable NV12 texture; the handle opened on a wgpu D3D12 device and sampled through plane views; whether the decoder is D3D12-aware.
+  - Done when `probes/windows-mf-h264/results-<date>.md` states, per test machine and GPU vendor, pictures per access unit, equality with Cisco's output, whether the handle opens and samples correctly, and the D3D12-aware answer.
+  - _Boundary: probe only_
+  - _Depends: 6.1_
+  - _Requirements: 3.3, 3.6_
+- [ ] 8.2 The Windows decoder
+  - A picture decoder on the system's H.264 decoder for the render adapter, behind the Windows hook of 7.2, with a pool of shareable NV12 textures, surfaces that return to the pool when dropped, and a download; not created when the adapter has no hardware decoder or none is free. All `unsafe` stays in this module behind safe functions.
+  - Done when it returns one picture per access unit and its downloads match Cisco's pictures on the spike's streams (ignored without the streams), and creation fails cleanly on the software adapter.
+  - _Boundary: media_foundation_
+  - _Depends: 7.2, 8.1_
+  - _Requirements: 3.1, 3.2, 3.3, 3.4, 3.6_
+- [ ] 8.3 Import on DX12
+  - The shared NV12 handle opened on the layer's device and wrapped as two plane views, valid for the pass; failures are errors, not panics.
+  - Done when a GPU test on Windows converts an imported surface to the same pixels as its download, an invalid handle gives the import error that triggers the download fallback, and, on the machine, a session against an H.264 host started with `ONE_ONE_H264_PICTURE=nocopy` shows "Picture: no copy" with the hardware decoder's name.
+  - _Boundary: import (dx12)_
+  - _Depends: 7.1, 8.2_
+  - _Requirements: 3.1, 3.5_
+- [ ] 8.4 Measure and check step 2 on Windows (on the machine)
+  - As 3.9 with the hardware decoder, AVC420 and AVC444, both hosts; `cpu`, `convert` and `nocopy` measured on the same build; a machine with two GPUs if available.
+  - Done when `measurements.md` and `validation.md` hold the results and a Windows default is "no copy" only where it qualifies against step 1 on that build.
+  - _Requirements: 9.2, 9.3, 9.4, 10.1, 10.2, 10.3_
+
+- [ ] 9. Step 2 on macOS
+- [ ] 9.1 (P) Probe VideoToolbox
+  - `probes/macos-vt-h264`: a synchronous decompression session with IOSurface-backed NV12 output fed from the spike's streams (parameter sets from the existing parser); one picture per access unit; each plane as a Metal texture sampled through wgpu.
+  - Done when `probes/macos-vt-h264/results-<date>.md` states pictures per access unit, equality with Cisco's output and whether both planes sample correctly, on Apple silicon.
+  - _Boundary: probe only_
+  - _Depends: 6.1_
+  - _Requirements: 3.3, 3.6_
+- [ ] 9.2 The macOS decoder
+  - The framework crates added for macOS only; a picture decoder on VideoToolbox behind the macOS hook of 7.2, with surfaces that keep their pixel buffer alive and a download. `unsafe` stays in this module.
+  - Done when it returns one picture per access unit and matches Cisco's pictures on the spike's streams (ignored without them), and Linux and Windows builds are unchanged.
+  - _Boundary: video_toolbox_
+  - _Depends: 7.2, 9.1_
+  - _Requirements: 3.1, 3.2, 3.3, 3.4, 3.6_
+- [ ] 9.3 Import on Metal
+  - The two planes of an IOSurface as textures on the layer's device, wrapped as plane views.
+  - Done when a GPU test on macOS converts an imported surface to the same pixels as its download, a failed import triggers the download fallback, and, on the machine, a session against an H.264 host started with `ONE_ONE_H264_PICTURE=nocopy` shows "Picture: no copy" with the hardware decoder's name.
+  - _Boundary: import (metal)_
+  - _Depends: 7.1, 9.2_
+  - _Requirements: 3.1, 3.5_
+- [ ] 9.4 Measure and check step 2 on macOS (on the machine)
+  - As 8.4 on the MacBook, including a Retina scale.
+  - Done when `measurements.md` and `validation.md` hold the results and the macOS defaults match them.
+  - _Requirements: 9.2, 9.3, 9.4, 10.1, 10.2, 10.3_
+
+- [ ] 10. Step 2 on Linux
+- [ ] 10.1 (P) Surfaces from the VA-API decoder
+  - A second output mode of the GStreamer decoder, behind the Linux hook of 7.2, that negotiates DMA-BUF when GStreamer offers it and returns surfaces (descriptors, offsets, pitches, modifier) that keep their buffer alive, with a download; otherwise the existing mode. `unsafe` stays in this module.
+  - Done when on the reference machine it returns one picture per access unit and its downloads match Cisco's pictures on the spike's streams, and with an older GStreamer it yields planes as before.
+  - _Boundary: gstreamer_
+  - _Depends: 7.2_
+  - _Requirements: 3.1, 3.2, 3.4, 3.6_
+- [ ] 10.2 Import on Vulkan
+  - A DMA-BUF surface as two plane views on the layer's Vulkan device; on the GL backend or without the needed device support the import fails with an error.
+  - Done when a GPU test on the reference machine converts an imported surface to the same pixels as its download, the GL backend takes the download fallback, and, on the machine, a session against an H.264 host started with `ONE_ONE_H264_PICTURE=nocopy` shows "Picture: no copy" with the hardware decoder's name.
+  - _Boundary: import (vulkan)_
+  - _Depends: 7.1, 10.1_
+  - _Requirements: 3.1, 3.5_
+- [ ] 10.3 Measure and check step 2 on Linux (on the machine)
+  - As 8.4 on the reference machine (Hyprland and KDE), Intel; other vendors noted as not checked unless available.
+  - Done when `measurements.md` and `validation.md` hold the results and the Linux defaults match them.
+  - _Requirements: 9.2, 9.3, 9.4, 10.1, 10.2, 10.3_
