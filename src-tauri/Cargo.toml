@@ -91,6 +91,13 @@ rustls-native-certs = "0.8"
 # provider explicitly and disable the aws-lc-rs defaults.
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+# Cisco OpenH264 download (rdp/h264/cisco.rs): the reqwest the updater already
+# builds; `rustls-no-provider` uses the ring provider installed at start, so
+# the default features (aws-lc-rs) stay off.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
+# Cisco ships OpenH264 as .bz2; the default backend is libbz2-rs-sys, a
+# pure-Rust libbzip2 (no C toolchain, no system library).
+bzip2 = "0.6"
 wgpu = "24"
 pollster = "0.4"
 raw-window-handle = "0.6"

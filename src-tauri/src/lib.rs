@@ -120,6 +120,9 @@ pub fn run() {
             ));
             library_store.attach_share_grants(Arc::clone(&share_grants));
             app.manage(share_grants);
+            // rdp-terminal-graphics task 7: where Cisco's OpenH264 is kept.
+            // Nothing is read or downloaded here; only the settings do.
+            app.manage(rdp::h264::cisco::CiscoOpenH264::for_app(&data_dir));
             let settings_store = SettingsStore::new(data_dir);
             let renderer_setting = settings_store.renderer_at_startup();
             let session_manager = SessionManager::new();
@@ -278,6 +281,9 @@ pub fn run() {
             // Settings commands
             commands::settings::get_settings,
             commands::settings::update_settings,
+            commands::openh264::openh264_status,
+            commands::openh264::openh264_download,
+            commands::openh264::openh264_remove,
             // Task 5.3 (Req 12.2/12.7/12.10): E2E test-support commands.
             // The cfg attributes compile these match arms out of production
             // builds, so the commands are not registered there at all.

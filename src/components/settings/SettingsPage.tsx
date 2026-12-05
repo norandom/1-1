@@ -1,5 +1,6 @@
 import { version } from '../../../package.json';
 import { UpdateSettings } from './UpdateSettings';
+import { H264DecoderSetting } from './H264DecoderSetting';
 import { useEffect } from 'react';
 import { motion } from 'framer-motion';
 import { Sun, Moon, MonitorCog } from 'lucide-react';
@@ -304,6 +305,10 @@ export function SettingsPage() {
                   </SelectContent>
                 </Select>
               </div>
+
+              <Separator />
+
+              <H264DecoderSetting />
             </CardContent>
           </Card>
 

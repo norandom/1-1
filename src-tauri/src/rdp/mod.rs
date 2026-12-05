@@ -22,6 +22,9 @@ pub mod frame_delivery;
 #[cfg(feature = "test-support")]
 pub mod frame_spy;
 pub mod frame_transport;
+/// rdp-terminal-graphics task 7: Cisco's OpenH264, pinned and downloaded
+/// only on the user's request.
+pub mod h264;
 pub mod idle_preview;
 pub mod input;
 pub mod legacy_security;

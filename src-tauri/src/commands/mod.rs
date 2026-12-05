@@ -6,6 +6,7 @@ pub(crate) mod folder_share;
 pub(crate) mod launch;
 pub mod library;
 pub mod native_clipboard;
+pub mod openh264;
 pub mod peer_identity;
 pub mod session;
 pub mod settings;

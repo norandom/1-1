@@ -25,7 +25,8 @@ Amendment of 5 December 2026, approved by the maintainer the same day:
   - The table in the design: EGFX sets, `support_dyn_vc_gfx_protocol` and `BitmapCodecs` per value; AVC variants supported only when advertised; RemoteFX (0x3) supported for every value. Tests pin each value's capabilities and that Automatic is byte-for-byte today's advertisement.
   - _Depends: 5_
   - _Requirements: 3.1, 4.2, 4.3, 4.4, 4.6, 8.1_
-- [ ] 7. Pin and download Cisco's OpenH264
+- [x] 7. Pin and download Cisco's OpenH264
+  - Done 5 December 2026: OpenH264 2.6.0 pinned (the bindings' commit c2e7c4a3 is v2.6.0 plus four commits with no API change; libraries ABI 8), with HTTPS URL and library SHA-256 for Linux x86_64/aarch64, Windows x64 and macOS arm64/x86_64 matching Cisco's published MD5; `rdp/h264/cisco.rs` (status, install, remove), the `openh264_status`/`openh264_download`/`openh264_remove` commands, pure-Rust `bzip2`, and the settings row with Cisco's required attribution. For task 8: 0.8.1's checked `from_blob_path` has wrong Linux hashes and refuses Cisco's Linux files.
   - Find the Cisco release matching `openh264-sys2` 0.8.1; record per-target URLs and SHA-256 in `rdp/h264/cisco.rs`. Download command (user-initiated only), bz2, hash check, atomic write to the app data directory; settings row with status and Remove. Tests: hash mismatch refused and nothing left behind, no request without the command.
   - _Requirements: 5.1, 5.2, 5.3, 5.4_
 - [ ] 8. Hand the decoder to the graphics pipeline

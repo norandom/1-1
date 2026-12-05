@@ -424,6 +424,23 @@ export async function installUpdate(onProgress: (progress: UpdateProgress) => vo
   return invoke<void>('install_update', { progress });
 }
 
+/** Cisco's OpenH264 in the app data folder; mirrors `rdp::h264::cisco::Status`. */
+export type OpenH264Status =
+  | { state: 'unavailable' }
+  | { state: 'notInstalled'; release: string; host: string; url: string; downloadBytes: number }
+  | { state: 'installed'; release: string; path: string }
+  | { state: 'mismatch'; release: string; path: string };
+export function openh264Status(): Promise<OpenH264Status> {
+  return invoke('openh264_status');
+}
+/** The only request for the library: called from the user's confirmed click. */
+export function openh264Download(): Promise<OpenH264Status> {
+  return invoke('openh264_download');
+}
+export function openh264Remove(): Promise<OpenH264Status> {
+  return invoke('openh264_remove');
+}
+
 /** The arguments 1-1 was started with, once; `null` when there were none. */
 export function takeLaunchArgs(): Promise<string[] | null> {
   return invoke('take_launch_args');
