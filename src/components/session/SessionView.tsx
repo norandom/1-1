@@ -20,7 +20,7 @@ import {
   resolveUrlAction,
   type ConnectController,
 } from '../../lib/session-attach';
-import { createKeyTranslator } from '../../lib/keyboard-input';
+import { createKeyTranslator, effectiveKeyMode } from '../../lib/keyboard-input';
 import {
   createTrailingResizeScheduler,
   type ResizeScheduler,
@@ -95,9 +95,11 @@ function SessionContent() {
     : undefined;
   const profile = normalizeHostProfile(connectionInfo?.hostProfile);
   // Spec rdp-keyboard-layout: characters as Unicode, Super as Ctrl.
+  // A server that did not announce Unicode keyboard events gets keys.
+  const keys = effectiveKeyMode(profile.keyboardKeys, sessionResolution?.charactersUnsupported === true);
   const keyTranslator = useMemo(
-    () => createKeyTranslator({ keys: profile.keyboardKeys, superAsCtrl: profile.superAsCtrl }, sendKeyAction),
-    [profile.keyboardKeys, profile.superAsCtrl, sendKeyAction],
+    () => createKeyTranslator({ keys, superAsCtrl: profile.superAsCtrl }, sendKeyAction),
+    [keys, profile.superAsCtrl, sendKeyAction],
   );
   useEffect(() => {
     if (!sessionId || status !== 'connected') return;

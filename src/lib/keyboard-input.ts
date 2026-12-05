@@ -9,6 +9,11 @@
 
 export type KeyMode = 'automatic' | 'physical';
 
+/** The mode in force: Automatic falls back to keys for a server that takes no characters. */
+export function effectiveKeyMode(mode: KeyMode, charactersUnsupported: boolean): KeyMode {
+  return charactersUnsupported ? 'physical' : mode;
+}
+
 export type KeyAction =
   | { kind: 'scancode'; code: string; isDown: boolean }
   | { kind: 'text'; text: string };

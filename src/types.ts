@@ -136,6 +136,8 @@ export interface SessionInfo {
   pointer?: PointerImage | null;
   /** The keyboard layout the connection reported (spec rdp-keyboard-layout). */
   keyboard?: ReportedLayout | null;
+  /** The server did not announce Unicode keyboard events: characters go as keys. */
+  charactersUnsupported?: boolean;
   id: string;
   connectionId: string;
   connectionName: string;

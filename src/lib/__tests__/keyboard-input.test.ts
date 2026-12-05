@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createKeyTranslator, decideKey, type KeyAction } from '../keyboard-input';
+import { createKeyTranslator, decideKey, effectiveKeyMode, type KeyAction } from '../keyboard-input';
 
 type Init = Partial<{
   key: string; code: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean;
@@ -123,5 +123,17 @@ describe('the key translator (spec rdp-keyboard-layout 4.2, 5.1)', () => {
     up({ key: 'e', code: 'KeyE' });
     up({ key: 'Meta', code: 'MetaLeft' });
     expect(sent).toEqual([scan('MetaLeft', true), scan('KeyE', true), scan('KeyE', false), scan('MetaLeft', false)]);
+  });
+});
+
+describe('effectiveKeyMode', () => {
+  it('sends keys to a server that announced no Unicode keyboard events', () => {
+    expect(effectiveKeyMode('automatic', true)).toBe('physical');
+    expect(effectiveKeyMode('physical', true)).toBe('physical');
+  });
+
+  it('keeps the chosen mode for a server that takes characters', () => {
+    expect(effectiveKeyMode('automatic', false)).toBe('automatic');
+    expect(effectiveKeyMode('physical', false)).toBe('physical');
   });
 });

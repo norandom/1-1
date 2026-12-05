@@ -78,6 +78,10 @@ pub struct SessionInfo {
     /// The keyboard layout the connection reported (spec rdp-keyboard-layout).
     #[serde(default)]
     pub keyboard: Option<crate::keyboard::report::ReportedLayout>,
+    /// The server did not announce Unicode keyboard events
+    /// ([MS-RDPBCGR] 2.2.7.1.6, INPUT_FLAG_UNICODE): characters must go as keys.
+    #[serde(default)]
+    pub characters_unsupported: bool,
     #[serde(default)]
     pub idle_preview_state: IdlePreviewState,
     pub idle_preview_updated_at: Option<DateTime<Utc>>,
@@ -358,6 +362,8 @@ struct SessionActor {
     pointer: crate::rdp::remote_pointer::RemotePointer,
     /// The keyboard layout this connection reported (spec rdp-keyboard-layout).
     keyboard: Option<crate::keyboard::report::ReportedLayout>,
+    /// The connected server did not announce Unicode keyboard events.
+    characters_unsupported: bool,
     idle_preview: IdlePreview,
     idle_preview_updated_at: Option<DateTime<Utc>>,
     clipboard_epoch: String,
@@ -423,6 +429,7 @@ impl SessionActor {
             id,
             pointer: Default::default(),
             keyboard: None,
+            characters_unsupported: false,
             idle_preview: IdlePreview::new(false, false, tokio::time::Instant::now()),
             idle_preview_updated_at: None,
             config,
@@ -488,6 +495,24 @@ impl SessionActor {
         }
     }
 
+    /// What the server said it accepts as input. Characters go as Unicode
+    /// events only to a server that announced them; the view sends keys
+    /// otherwise.
+    fn note_input_support(&mut self, flags: ironrdp_pdu::rdp::capability_sets::InputFlags) {
+        use ironrdp_pdu::rdp::capability_sets::InputFlags;
+        self.characters_unsupported = !flags.contains(InputFlags::UNICODE);
+        log::info!(
+            "Session {} server input: {:?}; characters go as {}",
+            self.id,
+            flags,
+            if self.characters_unsupported {
+                "keys (no Unicode events announced)"
+            } else {
+                "Unicode events when Keys is Automatic"
+            }
+        );
+    }
+
     /// Build a SessionInfo snapshot from the current actor state.
     fn build_info(&self) -> SessionInfo {
         let mut network = self.network.clone().or_else(|| {
@@ -510,6 +535,7 @@ impl SessionActor {
             hide_local_cursor: connected && self.pointer.is_hidden(),
             pointer: self.pointer.image().filter(|_| connected).cloned(),
             keyboard: self.keyboard.clone().filter(|_| connected),
+            characters_unsupported: connected && self.characters_unsupported,
             display_paused: connected && self.idle_preview.is_manually_paused(),
             display_pause_available: connected && unavailable.is_none(),
             display_pause_unavailable_reason: unavailable.filter(|_| connected).map(str::to_owned),
@@ -1094,6 +1120,7 @@ impl SessionActor {
                 self.width = connection_result.desktop_size.width as u32;
                 self.height = connection_result.desktop_size.height as u32;
                 self.reset_idle_preview(connection_result.suppress_output_support);
+                self.note_input_support(connection_result.input_flags);
                 self.publish_info();
 
                 // Run the real RDP session loop
@@ -2241,6 +2268,7 @@ impl SessionActor {
                     self.width = connection_result.desktop_size.width as u32;
                     self.height = connection_result.desktop_size.height as u32;
                     self.reset_idle_preview(connection_result.suppress_output_support);
+                    self.note_input_support(connection_result.input_flags);
                     self.publish_info();
                     log::info!(
                         "Reconnected session {} (real RDP) on attempt {}",
@@ -3130,6 +3158,7 @@ impl SessionManager {
             hide_local_cursor: false,
             pointer: None,
             keyboard: None,
+            characters_unsupported: false,
             display_paused: false,
             display_pause_available: false,
             display_pause_unavailable_reason: None,
@@ -5299,6 +5328,18 @@ mod tests {
             assert_eq!(actor.pending_resize, Some((1280, 720)));
             actor.queue_resize(1280, 720, Some(140));
             assert_eq!(actor.pending_resize, Some((1280, 720)));
+        }
+
+        /// A server that did not announce Unicode keyboard events gets keys.
+        #[tokio::test]
+        async fn characters_go_as_keys_to_a_server_without_unicode_input() {
+            use ironrdp_pdu::rdp::capability_sets::InputFlags;
+            let mut actor = actor_at(1280, 720);
+            actor.state = SessionState::Connected;
+            actor.note_input_support(InputFlags::SCANCODES | InputFlags::UNICODE);
+            assert!(!actor.build_info().characters_unsupported);
+            actor.note_input_support(InputFlags::SCANCODES | InputFlags::FASTPATH_INPUT);
+            assert!(actor.build_info().characters_unsupported);
         }
 
         /// A failed reactivation reconnects with the size that was asked
