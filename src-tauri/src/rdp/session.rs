@@ -1,4 +1,5 @@
 mod desktop_updates;
+mod summary;
 
 use chrono::{DateTime, Utc};
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
@@ -1223,11 +1224,15 @@ impl SessionActor {
         let activation_factory = connection_result.activation_factory.clone();
         let active_stage =
             crate::rdp::client::active_stage_from_connection_result(connection_result);
+        // Spec rdp-terminal-graphics 9.1: one summary line per connection.
+        let started = tokio::time::Instant::now();
+        let usage_at_start = summary::ProcessUsage::now();
+        let observed = Arc::clone(&codec_policy);
 
         // Both transports split identically: upstream's `split_tokio_framed`
         // only needs `AsyncRead + AsyncWrite + Unpin + Sync`, which the TLS
         // stream and the in-memory duplex both satisfy.
-        match transport {
+        let reason = match transport {
             SessionTransport::Tls(framed) => {
                 let (reader, writer) = ironrdp_tokio::split_tokio_framed(*framed);
                 self.run_framed_session_loop(
@@ -1261,7 +1266,21 @@ impl SessionActor {
                 )
                 .await
             }
-        }
+        };
+        let graphics = observed.observation();
+        let summary = summary::ConnectionSummary {
+            session: &self.id,
+            graphics: &graphics,
+            totals: self.network_counters.as_ref().map(|c| c.totals()),
+            elapsed: started.elapsed(),
+            width: self.width,
+            height: self.height,
+            start: usage_at_start,
+            end: summary::ProcessUsage::now(),
+            ended: &format!("{reason:?}"),
+        };
+        log::info!("{}", summary.line());
+        reason
     }
 
     fn reset_idle_preview(&mut self, supported: bool) {
