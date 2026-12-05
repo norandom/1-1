@@ -43,6 +43,10 @@
     "category": "Utility",
     "shortDescription": "Remote desktop client",
     "longDescription": "1-1 is a remote desktop client for Windows, macOS, and Linux.",
+    "licenseFile": "licenses/notices.rtf",
+    "resources": {
+      "licenses/notices.txt": "licenses/notices.txt"
+    },
     "windows": {
       "webviewInstallMode": {
         "type": "downloadBootstrapper"

@@ -63,6 +63,10 @@ jobs:
             node node_modules/@tauri-apps/cli/tauri.js build --target '${{ matrix.target }}' --bundles dmg,app --config "$env:RUNNER_TEMP/preview-config.json" -- --locked
             if ($LASTEXITCODE -ne 0) { throw 'macOS build failed' }
             $bundle = 'src-tauri/target/${{ matrix.target }}/release/bundle'
+            $images = @(Get-ChildItem "$bundle/dmg" -Filter '*.dmg' | ForEach-Object FullName)
+            if ($images.Count -eq 0) { throw 'No disk image built' }
+            bash scripts/macos/add-dmg-notices.sh src-tauri/licenses/notices.rtf @images
+            if ($LASTEXITCODE -ne 0) { throw 'Adding licence and notices to the disk image failed' }
           }
           New-Item -ItemType Directory -Force preview-assets | Out-Null
           Get-ChildItem $bundle -Recurse -File | Where-Object { $_.Name -match '\.(exe|sig|dmg|tar\.gz)$' } | Copy-Item -Destination preview-assets

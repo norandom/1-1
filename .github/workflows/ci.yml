@@ -286,6 +286,8 @@ jobs:
         run: npm ci
       - name: Build Tauri bundle
         run: npx tauri build --target ${{ matrix.target }}
+      - name: Add licence and notices to the disk image
+        run: bash scripts/macos/add-dmg-notices.sh src-tauri/licenses/notices.rtf src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
       - name: Publish macOS bundle
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
