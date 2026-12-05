@@ -156,7 +156,7 @@ async fn tcp_connect(target: &ConnectionTarget<'_>) -> Result<TcpStream, RdpErro
     Ok(stream)
 }
 
-/// Build the IronRDP connector Config.
+/// Build the IronRDP connector Config with the host's own Graphics setting.
 /// `pub(crate)` seam (task 3.5): the baseline harnesses reuse the production
 /// config builder so synthetic fixtures decode through a production-shaped
 /// connector state; behavior is unchanged.
@@ -165,6 +165,24 @@ pub(crate) fn build_connector_config(
     password: &str,
     width: u32,
     height: u32,
+) -> connector::Config {
+    build_connector_config_with_codecs(
+        config,
+        password,
+        width,
+        height,
+        crate::rdp::codec_policy::CodecPolicy::new(config.host_profile.graphics),
+    )
+}
+
+/// [`build_connector_config`] with the graphics advertisement of the choice
+/// in force (spec rdp-terminal-graphics, see `attempt_rdp_connection_with_share`).
+pub(crate) fn build_connector_config_with_codecs(
+    config: &ConnectionConfig,
+    password: &str,
+    width: u32,
+    height: u32,
+    codecs: crate::rdp::codec_policy::CodecPolicy,
 ) -> connector::Config {
     use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
     use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
@@ -275,7 +293,7 @@ pub(crate) fn build_connector_config(
         relative_mouse_input: false,
         bitmap: Some(connector::BitmapConfig {
             color_depth: profile.color_depth.bits(),
-            ..crate::rdp::codec_policy::CodecPolicy::fastpath_bitmap()
+            ..codecs.fastpath_bitmap()
         }),
         client_build: 0,
         client_name: "rdp-client".to_owned(),
@@ -316,8 +334,7 @@ pub(crate) fn build_connector_config(
             }
         },
         multitransport_flags: None,
-        support_dyn_vc_gfx_protocol:
-            crate::rdp::codec_policy::CodecPolicy::support_dyn_vc_gfx_protocol(),
+        support_dyn_vc_gfx_protocol: codecs.support_dyn_vc_gfx_protocol(),
         alternate_shell: String::new(),
         work_dir: String::new(),
         remote_application_mode: false,
@@ -495,8 +512,16 @@ pub(crate) async fn attempt_rdp_connection_with_share(
         }
     }
 
+    // The graphics choice in force for this connection (spec
+    // rdp-terminal-graphics): the host's Graphics setting. Task 8 passes
+    // Automatic here for an H.264 value when no decoder is ready. The
+    // connector config and the graphics pipeline both take it from `codecs`.
+    let codecs = crate::rdp::codec_policy::CodecPolicy::new(config.host_profile.graphics);
+    log::info!("Advertising {codecs}");
+
     // Step 2: Create ClientConnector and begin negotiation
-    let connector_config = build_connector_config(config, password, width, height);
+    let connector_config =
+        build_connector_config_with_codecs(config, password, width, height, codecs);
     let client_addr = tcp_stream
         .local_addr()
         .unwrap_or_else(|_| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
@@ -509,7 +534,9 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     // unsupported-codec arrivals and decoded deliveries into it, and the
     // returned handle carries it to the session loop, which samples the
     // upstream decode-failure counter.
-    let codec_policy = std::sync::Arc::new(crate::rdp::codec_policy::CodecErrorPolicy::new());
+    let codec_policy = std::sync::Arc::new(crate::rdp::codec_policy::CodecErrorPolicy::for_codecs(
+        codecs,
+    ));
     // Task 9.2 (Req 9.2/9.4): register the graphics pipeline DVC on the
     // DRDYNVC static channel — the EGFX adapter (no H.264 decoder). Without
     // this, a real server's EGFX channel creation meets an unregistered
@@ -1087,12 +1114,13 @@ mod tests {
         let connector = build_connector_config(&config, "pw", 1280, 720);
 
         assert!(
-            connector.support_dyn_vc_gfx_protocol == CodecPolicy::support_dyn_vc_gfx_protocol()
+            connector.support_dyn_vc_gfx_protocol
+                == CodecPolicy::default().support_dyn_vc_gfx_protocol()
                 && connector.support_dyn_vc_gfx_protocol,
             "the GFX early-capability switch must come from CodecPolicy and be ON (Req 9.1)"
         );
 
-        let fallback = CodecPolicy::fastpath_bitmap();
+        let fallback = CodecPolicy::default().fastpath_bitmap();
         let bitmap = connector
             .bitmap
             .as_ref()
@@ -1114,5 +1142,59 @@ mod tests {
             bitmap.codecs.0.is_empty(),
             "no-EGFX fallback must advertise no bitmap codec: standard/uncompressed bitmap updates only (Req 9.3)"
         );
+    }
+
+    /// Spec rdp-terminal-graphics requirements 4.2-4.4: the host's Graphics
+    /// setting reaches the connector through CodecPolicy. RemoteFX turns the
+    /// graphics pipeline off and lists RemoteFX in Bitmap Codecs, which makes
+    /// the connector add Surface Commands; the other values keep today's
+    /// connector config. The host's color depth still applies.
+    #[test]
+    fn the_graphics_setting_reaches_the_connector_through_codec_policy() {
+        use crate::rdp::codec_policy::CodecPolicy;
+        use crate::store::connections::GraphicsChoice;
+        use ironrdp_pdu::rdp::capability_sets::{CODEC_ID_REMOTEFX, CodecId, CodecProperty};
+
+        let mut config: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "graphics", "name": "Graphics", "host": "graphics.invalid", "port": 3389,
+            "createdAt": "2026-12-05T00:00:00Z", "updatedAt": "2026-12-05T00:00:00Z",
+            "hostProfile": {"colorDepth": "16"}
+        }))
+        .unwrap();
+        for choice in [
+            GraphicsChoice::Automatic,
+            GraphicsChoice::Avc420,
+            GraphicsChoice::Avc444,
+            GraphicsChoice::RemoteFx,
+        ] {
+            config.host_profile.graphics = choice;
+            let built = build_connector_config(&config, "pw", 800, 600);
+            let codecs = CodecPolicy::new(choice);
+            let bitmap = built.bitmap.as_ref().unwrap();
+            assert_eq!(
+                built.support_dyn_vc_gfx_protocol,
+                choice != GraphicsChoice::RemoteFx,
+                "{choice:?}"
+            );
+            assert_eq!(bitmap.codecs, codecs.fastpath_bitmap().codecs, "{choice:?}");
+            assert_eq!(bitmap.color_depth, 16, "{choice:?}");
+            assert!(!bitmap.lossy_compression, "{choice:?}");
+            if choice == GraphicsChoice::RemoteFx {
+                let [codec] = bitmap.codecs.0.as_slice() else {
+                    panic!("RemoteFX alone: {:?}", bitmap.codecs);
+                };
+                assert!(matches!(codec.property, CodecProperty::RemoteFx(_)));
+                assert!(CodecId::from_u8(codec.id) == Some(CODEC_ID_REMOTEFX));
+            } else {
+                assert!(bitmap.codecs.0.is_empty(), "{choice:?}");
+            }
+            // The production path passes the choice in force explicitly.
+            let explicit = build_connector_config_with_codecs(&config, "pw", 800, 600, codecs);
+            assert_eq!(
+                explicit.support_dyn_vc_gfx_protocol,
+                built.support_dyn_vc_gfx_protocol
+            );
+            assert_eq!(explicit.bitmap.unwrap().codecs, bitmap.codecs);
+        }
     }
 }

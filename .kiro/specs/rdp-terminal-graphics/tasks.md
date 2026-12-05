@@ -21,7 +21,8 @@ Amendment of 5 December 2026, approved by the maintainer the same day:
   - Done 5 December 2026: `HostProfile.graphics` (`GraphicsChoice`: automatic, avc420, avc444, remotefx; old hosts read as automatic) is saved, edited in the host's Graphics section with help text and carried by `--graphics`; nothing it advertises changes yet.
   - `graphics` in `HostProfile` (Rust and TypeScript), default Automatic, old files read as Automatic; the select in the host settings with help text; `--graphics` on the command line. Tests: serde round trip and old profiles, host-command parsing, the select.
   - _Requirements: 4.1, 4.5_
-- [ ] 6. Advertisement per value in `CodecPolicy`
+- [x] 6. Advertisement per value in `CodecPolicy`
+  - Done 5 December 2026: `CodecPolicy::new(choice in force)` builds the EGFX sets, `support_dyn_vc_gfx_protocol` and `BitmapCodecs` of the design table for the connector and the graphics pipeline (none registered for RemoteFX), Automatic pinned byte for byte, AVC accepted only when advertised and RemoteFX in EGFX decoded for every value; nothing is checked against a real server yet.
   - The table in the design: EGFX sets, `support_dyn_vc_gfx_protocol` and `BitmapCodecs` per value; AVC variants supported only when advertised; RemoteFX (0x3) supported for every value. Tests pin each value's capabilities and that Automatic is byte-for-byte today's advertisement.
   - _Depends: 5_
   - _Requirements: 3.1, 4.2, 4.3, 4.4, 4.6, 8.1_

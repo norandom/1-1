@@ -1,20 +1,22 @@
-//! Codec policy for the non-AVC graphics pipeline (task 9.1, Req 9.1/9.3/9.5).
+//! Codec policy (task 9.1, Req 9.1/9.3/9.5; spec rdp-terminal-graphics
+//! requirements 3.1, 4 and 8).
 //!
-//! Single source of truth for every graphics capability Drift advertises:
+//! Single source of truth for every graphics capability 1-1 advertises. A
+//! [`CodecPolicy`] is built from the graphics choice in force for one
+//! connection (design "Setting and advertisement"):
 //!
-//! * [`CodecPolicy::egfx_caps`] â€” the RDPGFX capability sets advertised when
-//!   the EGFX dynamic virtual channel comes up: V10_7/V10_6/V10_4, each with
-//!   `AVC_DISABLED | SMALL_CACHE`, plus the AVC-free V8 fallback (the exact
-//!   set proven against the pinned crate by the task 4.1 probe, checks
-//!   C1/C2/C3). ClearCodec, Planar, Uncompressed and RFX Progressive remain
-//!   server-selectable; no AVC (H.264) variant is ever implied (Req 9.1).
-//! * [`CodecPolicy::early_capability_flags`] â€” the codec-policy bits of the
-//!   GCC client early capability flags: `SUPPORT_DYN_VC_GFX_PROTOCOL |
-//!   WANT_32_BPP_SESSION` (Req 9.1).
-//! * [`CodecPolicy::fastpath_bitmap`] â€” the fast-path bitmap configuration
-//!   for sessions without EGFX: 32 bpp, lossless, no surface-command bitmap
-//!   codec advertisement, so the session stays on standard/uncompressed
-//!   bitmap updates (Req 9.3).
+//! * [`CodecPolicy::egfx_caps`] - the RDPGFX capability sets advertised when
+//!   the EGFX dynamic virtual channel comes up. Automatic: V10_7/V10_6/V10_4,
+//!   each with `AVC_DISABLED | SMALL_CACHE`, plus the AVC-free V8 fallback
+//!   (the set proven by the task 4.1 probe, checks C1/C2/C3). AVC420: 8.1
+//!   with `AVC420_ENABLED`, then V8. AVC444: the 10.x sets without
+//!   `AVC_DISABLED`, then the AVC420 sets. RemoteFX: none.
+//! * [`CodecPolicy::early_capability_flags`] - the codec-policy bits of the
+//!   GCC client early capability flags: `WANT_32_BPP_SESSION`, plus
+//!   `SUPPORT_DYN_VC_GFX_PROTOCOL` for every choice but RemoteFX.
+//! * [`CodecPolicy::fastpath_bitmap`] - the fast-path bitmap configuration
+//!   for sessions without EGFX: 32 bpp, lossless, and no bitmap codec except
+//!   the RemoteFX one for the RemoteFX choice.
 //!
 //! Design-contract type resolution (design.md CodecPolicy L282-292 names were
 //! illustrative; resolved against the pinned crate, nothing invented):
@@ -42,84 +44,240 @@ use std::fmt;
 
 use ironrdp_connector::BitmapConfig;
 use ironrdp_egfx::pdu::{
-    CapabilitiesV8Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type,
-    Codec2Type,
+    CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitiesV104Flags, CapabilitiesV107Flags,
+    CapabilitySet, Codec1Type, Codec2Type,
 };
 use ironrdp_pdu::gcc::ClientEarlyCapabilityFlags;
-use ironrdp_pdu::rdp::capability_sets::BitmapCodecs;
+use ironrdp_pdu::rdp::capability_sets::{
+    BitmapCodecs, CaptureFlags, Codec, CodecProperty, EntropyBits, RemoteFxContainer, RfxCaps,
+    RfxCapset, RfxClientCapsContainer, RfxICap, RfxICapFlags,
+};
 
-/// The graphics codec advertisement policy (task 9.1, Req 9.1/9.3/9.5).
+use crate::store::connections::GraphicsChoice;
+
+/// The graphics advertisement of one connection (task 9.1; spec
+/// rdp-terminal-graphics requirement 3.1 and design "Setting and
+/// advertisement").
 ///
-/// Stateless: every associated function builds its answer from the pinned
-/// upstream types, so the connector config builder
-/// (`rdp::client::build_connector_config`) and the EGFX handler (task 9.2)
-/// share ONE advertisement source.
-pub struct CodecPolicy;
+/// A pure function of the graphics choice in force, so the connector config
+/// builder (`rdp::client::build_connector_config_with_codecs`), the EGFX
+/// handler (`rdp::egfx`) and the codec error policy share ONE source. The
+/// choice in force is the host's Graphics setting, except that task 8 passes
+/// Automatic for an H.264 value when no decoder is ready: upstream's own
+/// fallback (`GraphicsPipelineClient::start` drops the sets that promise
+/// H.264) would leave V8 alone, which is worse than Automatic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CodecPolicy {
+    choice: GraphicsChoice,
+}
 
 impl CodecPolicy {
-    /// Capability sets advertised on the EGFX channel (RDPGFX_CAPS_ADVANCE).
+    /// The advertisement for `choice_in_force`.
+    pub fn new(choice_in_force: GraphicsChoice) -> Self {
+        Self {
+            choice: choice_in_force,
+        }
+    }
+
+    /// Capability sets advertised on the EGFX channel (RDPGFX_CAPS_ADVANCE),
+    /// most capable first: the server picks the most capable set it knows.
     ///
-    /// V10_7, V10_6 and V10_4 â€” each `AVC_DISABLED | SMALL_CACHE` â€” plus the
-    /// AVC-free V8 fallback, most capable first: the server picks the most
-    /// capable set it knows, and every modern set here disables AVC, so
-    /// ClearCodec, Planar, Uncompressed and RFX Progressive stay selectable
-    /// while no H.264/AVC variant is advertised (Req 9.1). Upstream
-    /// additionally filters AVC-implying sets at advertisement time when no
-    /// H.264 decoder is configured (`GraphicsPipelineClient::start`); the
-    /// policy never offers one, so the advertisement is AVC-free by
-    /// construction, decoder or not (Req 9.5).
+    /// [MS-RDPEGFX] 2.2.3 capability sets carry a version and flags, not a
+    /// codec list; ClearCodec, planar and uncompressed come with every
+    /// version, and the only codec flags are about H.264: `AVC420_ENABLED`
+    /// in 8.1, `AVC_DISABLED` from 10.0 (a 10.x set without it promises
+    /// AVC420 and AVC444). So:
     ///
-    /// Production consumer is the EGFX adapter's `capabilities()` override
-    /// (task 9.2); until then only the policy tests call it.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn egfx_caps() -> Vec<CapabilitySet> {
+    /// * Automatic: 10.7, 10.6, 10.4 with `AVC_DISABLED`, then V8 - exactly
+    ///   what 1-1 advertised before the setting (requirement 4.2).
+    /// * AVC420: 8.1 with `AVC420_ENABLED`, then V8. Not a 10.x set, since
+    ///   every 10.x set without `AVC_DISABLED` also promises AVC444
+    ///   (requirement 4.3).
+    /// * AVC444: 10.7, 10.6, 10.4 without `AVC_DISABLED`, then the AVC420
+    ///   sets for a server without 10.x.
+    /// * RemoteFX: none; the session runs without the graphics pipeline
+    ///   (requirement 4.4).
+    ///
+    /// Every set keeps `SMALL_CACHE` until tasks 1 and 2 decide the cache.
+    pub fn egfx_caps(self) -> Vec<CapabilitySet> {
+        let v8 = CapabilitySet::V8 {
+            flags: CapabilitiesV8Flags::SMALL_CACHE,
+        };
+        let v8_1_avc420 = CapabilitySet::V8_1 {
+            flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+        };
+        match self.choice {
+            GraphicsChoice::Automatic => {
+                let mut caps = Self::egfx_v10(true);
+                caps.push(v8);
+                caps
+            }
+            GraphicsChoice::Avc420 => vec![v8_1_avc420, v8],
+            GraphicsChoice::Avc444 => {
+                let mut caps = Self::egfx_v10(false);
+                caps.extend([v8_1_avc420, v8]);
+                caps
+            }
+            GraphicsChoice::RemoteFx => Vec::new(),
+        }
+    }
+
+    /// 10.7, 10.6 and 10.4 with `SMALL_CACHE`, with or without H.264.
+    fn egfx_v10(avc_disabled: bool) -> Vec<CapabilitySet> {
+        let (v10_7, v10_4) = if avc_disabled {
+            (
+                CapabilitiesV107Flags::AVC_DISABLED,
+                CapabilitiesV104Flags::AVC_DISABLED,
+            )
+        } else {
+            (
+                CapabilitiesV107Flags::empty(),
+                CapabilitiesV104Flags::empty(),
+            )
+        };
         vec![
             CapabilitySet::V10_7 {
-                flags: CapabilitiesV107Flags::AVC_DISABLED | CapabilitiesV107Flags::SMALL_CACHE,
+                flags: v10_7 | CapabilitiesV107Flags::SMALL_CACHE,
             },
             CapabilitySet::V10_6 {
-                flags: CapabilitiesV104Flags::AVC_DISABLED | CapabilitiesV104Flags::SMALL_CACHE,
+                flags: v10_4 | CapabilitiesV104Flags::SMALL_CACHE,
             },
             CapabilitySet::V10_4 {
-                flags: CapabilitiesV104Flags::AVC_DISABLED | CapabilitiesV104Flags::SMALL_CACHE,
-            },
-            CapabilitySet::V8 {
-                flags: CapabilitiesV8Flags::SMALL_CACHE,
+                flags: v10_4 | CapabilitiesV104Flags::SMALL_CACHE,
             },
         ]
     }
 
     /// Codec-policy bits of the GCC client early capability flags (Req 9.1):
-    /// request the graphics pipeline DVC and a 32bpp session.
+    /// a 32bpp session, and the graphics pipeline DVC unless the choice is
+    /// RemoteFX.
     ///
     /// The connector ORs its own base flags and derives the same information
     /// from its config switches (`support_dyn_vc_gfx_protocol` sets
     /// `SUPPORT_DYN_VC_GFX_PROTOCOL`; `bitmap.color_depth == 32` sets
-    /// `WANT_32_BPP_SESSION` â€” ironrdp-connector 0.12 `create_gcc_blocks`).
-    pub fn early_capability_flags() -> ClientEarlyCapabilityFlags {
-        ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL
-            | ClientEarlyCapabilityFlags::WANT_32_BPP_SESSION
+    /// `WANT_32_BPP_SESSION` - ironrdp-connector 0.12 `create_gcc_blocks`).
+    pub fn early_capability_flags(self) -> ClientEarlyCapabilityFlags {
+        let mut flags = ClientEarlyCapabilityFlags::WANT_32_BPP_SESSION;
+        if self.choice != GraphicsChoice::RemoteFx {
+            flags |= ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL;
+        }
+        flags
     }
 
-    /// Value for the connector's `support_dyn_vc_gfx_protocol` switch â€” the
+    /// Value for the connector's `support_dyn_vc_gfx_protocol` switch - the
     /// advertisement side of [`Self::early_capability_flags`].
-    pub fn support_dyn_vc_gfx_protocol() -> bool {
-        Self::early_capability_flags()
+    pub fn support_dyn_vc_gfx_protocol(self) -> bool {
+        self.early_capability_flags()
             .contains(ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL)
     }
 
     /// Fast-path bitmap configuration for sessions without EGFX (Req 9.3):
-    /// 32 bpp, lossless, and NO surface-command bitmap codec advertisement.
+    /// 32 bpp and lossless.
     ///
     /// With an empty codec list the connector advertises no
     /// `BitmapCodecs`/`SurfaceCommands` capability sets, keeping the session
-    /// on standard bitmap updates â€” the fallback whose decoded frames already
-    /// flow through Drift's existing fast-path bitmap packet pipeline.
-    pub fn fastpath_bitmap() -> BitmapConfig {
+    /// on standard bitmap updates. The RemoteFX choice lists the RemoteFX
+    /// codec, and the connector then adds Surface Commands and Frame
+    /// Acknowledge (ironrdp-connector 0.12 `connection_activation.rs`,
+    /// `enable_surface_commands`), so the server can send RemoteFX surface
+    /// bits.
+    pub fn fastpath_bitmap(self) -> BitmapConfig {
+        let codecs = match self.choice {
+            GraphicsChoice::RemoteFx => vec![Self::remotefx_codec()],
+            GraphicsChoice::Automatic | GraphicsChoice::Avc420 | GraphicsChoice::Avc444 => {
+                Vec::new()
+            }
+        };
         BitmapConfig {
             lossy_compression: false,
             color_depth: 32,
-            codecs: BitmapCodecs(Vec::new()),
+            codecs: BitmapCodecs(codecs),
+        }
+    }
+
+    /// RemoteFX in the Bitmap Codecs capability set: a TS_BITMAPCODEC
+    /// ([MS-RDPBCGR] 2.2.7.2.10.1.1) carrying a TS_RFX_CLNT_CAPS_CONTAINER
+    /// ([MS-RDPRFX] 2.2.1.1). ironrdp-pdu has no constructor for it; the
+    /// container is built as in its own tests (`bitmap_codecs/tests.rs`) and
+    /// its `client_codecs_capabilities`.
+    fn remotefx_codec() -> Codec {
+        Codec {
+            // The server tags surface bits with the codecID the client gave
+            // the codec here ([MS-RDPBCGR] 2.2.7.2.10.1.1), and ironrdp-session
+            // decodes only the ids it hard-codes (`fast_path.rs`,
+            // `CodecId::from_u8`): 3 is its `CODEC_ID_REMOTEFX`. The field is
+            // private outside ironrdp-pdu, so the value is written out and a
+            // test pins it to the constant.
+            id: 3,
+            property: CodecProperty::RemoteFx(RemoteFxContainer::ClientContainer(
+                RfxClientCapsContainer {
+                    // [MS-RDPRFX] 2.2.1.1 CARDP_CAPS_CAPTURE_NON_CAC: the
+                    // client takes RemoteFX mixed with the other codecs it
+                    // negotiated (here uncompressed surface bits and bitmap
+                    // updates, which ironrdp-session decodes too). FreeRDP
+                    // sends it unless it is told RemoteFX only.
+                    capture_flags: CaptureFlags::CARDP_CAPS_CAPTURE_NON_CAC,
+                    caps_data: RfxCaps(RfxCapset(vec![RfxICap {
+                        // [MS-RDPRFX] 2.2.1.1.1.1.1: without CODEC_MODE the
+                        // decoder takes image and video mode; ironrdp-session
+                        // (`rfx.rs`) reads the header blocks whenever they come.
+                        flags: RfxICapFlags::empty(),
+                        // RLGR3, as IronRDP's own client asks for. The server
+                        // picks one TS_RFX_ICAP it supports ([MS-RDPRFX]
+                        // 3.1.5.1) and names the entropy in TS_RFX_CONTEXT.
+                        entropy_bits: EntropyBits::Rlgr3,
+                    }])),
+                },
+            )),
+        }
+    }
+
+    /// Whether this advertisement offered `variant`: AVC420 for the AVC420
+    /// choice, all three for AVC444 (requirement 4.3), none otherwise.
+    pub fn advertises_avc(self, variant: AvcVariant) -> bool {
+        match self.choice {
+            GraphicsChoice::Avc420 => variant == AvcVariant::Avc420,
+            GraphicsChoice::Avc444 => true,
+            GraphicsChoice::Automatic | GraphicsChoice::RemoteFx => false,
+        }
+    }
+
+    /// Whether an update in `observed` is one this connection asked for: the
+    /// supported non-AVC set always, an AVC variant only when advertised
+    /// (requirement 4.6).
+    pub fn accepts(self, observed: ObservedCodec) -> bool {
+        match observed {
+            ObservedCodec::Supported(_) => true,
+            ObservedCodec::Avc(variant) => self.advertises_avc(variant),
+            ObservedCodec::Other(_) => false,
+        }
+    }
+}
+
+/// One line for the connection log: the choice in force and what it
+/// advertises.
+impl fmt::Display for CodecPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "graphics {:?}: ", self.choice)?;
+        if self.support_dyn_vc_gfx_protocol() {
+            write!(f, "pipeline {:?}", self.egfx_caps())?;
+        } else {
+            f.write_str("no pipeline")?;
+        }
+        let codecs: Vec<&str> = self
+            .fastpath_bitmap()
+            .codecs
+            .0
+            .iter()
+            .map(|codec| match codec.property {
+                CodecProperty::RemoteFx(_) => "remotefx",
+                _ => "other",
+            })
+            .collect();
+        if codecs.is_empty() {
+            f.write_str("; bitmap codecs none")
+        } else {
+            write!(f, "; bitmap codecs {}", codecs.join(", "))
         }
     }
 }
@@ -191,6 +349,10 @@ pub enum SupportedCodec {
     Planar,
     /// RemoteFX Progressive (RDPGFX WIRE_TO_SURFACE_2, codec 0x9).
     RemoteFxProgressive,
+    /// RemoteFX (RDPGFX WIRE_TO_SURFACE_1 codec 0x3). Upstream decodes it
+    /// (ironrdp-egfx 0.5 `client.rs` `decode_remotefx`) for every choice,
+    /// though no capability flag asks for it (requirement 8.1).
+    RemoteFx,
 }
 
 impl fmt::Display for SupportedCodec {
@@ -200,14 +362,15 @@ impl fmt::Display for SupportedCodec {
             SupportedCodec::ClearCodec => "clearcodec",
             SupportedCodec::Planar => "planar",
             SupportedCodec::RemoteFxProgressive => "rfx-progressive",
+            SupportedCodec::RemoteFx => "remotefx",
         })
     }
 }
 
-/// An AVC (H.264) codec variant. Never advertised by [`CodecPolicy`];
-/// observing one means the server violated the negotiated capabilities and
-/// feeds the terminal error policy (task 9.3, Req 9.6/9.7) â€” never the
-/// decode pipeline.
+/// An AVC (H.264) codec variant. [`CodecPolicy`] advertises AVC420 for the
+/// AVC420 choice and all three for AVC444; under any other choice an arrival
+/// means the server violated the negotiated capabilities and feeds the
+/// terminal error policy (task 9.3, Req 9.6/9.7; requirement 4.6).
 ///
 /// Production consumer is the EGFX adapter's observation logging (task 9.2);
 /// until then only the policy tests exercise it.
@@ -248,10 +411,11 @@ impl fmt::Display for AvcVariant {
 pub enum ObservedCodec {
     /// A supported non-AVC codec this policy allows on EGFX.
     Supported(SupportedCodec),
-    /// An AVC (H.264) variant â€” unadvertised by policy; terminal if observed.
+    /// An AVC (H.264) variant: supported only when the connection's choice
+    /// advertised it ([`CodecPolicy::accepts`]), terminal otherwise.
     Avc(AvcVariant),
-    /// Any other wire codec id outside both sets (e.g. RemoteFx 0x3, Alpha
-    /// 0xC), carried with its raw wire value for actionable errors.
+    /// Any other wire codec id outside both sets (e.g. Alpha 0xC), carried
+    /// with its raw wire value for actionable errors.
     Other(u16),
 }
 
@@ -264,6 +428,7 @@ impl ObservedCodec {
             Codec1Type::Uncompressed => Self::Supported(SupportedCodec::Uncompressed),
             Codec1Type::ClearCodec => Self::Supported(SupportedCodec::ClearCodec),
             Codec1Type::Planar => Self::Supported(SupportedCodec::Planar),
+            Codec1Type::RemoteFx => Self::Supported(SupportedCodec::RemoteFx),
             Codec1Type::Avc420 => Self::Avc(AvcVariant::Avc420),
             Codec1Type::Avc444 => Self::Avc(AvcVariant::Avc444),
             Codec1Type::Avc444v2 => Self::Avc(AvcVariant::Avc444v2),
@@ -281,7 +446,7 @@ impl ObservedCodec {
         }
     }
 
-    /// True for an AVC (H.264) variant â€” never advertised by this policy.
+    /// True for an AVC (H.264) variant, advertised or not.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_avc(&self) -> bool {
         matches!(self, Self::Avc(_))
@@ -336,7 +501,12 @@ pub const MAX_CONSECUTIVE_DECODE_FAILURES: u32 = 3;
 /// All methods are non-blocking; handler callbacks run synchronously inside
 /// `ActiveStage::process`, the loop evaluates between PDUs, so a
 /// [`std::sync::Mutex`] is sufficient and lock hold times are trivial.
+///
+/// It also carries the connection's [`CodecPolicy`]: the EGFX handler
+/// advertises from it and arrivals are judged against it, so the two cannot
+/// disagree.
 pub struct CodecErrorPolicy {
+    codecs: CodecPolicy,
     state: std::sync::Mutex<PolicyState>,
 }
 
@@ -466,8 +636,15 @@ impl Default for CodecErrorPolicy {
 }
 
 impl CodecErrorPolicy {
+    /// The policy of a connection with the Automatic choice.
     pub fn new() -> Self {
+        Self::for_codecs(CodecPolicy::default())
+    }
+
+    /// The policy of a connection that advertises `codecs`.
+    pub fn for_codecs(codecs: CodecPolicy) -> Self {
         Self {
+            codecs,
             state: std::sync::Mutex::new(PolicyState {
                 observation: GraphicsObservation::default(),
                 paints: DesktopPaints::default(),
@@ -480,6 +657,11 @@ impl CodecErrorPolicy {
                 consecutive_failures: 0,
             }),
         }
+    }
+
+    /// What this connection advertises.
+    pub fn codecs(&self) -> CodecPolicy {
+        self.codecs
     }
 
     pub fn observation(&self) -> GraphicsObservation {
@@ -516,7 +698,8 @@ impl CodecErrorPolicy {
             ),
             other => format!(
                 "Unsupported graphics codec {other} arrived on the graphics pipeline; the \
-                 advertised set is ClearCodec, Planar, Uncompressed or RFX Progressive. \
+                 advertised set is ClearCodec, Planar, Uncompressed, RemoteFX or RFX \
+                 Progressive. \
                  Enable one of those on the server and connect again."
             ),
         }
@@ -541,12 +724,12 @@ impl CodecErrorPolicy {
     /// Handler-side: a bitmap the pipeline decoded and delivered, tagged
     /// with the codec the server used for it.
     ///
-    /// A supported codec marks decode success (the Req 9.7 reset signal).
-    /// An unsupported codec â€” any AVC variant or a codec outside the
-    /// policy's set â€” is terminal: Drift advertised exactly the supported
-    /// set, so the server is violating the negotiated capabilities, and
-    /// design.md L207 requires a terminal actionable error rather than
-    /// rendering foreign pixels (Req 9.6).
+    /// A codec the connection accepts marks decode success (the Req 9.7
+    /// reset signal). Anything else - an AVC variant the choice did not
+    /// advertise, or a codec outside the policy's set - is terminal: the
+    /// server is violating the negotiated capabilities, and design.md L207
+    /// requires a terminal actionable error rather than rendering foreign
+    /// pixels (Req 9.6, requirement 4.6).
     pub fn note_bitmap_delivered(&self, codec: Codec1Type) {
         self.note_graphics_channel("egfx");
         // Uncompressed is ambiguous: upstream uses it for decoded progressive
@@ -554,15 +737,14 @@ impl CodecErrorPolicy {
         match codec {
             Codec1Type::ClearCodec => self.note_observed_codec("clearcodec"),
             Codec1Type::Planar => self.note_observed_codec("planar"),
+            Codec1Type::RemoteFx => self.note_observed_codec("remotefx"),
             _ => {}
         }
-        match ObservedCodec::from_wire_codec1(codec) {
-            ObservedCodec::Supported(_) => {
-                self.state.lock().unwrap().delivered_bitmaps_since_sample += 1;
-            }
-            unsupported @ (ObservedCodec::Avc(_) | ObservedCodec::Other(_)) => {
-                self.set_terminal(Self::unsupported_codec_error(&unsupported));
-            }
+        let observed = ObservedCodec::from_wire_codec1(codec);
+        if self.codecs.accepts(observed) {
+            self.state.lock().unwrap().delivered_bitmaps_since_sample += 1;
+        } else {
+            self.set_terminal(Self::unsupported_codec_error(&observed));
         }
     }
 
@@ -573,12 +755,16 @@ impl CodecErrorPolicy {
     /// "without decoding it"). Non-bitmap PDUs are not codec arrivals and
     /// stay non-terminal (no false session kills on benign oddities such
     /// as a server-side QoE acknowledge).
+    ///
+    /// An advertised AVC444 lands here only when the decoder returns no YUV
+    /// planes; the choice in force must then not be AVC444 (task 8), so the
+    /// same rule as for delivered bitmaps applies.
     pub fn note_unhandled_pdu(&self, pdu: &ironrdp_egfx::pdu::GfxPdu) {
-        if let ironrdp_egfx::pdu::GfxPdu::WireToSurface1(wire) = pdu
-            && let unsupported @ (ObservedCodec::Avc(_) | ObservedCodec::Other(_)) =
-                ObservedCodec::from_wire_codec1(wire.codec_id)
-        {
-            self.set_terminal(Self::unsupported_codec_error(&unsupported));
+        if let ironrdp_egfx::pdu::GfxPdu::WireToSurface1(wire) = pdu {
+            let observed = ObservedCodec::from_wire_codec1(wire.codec_id);
+            if !self.codecs.accepts(observed) {
+                self.set_terminal(Self::unsupported_codec_error(&observed));
+            }
         }
     }
 
@@ -743,17 +929,24 @@ mod tests {
     use ironrdp_dvc::DvcProcessor;
     use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
     use ironrdp_egfx::pdu::{
-        CapabilitiesConfirmPdu, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
-        GfxPdu, RawCapabilitySet,
+        CapabilitiesAdvertisePdu, CapabilitiesConfirmPdu, CapabilitiesV10Flags,
+        CapabilitiesV103Flags, GfxPdu, RawCapabilitySet,
     };
     use ironrdp_graphics::zgfx::{CompressionMode, Compressor, compress_and_wrap_egfx};
     use ironrdp_pdu::decode_cursor;
 
     const CHANNEL_ID: u32 = 7;
 
-    /// Handler exactly as task 9.2's EGFX adapter will consume the policy:
+    const CHOICES: [GraphicsChoice; 4] = [
+        GraphicsChoice::Automatic,
+        GraphicsChoice::Avc420,
+        GraphicsChoice::Avc444,
+        GraphicsChoice::RemoteFx,
+    ];
+
+    /// Handler exactly as the EGFX adapter consumes the policy:
     /// `capabilities()` returns the CodecPolicy set (the probe's C1 shape).
-    struct PolicyCapsHandler;
+    struct PolicyCapsHandler(CodecPolicy);
 
     #[test]
     fn completed_paints_follow_the_surface_through_mapping_and_id_reuse() {
@@ -795,7 +988,7 @@ mod tests {
 
     impl GraphicsPipelineHandler for PolicyCapsHandler {
         fn capabilities(&self) -> Vec<CapabilitySet> {
-            CodecPolicy::egfx_caps()
+            self.0.egfx_caps()
         }
     }
 
@@ -858,7 +1051,7 @@ mod tests {
     // implies any AVC variant.
     #[test]
     fn egfx_caps_advertise_supported_codecs_without_avc() {
-        let caps = CodecPolicy::egfx_caps();
+        let caps = CodecPolicy::default().egfx_caps();
 
         assert_eq!(
             caps.len(),
@@ -896,6 +1089,263 @@ mod tests {
         );
     }
 
+    /// RDPGFX_CAPS_ADVERTISE as 1-1 sent it before the Graphics setting
+    /// existed, captured from that code on 5 December 2026 (little-endian).
+    const ADVERTISED_BEFORE_THE_SETTING: [u8; 58] = [
+        0x12, 0x00, 0x00, 0x00, 0x3a, 0x00, 0x00, 0x00, // RDPGFX_HEADER, pduLength 58
+        0x04, 0x00, // capsSetCount
+        0x01, 0x07, 0x0a, 0x00, 0x04, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, // 10.7
+        0x00, 0x06, 0x0a, 0x00, 0x04, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, // 10.6
+        0x00, 0x04, 0x0a, 0x00, 0x04, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, // 10.4
+        0x04, 0x00, 0x08, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, // 8
+    ];
+
+    fn advertise_bytes(codecs: CodecPolicy) -> Vec<u8> {
+        ironrdp_core::encode_vec(&GfxPdu::CapabilitiesAdvertise(
+            CapabilitiesAdvertisePdu::from_typed(&codecs.egfx_caps()),
+        ))
+        .expect("advertise encodes")
+    }
+
+    /// Color depth, lossy switch and codec list of the no-EGFX bitmap config.
+    fn bitmap_of(codecs: CodecPolicy) -> (u32, bool, BitmapCodecs) {
+        let bitmap = codecs.fastpath_bitmap();
+        (bitmap.color_depth, bitmap.lossy_compression, bitmap.codecs)
+    }
+
+    const GFX_AND_32BPP: ClientEarlyCapabilityFlags =
+        ClientEarlyCapabilityFlags::WANT_32_BPP_SESSION
+            .union(ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL);
+
+    // Requirements 4.1 and 4.2: Automatic is the default and advertises byte
+    // for byte what 1-1 advertised before the setting existed.
+    #[test]
+    fn automatic_is_byte_for_byte_the_advertisement_before_the_setting() {
+        let automatic = CodecPolicy::new(GraphicsChoice::Automatic);
+        assert_eq!(automatic, CodecPolicy::default());
+        assert_eq!(advertise_bytes(automatic), ADVERTISED_BEFORE_THE_SETTING);
+        assert_eq!(automatic.early_capability_flags(), GFX_AND_32BPP);
+        assert!(automatic.support_dyn_vc_gfx_protocol());
+        assert_eq!(bitmap_of(automatic), (32, false, BitmapCodecs(Vec::new())));
+    }
+
+    // Requirement 4.3: AVC420 is 8.1 with AVC420_ENABLED, then V8. No 10.x
+    // set: without AVC_DISABLED those promise AVC444 too.
+    #[test]
+    fn avc420_advertises_8_1_with_avc420_then_8() {
+        let avc420 = CodecPolicy::new(GraphicsChoice::Avc420);
+        assert_eq!(
+            avc420.egfx_caps(),
+            [
+                CapabilitySet::V8_1 {
+                    flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V8 {
+                    flags: CapabilitiesV8Flags::SMALL_CACHE,
+                },
+            ]
+        );
+        assert_eq!(avc420.early_capability_flags(), GFX_AND_32BPP);
+        assert!(avc420.support_dyn_vc_gfx_protocol());
+        assert_eq!(bitmap_of(avc420), (32, false, BitmapCodecs(Vec::new())));
+    }
+
+    // Requirement 4.3: AVC444 is 10.7, 10.6 and 10.4 without AVC_DISABLED,
+    // then the AVC420 sets for a server without 10.x.
+    #[test]
+    fn avc444_advertises_10x_with_h264_then_the_avc420_sets() {
+        let avc444 = CodecPolicy::new(GraphicsChoice::Avc444);
+        assert_eq!(
+            avc444.egfx_caps(),
+            [
+                CapabilitySet::V10_7 {
+                    flags: CapabilitiesV107Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V10_6 {
+                    flags: CapabilitiesV104Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V10_4 {
+                    flags: CapabilitiesV104Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V8_1 {
+                    flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V8 {
+                    flags: CapabilitiesV8Flags::SMALL_CACHE,
+                },
+            ]
+        );
+        assert_eq!(avc444.early_capability_flags(), GFX_AND_32BPP);
+        assert!(avc444.support_dyn_vc_gfx_protocol());
+        assert_eq!(bitmap_of(avc444), (32, false, BitmapCodecs(Vec::new())));
+    }
+
+    // Requirement 4.4: RemoteFX connects without the graphics pipeline and
+    // lists RemoteFX among the bitmap codecs, with the codec id
+    // ironrdp-session decodes as RemoteFX.
+    #[test]
+    fn remotefx_advertises_no_pipeline_and_the_remotefx_bitmap_codec() {
+        use ironrdp_pdu::rdp::capability_sets::{CODEC_ID_REMOTEFX, CodecId};
+
+        let remotefx = CodecPolicy::new(GraphicsChoice::RemoteFx);
+        assert!(remotefx.egfx_caps().is_empty());
+        assert!(!remotefx.support_dyn_vc_gfx_protocol());
+        assert_eq!(
+            remotefx.early_capability_flags(),
+            ClientEarlyCapabilityFlags::WANT_32_BPP_SESSION
+        );
+
+        let (depth, lossy, codecs) = bitmap_of(remotefx);
+        assert_eq!((depth, lossy), (32, false));
+        let [codec] = codecs.0.as_slice() else {
+            panic!("exactly one bitmap codec: {codecs:?}");
+        };
+        assert!(
+            CodecId::from_u8(codec.id) == Some(CODEC_ID_REMOTEFX),
+            "surface bits tagged with this id are decoded as RemoteFX by ironrdp-session"
+        );
+        let CodecProperty::RemoteFx(RemoteFxContainer::ClientContainer(container)) =
+            &codec.property
+        else {
+            panic!("a RemoteFX client container: {:?}", codec.property);
+        };
+        // [MS-RDPRFX] 2.2.1.1 TS_RFX_CLNT_CAPS_CONTAINER around TS_RFX_CAPS
+        // (2.2.1.1.1), one TS_RFX_CAPSET (2.2.1.1.1.1) and one TS_RFX_ICAP
+        // (2.2.1.1.1.1.1).
+        assert_eq!(
+            ironrdp_core::encode_vec(container).expect("container encodes"),
+            [
+                0x29, 0x00, 0x00, 0x00, // length 41
+                0x01, 0x00, 0x00, 0x00, // captureFlags CARDP_CAPS_CAPTURE_NON_CAC
+                0x1d, 0x00, 0x00, 0x00, // capsLength 29
+                0xc0, 0xcb, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, // CBY_CAPS, 8, one capset
+                0xc1, 0xcb, 0x15, 0x00, 0x00, 0x00, // CBY_CAPSET, blockLen 21
+                0x01, 0xc0, 0xcf, 0x01, 0x00, 0x08,
+                0x00, // codecId 1, CLY_CAPSET, one icap of 8
+                0x00, 0x01, 0x40, 0x00, // CLW_VERSION_1_0, CT_TILE_64x64
+                0x00, 0x01, 0x01, 0x04, // no CODEC_MODE, ICT, DWT 5/3, CLW_ENTROPY_RLGR3
+            ]
+        );
+        // The capability set as the connector sends it reads back unchanged.
+        let encoded = ironrdp_core::encode_vec(&codecs).expect("bitmap codecs encode");
+        assert_eq!(
+            ironrdp_core::decode::<BitmapCodecs>(&encoded).expect("bitmap codecs decode"),
+            codecs
+        );
+    }
+
+    /// What upstream reads from `cap` once the server confirms it
+    /// (`GraphicsPipelineClient::codec_capabilities`: avc420, avc444,
+    /// small_cache).
+    fn upstream_reading(cap: &CapabilitySet) -> (bool, bool, bool) {
+        let mut client =
+            GraphicsPipelineClient::new(Box::new(PolicyCapsHandler(CodecPolicy::default())), None);
+        client.start(CHANNEL_ID).expect("start");
+        let payload = wrap_for_channel(
+            &GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu(RawCapabilitySet::from(cap))),
+            &mut Compressor::new(),
+        );
+        client
+            .process(CHANNEL_ID, &payload)
+            .expect("capabilities confirm processed");
+        let caps = client.codec_capabilities();
+        (caps.avc420, caps.avc444, caps.small_cache)
+    }
+
+    // Requirement 4.3 as upstream reads it (`CodecCapabilities` from the
+    // confirmed set): the AVC420 sets offer AVC420 and never AVC444, the
+    // AVC444 choice's 10.x sets offer both, and every set keeps the small
+    // cache.
+    #[test]
+    fn upstream_reads_each_set_as_the_choice_intends() {
+        let readings = |choice| {
+            CodecPolicy::new(choice)
+                .egfx_caps()
+                .iter()
+                .map(upstream_reading)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            readings(GraphicsChoice::Automatic),
+            [(false, false, true); 4]
+        );
+        assert_eq!(
+            readings(GraphicsChoice::Avc420),
+            [(true, false, true), (false, false, true)]
+        );
+        assert_eq!(
+            readings(GraphicsChoice::Avc444),
+            [
+                (true, true, true),
+                (true, true, true),
+                (true, true, true),
+                (true, false, true),
+                (false, false, true),
+            ]
+        );
+    }
+
+    /// A ready decoder that decodes nothing, in place of the one task 8
+    /// hands to the graphics pipeline.
+    struct ReadyDecoder;
+
+    impl ironrdp_egfx::decode::H264Decoder for ReadyDecoder {
+        fn decode(
+            &mut self,
+            _data: &[u8],
+        ) -> ironrdp_egfx::decode::DecoderResult<ironrdp_egfx::decode::DecodedFrame> {
+            Err(ironrdp_egfx::decode::DecoderError::msg("test decoder"))
+        }
+
+        fn supports_yuv420(&self) -> bool {
+            true
+        }
+    }
+
+    // Upstream advertises the H.264 sets unchanged with a ready decoder and
+    // drops them without one, which would leave V8 alone. That is why the
+    // choice in force becomes Automatic when no decoder is ready (task 8).
+    #[test]
+    fn upstream_keeps_the_h264_sets_only_with_a_ready_decoder() {
+        for choice in [GraphicsChoice::Avc420, GraphicsChoice::Avc444] {
+            let codecs = CodecPolicy::new(choice);
+            let mut ready = GraphicsPipelineClient::new(
+                Box::new(PolicyCapsHandler(codecs)),
+                Some(Box::new(ReadyDecoder)),
+            );
+            assert_eq!(
+                advertised_sets(&mut ready),
+                codecs.egfx_caps(),
+                "{choice:?}"
+            );
+            let mut without =
+                GraphicsPipelineClient::new(Box::new(PolicyCapsHandler(codecs)), None);
+            assert_eq!(
+                advertised_sets(&mut without),
+                [CapabilitySet::V8 {
+                    flags: CapabilitiesV8Flags::SMALL_CACHE,
+                }],
+                "{choice:?}"
+            );
+        }
+    }
+
+    // The connection log names the choice in force and what it advertises.
+    #[test]
+    fn the_log_line_names_the_choice_and_its_advertisement() {
+        let automatic = CodecPolicy::default().to_string();
+        assert!(
+            automatic.starts_with("graphics Automatic: pipeline [V10_7")
+                && automatic.contains("AVC_DISABLED")
+                && automatic.ends_with("; bitmap codecs none"),
+            "{automatic}"
+        );
+        assert_eq!(
+            CodecPolicy::new(GraphicsChoice::RemoteFx).to_string(),
+            "graphics RemoteFx: no pipeline; bitmap codecs remotefx"
+        );
+    }
+
     // Req 9.1: through the REAL upstream client, with no H.264 decoder
     // configured, the policy advertisement survives the wire round-trip and
     // a server capability confirm yields non-AVC negotiated codec
@@ -904,12 +1354,13 @@ mod tests {
     #[test]
     fn egfx_caps_advertise_and_confirm_without_avc_through_upstream_client() {
         // AVC-free constructor (Req 9.5): no H.264 decoder exists in this build.
-        let mut client = GraphicsPipelineClient::new(Box::new(PolicyCapsHandler), None);
+        let mut client =
+            GraphicsPipelineClient::new(Box::new(PolicyCapsHandler(CodecPolicy::default())), None);
 
         let sets = advertised_sets(&mut client);
         assert_eq!(
             sets,
-            CodecPolicy::egfx_caps(),
+            CodecPolicy::default().egfx_caps(),
             "the advertisement must carry the policy sets unchanged over the wire"
         );
         assert!(
@@ -946,7 +1397,7 @@ mod tests {
     // 32bpp session, and the connector switch mirrors the GFX bit.
     #[test]
     fn early_flags_request_gfx_protocol_and_32bpp() {
-        let flags = CodecPolicy::early_capability_flags();
+        let flags = CodecPolicy::default().early_capability_flags();
         assert!(
             flags.contains(ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL),
             "early flags must request the EGFX dynamic virtual channel (Req 9.1)"
@@ -956,7 +1407,7 @@ mod tests {
             "early flags must request a 32bpp session"
         );
         assert!(
-            CodecPolicy::support_dyn_vc_gfx_protocol(),
+            CodecPolicy::default().support_dyn_vc_gfx_protocol(),
             "the connector GFX switch must be derived from (and ON in) the policy flags"
         );
     }
@@ -966,7 +1417,7 @@ mod tests {
     // bitmap updates only.
     #[test]
     fn fastpath_bitmap_is_the_no_egfx_fallback() {
-        let bitmap = CodecPolicy::fastpath_bitmap();
+        let bitmap = CodecPolicy::default().fastpath_bitmap();
         assert_eq!(
             bitmap.color_depth, 32,
             "fallback must prefer 32bpp (drives WANT_32_BPP_SESSION in the connector)"
@@ -1015,6 +1466,8 @@ mod tests {
             (Codec1Type::Uncompressed, SupportedCodec::Uncompressed),
             (Codec1Type::ClearCodec, SupportedCodec::ClearCodec),
             (Codec1Type::Planar, SupportedCodec::Planar),
+            // Requirement 8.1: upstream decodes RemoteFX inside EGFX.
+            (Codec1Type::RemoteFx, SupportedCodec::RemoteFx),
         ] {
             let observed = ObservedCodec::from_wire_codec1(wire);
             assert_eq!(
@@ -1030,9 +1483,8 @@ mod tests {
             "RFX Progressive (WireToSurface2) is part of the supported set"
         );
 
-        // AVC variants: never advertised; classified distinctly so an
-        // unadvertised arrival is actionable (Req 9.1 advertisement, 9.6/9.7
-        // error policy), never decoded.
+        // AVC variants: classified distinctly so an unadvertised arrival is
+        // actionable (Req 9.6/9.7 error policy, requirement 4.6).
         for wire in [Codec1Type::Avc420, Codec1Type::Avc444, Codec1Type::Avc444v2] {
             let observed = ObservedCodec::from_wire_codec1(wire);
             assert!(observed.is_avc(), "{wire:?} must classify as AVC");
@@ -1040,9 +1492,15 @@ mod tests {
         }
 
         // Codecs outside both sets keep their wire id for actionable errors.
-        let other = ObservedCodec::from_wire_codec1(Codec1Type::RemoteFx);
-        assert_eq!(other, ObservedCodec::Other(0x3));
+        let other = ObservedCodec::from_wire_codec1(Codec1Type::Alpha);
+        assert_eq!(other, ObservedCodec::Other(0xc));
         assert!(!other.is_supported_non_avc() && !other.is_avc());
+        assert!(
+            CHOICES
+                .iter()
+                .all(|&choice| !CodecPolicy::new(choice).accepts(other)),
+            "no choice accepts a codec outside both sets"
+        );
 
         // The two observations render to separate log fields (design: "log
         // channel/actual codec observations separately").
@@ -1136,18 +1594,82 @@ mod tests {
     #[test]
     fn unsupported_non_avc_codec_classification_is_terminal() {
         let policy = CodecErrorPolicy::new();
-        policy.note_unhandled_pdu(&GfxPdu::WireToSurface1(avc_wire_pdu(Codec1Type::RemoteFx)));
+        policy.note_unhandled_pdu(&GfxPdu::WireToSurface1(avc_wire_pdu(Codec1Type::Alpha)));
         let terminal = policy
             .terminal_error()
             .expect("unsupported non-AVC codec arrival is terminal (Req 9.6)");
         assert!(
-            terminal.contains("codec-"),
+            terminal.contains("codec-0x0c"),
             "error carries the observed codec id: {terminal}"
         );
         assert!(
             terminal.to_lowercase().contains("connect again"),
             "error is actionable: {terminal}"
         );
+    }
+
+    // Requirement 4.6: an AVC variant is accepted only when the choice in
+    // force advertised it, whether upstream decoded it or forwarded it;
+    // otherwise it stays terminal with the existing message.
+    #[test]
+    fn avc_arrival_is_terminal_unless_the_choice_advertised_it() {
+        for choice in CHOICES {
+            for (codec, variant) in [
+                (Codec1Type::Avc420, AvcVariant::Avc420),
+                (Codec1Type::Avc444, AvcVariant::Avc444),
+                (Codec1Type::Avc444v2, AvcVariant::Avc444v2),
+            ] {
+                let advertised = matches!(
+                    (choice, variant),
+                    (GraphicsChoice::Avc420, AvcVariant::Avc420) | (GraphicsChoice::Avc444, _)
+                );
+                assert_eq!(
+                    CodecPolicy::new(choice).advertises_avc(variant),
+                    advertised,
+                    "{choice:?} {variant}"
+                );
+                let delivered = CodecErrorPolicy::for_codecs(CodecPolicy::new(choice));
+                delivered.note_bitmap_delivered(codec);
+                let forwarded = CodecErrorPolicy::for_codecs(CodecPolicy::new(choice));
+                forwarded.note_unhandled_pdu(&GfxPdu::WireToSurface1(avc_wire_pdu(codec)));
+                for policy in [&delivered, &forwarded] {
+                    match policy.terminal_error() {
+                        None => assert!(advertised, "{choice:?} did not advertise {variant}"),
+                        Some(error) => {
+                            assert!(!advertised, "{choice:?} advertised {variant}: {error}");
+                            assert!(
+                                error.contains(&variant.to_string()) && error.contains("H.264"),
+                                "{error}"
+                            );
+                        }
+                    }
+                }
+                assert_eq!(
+                    delivered.take_graphics_activity().bitmap_delivered,
+                    advertised,
+                    "an accepted AVC delivery is a decode success ({choice:?} {variant})"
+                );
+            }
+        }
+    }
+
+    // Requirement 8.1: RemoteFX (codec 0x3) inside the graphics pipeline is
+    // supported for every choice; the delivery is a decode success and the
+    // observation names it.
+    #[test]
+    fn remotefx_in_the_pipeline_is_supported_for_every_choice() {
+        for choice in CHOICES {
+            let policy = CodecErrorPolicy::for_codecs(CodecPolicy::new(choice));
+            assert_eq!(policy.codecs(), CodecPolicy::new(choice));
+            policy.note_bitmap_delivered(Codec1Type::RemoteFx);
+            policy.note_unhandled_pdu(&GfxPdu::WireToSurface1(avc_wire_pdu(Codec1Type::RemoteFx)));
+            assert!(policy.terminal_error().is_none(), "{choice:?}");
+            assert!(
+                policy.take_graphics_activity().bitmap_delivered,
+                "{choice:?}"
+            );
+            assert_eq!(policy.observation().codecs, ["remotefx"], "{choice:?}");
+        }
     }
 
     /// Req 9.6 exactness: only UNSUPPORTED classifications terminate. A

@@ -41,8 +41,9 @@ use crate::rdp::codec_policy::CodecErrorPolicy;
 /// SessionActor, created at connection time).
 ///
 /// The handler owns the codec POLICY surface only: the advertised capability
-/// sets come from [`crate::rdp::codec_policy::CodecPolicy::egfx_caps`] (9.1's
-/// proven AVC-free set), and the terminal codec/decode error policy (task
+/// sets are [`crate::rdp::codec_policy::CodecPolicy::egfx_caps`] of the
+/// connection's choice in force (carried by the shared [`CodecErrorPolicy`]),
+/// and the terminal codec/decode error policy (task
 /// 9.3) is reported through the shared [`CodecErrorPolicy`] â€” the handler is
 /// the upstream-observable side (unsupported-codec arrivals and codec-tagged
 /// decoded deliveries), the session loop the counter-sampling side. Decoded
@@ -50,7 +51,8 @@ use crate::rdp::codec_policy::CodecErrorPolicy;
 /// upstream compositor drain inside `ActiveStage::process` â€” so this type
 /// intentionally carries no framebuffer state.
 ///
-/// Must never construct or reference an H.264 decoder (Req 9.1/9.5).
+/// It does not construct or reference an H.264 decoder; the decoder goes to
+/// `GraphicsPipelineClient::new` (task 8).
 pub struct DriftGfxHandler {
     policy: Arc<CodecErrorPolicy>,
 }
@@ -130,14 +132,13 @@ impl GraphicsPipelineHandler for DriftGfxHandler {
         self.policy.note_progressive_wire();
     }
 
-    /// Capability sets advertised in RDPGFX_CAPS_ADVANCE: the CodecPolicy
-    /// set â€” ClearCodec/Planar/Uncompressed/RFX-Progressive selectable, no
-    /// AVC variant (Req 9.1). Upstream additionally filters AVC-implying
-    /// sets at advertisement time when no H.264 decoder is configured;
-    /// this policy never offers one, so the advertisement is AVC-free by
-    /// construction.
+    /// Capability sets advertised in RDPGFX_CAPS_ADVANCE: the sets of the
+    /// connection's choice in force, from the same CodecPolicy the error
+    /// policy judges arrivals by (spec rdp-terminal-graphics requirement
+    /// 3.1). Upstream additionally drops the sets that promise H.264 when no
+    /// ready decoder is configured (`GraphicsPipelineClient::start`).
     fn capabilities(&self) -> Vec<CapabilitySet> {
-        crate::rdp::codec_policy::CodecPolicy::egfx_caps()
+        self.policy.codecs().egfx_caps()
     }
 
     /// Codec-tagged decoded delivery: the policy's decode-success signal
@@ -167,16 +168,23 @@ impl GraphicsPipelineHandler for DriftGfxHandler {
 
 /// Build the shared DRDYNVC carrying graphics and display-control channels.
 /// (the design's `DrdynvcClient::with_dynamic_channel` attach shape).
+///
+/// The graphics pipeline is registered only when the connection's codec
+/// policy asks for it: for RemoteFX without the graphics pipeline
+/// (requirement 4.4) a server that opened the channel anyway would meet
+/// upstream's own V8 fallback advertisement instead of no pipeline.
 fn drdynvc_with_display_channels(policy: &Arc<CodecErrorPolicy>) -> DrdynvcClient {
-    DrdynvcClient::new()
-        .with_dynamic_channel(GraphicsPipelineClient::new(
+    let mut drdynvc = DrdynvcClient::new();
+    if policy.codecs().support_dyn_vc_gfx_protocol() {
+        drdynvc = drdynvc.with_dynamic_channel(GraphicsPipelineClient::new(
             Box::new(DriftGfxHandler::new(Arc::clone(policy))),
-            // None: no H.264 decoder â€” AVC-free client (Req 9.5).
+            // None: no H.264 decoder yet; task 8 hands one over.
             None,
-        ))
-        .with_dynamic_channel(ironrdp_displaycontrol::client::DisplayControlClient::new(
-            |_| Ok(Vec::new()),
-        ))
+        ));
+    }
+    drdynvc.with_dynamic_channel(ironrdp_displaycontrol::client::DisplayControlClient::new(
+        |_| Ok(Vec::new()),
+    ))
 }
 
 /// Attach graphics and display-control DVCs to the connector (production seam).
@@ -801,7 +809,7 @@ mod tests {
         let handler = super::DriftGfxHandler::new(Arc::new(CodecErrorPolicy::new()));
         assert_eq!(
             ironrdp_egfx::client::GraphicsPipelineHandler::capabilities(&handler),
-            CodecPolicy::egfx_caps()
+            CodecPolicy::default().egfx_caps()
         );
 
         // Through the real client: channel creation on the wired stage
@@ -825,6 +833,133 @@ mod tests {
         );
     }
 
+    // Spec rdp-terminal-graphics requirement 3.1: the handler advertises the
+    // sets of the connection's choice in force, from the same policy its
+    // arrivals are judged by.
+    #[test]
+    fn the_handler_advertises_the_choice_in_force() {
+        use crate::store::connections::GraphicsChoice;
+        for choice in [
+            GraphicsChoice::Automatic,
+            GraphicsChoice::Avc420,
+            GraphicsChoice::Avc444,
+        ] {
+            let codecs = CodecPolicy::new(choice);
+            let handler =
+                super::DriftGfxHandler::new(Arc::new(CodecErrorPolicy::for_codecs(codecs)));
+            assert_eq!(
+                ironrdp_egfx::client::GraphicsPipelineHandler::capabilities(&handler),
+                codecs.egfx_caps(),
+                "{choice:?}"
+            );
+        }
+    }
+
+    // Requirement 4.4: with RemoteFX there is no graphics pipeline for a
+    // server to open; Display Control stays.
+    #[test]
+    fn remotefx_registers_no_graphics_pipeline() {
+        use crate::store::connections::GraphicsChoice;
+        let policy = Arc::new(CodecErrorPolicy::for_codecs(CodecPolicy::new(
+            GraphicsChoice::RemoteFx,
+        )));
+        let (mut stage, _image) = egfx_stage_with_policy(&policy);
+        let drdynvc = stage
+            .get_svc_processor::<ironrdp_dvc::DrdynvcClient>()
+            .expect("drdynvc registered");
+        assert!(!drdynvc.has_registered_dvc::<GraphicsPipelineClient>());
+        assert!(
+            drdynvc.has_registered_dvc::<ironrdp_displaycontrol::client::DisplayControlClient>()
+        );
+    }
+
+    /// One 64x64 RemoteFX tile whose coefficients are all zero (mid gray),
+    /// as one frame of [MS-RDPRFX] 2.2.2.3 blocks; inside the graphics
+    /// pipeline the header blocks may be left out.
+    fn remotefx_gray_tile() -> Vec<u8> {
+        use ironrdp_pdu::codecs::rfx::{
+            Block, CodecChannel, EntropyAlgorithm, FrameBeginPdu, FrameEndPdu, Quant, RegionPdu,
+            RfxRectangle, Tile, TileSetPdu,
+        };
+
+        let mut component = vec![0u8; 4096];
+        let len =
+            ironrdp_graphics::rlgr::encode(EntropyAlgorithm::Rlgr3, &[0; 4096], &mut component)
+                .expect("zero coefficients encode");
+        component.truncate(len);
+        let tile = Tile {
+            y_quant_index: 0,
+            cb_quant_index: 0,
+            cr_quant_index: 0,
+            x: 0,
+            y: 0,
+            y_data: &component,
+            cb_data: &component,
+            cr_data: &component,
+        };
+        [
+            Block::CodecChannel(CodecChannel::FrameBegin(FrameBeginPdu {
+                index: 0,
+                number_of_regions: 1,
+            })),
+            Block::CodecChannel(CodecChannel::Region(RegionPdu {
+                rectangles: vec![RfxRectangle {
+                    x: 0,
+                    y: 0,
+                    width: W,
+                    height: H,
+                }],
+            })),
+            Block::CodecChannel(CodecChannel::TileSet(TileSetPdu {
+                entropy_algorithm: EntropyAlgorithm::Rlgr3,
+                quants: vec![Quant::default()],
+                tiles: vec![tile],
+            })),
+            Block::CodecChannel(CodecChannel::FrameEnd(FrameEndPdu)),
+        ]
+        .iter()
+        .flat_map(|block| encode_vec(block).expect("RemoteFX block encodes"))
+        .collect()
+    }
+
+    // Requirement 8.1: a RemoteFX update (codec 0x3) inside the graphics
+    // pipeline is decoded by upstream and reaches the session image; the
+    // codec policy counts it as a decoded frame, not an unsupported codec.
+    #[test]
+    fn remotefx_inside_the_graphics_pipeline_reaches_the_image() {
+        let policy = Arc::new(CodecErrorPolicy::new());
+        let (mut stage, mut image) = egfx_stage_with_policy(&policy);
+        let mut compressor = Compressor::new();
+        open_graphics_channel(&mut stage, &mut image, &mut compressor);
+
+        let regions = feed_frame(
+            &mut stage,
+            &mut image,
+            &mut compressor,
+            1,
+            wire_pdu(Codec1Type::RemoteFx, remotefx_gray_tile()),
+        );
+
+        assert_eq!(policy.terminal_error(), None);
+        assert_eq!(dropped_updates(&mut stage), 0, "the tile decodes");
+        assert!(policy.take_graphics_activity().bitmap_delivered);
+        assert_eq!(policy.observation().codecs, ["remotefx"]);
+        assert!(!regions.is_empty(), "the frame reaches the session output");
+        let (pixels, _) = image.data().as_chunks::<4>();
+        let gray = pixels[0];
+        assert!(
+            gray[0] == gray[1]
+                && gray[1] == gray[2]
+                && gray[3] == 255
+                && (100..=156).contains(&gray[0]),
+            "mid gray: {gray:?}"
+        );
+        assert!(
+            pixels.iter().all(|p| *p == gray),
+            "the whole tile is one gray"
+        );
+    }
+
     #[test]
     fn graphics_observation_distinguishes_wire_progressive_from_decoded_uncompressed() {
         use ironrdp_egfx::client::GraphicsPipelineHandler;
@@ -836,7 +971,7 @@ mod tests {
             "advertisement is not observation"
         );
         assert!(policy.observation().codecs.is_empty());
-        handler.on_capabilities_confirmed(&CodecPolicy::egfx_caps()[0]);
+        handler.on_capabilities_confirmed(&CodecPolicy::default().egfx_caps()[0]);
         assert_eq!(policy.observation().channels, ["egfx"]);
         assert!(
             policy.observation().codecs.is_empty(),
