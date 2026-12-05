@@ -29,6 +29,8 @@ use crate::store::connections::ConnectionConfig;
 
 pub const MAX_SESSIONS: usize = 10;
 pub const MAX_RECONNECT_ATTEMPTS: u32 = 5;
+/// A reconnected session that held this long starts the count of attempts anew.
+const RECONNECT_COUNT_RESET_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -383,6 +385,10 @@ struct SessionActor {
     last_error: Option<String>,
     auto_reconnect: bool,
     pending_resize: Option<(u32, u32)>,
+    /// The size last asked of the server on this connection. The server may
+    /// not have applied it (yet), so a repeat is judged against this rather
+    /// than against the current desktop.
+    resize_sent: Option<(u32, u32)>,
     connect: ConnectFn,
     shared_frame: Option<Arc<SharedFrame>>,
     /// The current connection's shared folders' status (task 5.3).
@@ -443,6 +449,7 @@ impl SessionActor {
             last_error: None,
             auto_reconnect,
             pending_resize: None,
+            resize_sent: None,
             connect,
             shared_frame,
             share_status: Default::default(),
@@ -454,10 +461,31 @@ impl SessionActor {
     /// Queue a remote layout change. A new scale also applies to reconnects,
     /// which dial with this config.
     fn queue_resize(&mut self, width: u32, height: u32, scale: Option<u32>) {
+        let scale_changed = scale.is_some() && scale != self.config.host_profile.desktop_scale;
         if scale.is_some() {
             self.config.host_profile.desktop_scale = scale;
         }
-        self.pending_resize = Some(normalize_remote_resolution(width, height));
+        // Showing a session again reports its viewport once more. A size the
+        // server already has, or was already asked for, is not sent again: a
+        // repeat costs a full repaint, and on xrdp a new share.
+        let size = normalize_remote_resolution(width, height);
+        let current = self.resize_sent.unwrap_or((self.width, self.height));
+        if scale_changed || size != current {
+            self.pending_resize = Some(size);
+        } else if self.pending_resize != Some(size) {
+            self.pending_resize = None;
+        }
+    }
+
+    /// A reactivation that failed was the server changing the desktop to the
+    /// size asked for. The reconnect dials with that size; with the old one
+    /// the next view of the session would ask again and lose the connection
+    /// again.
+    fn redial_with_requested_size(&mut self) {
+        if let Some((width, height)) = self.resize_sent.take() {
+            self.width = width;
+            self.height = height;
+        }
     }
 
     /// Build a SessionInfo snapshot from the current actor state.
@@ -1348,7 +1376,11 @@ impl SessionActor {
         let share_ready = share_ready(&mut active_stage);
         self.share_backlog.clear();
 
+        // A new connection has the size it dialed with.
+        self.resize_sent = None;
+
         'session: loop {
+            let requested = self.pending_resize;
             if let Some(result) = encode_pending_resize(
                 &mut self.pending_resize,
                 self.config.host_profile.desktop_scale,
@@ -1356,6 +1388,7 @@ impl SessionActor {
             ) {
                 match result {
                     Ok(frame) => {
+                        self.resize_sent = requested;
                         if let Err(error) = writer.write_all(&frame).await {
                             self.last_error = Some(format!("Resize write failed: {error}"));
                             return DisconnectReason::ConnectionLost;
@@ -1569,7 +1602,10 @@ impl SessionActor {
                                 // share redraws.
                                 continue 'session;
                             }
-                            ReactivationOutcome::Stop(reason) => return reason,
+                            ReactivationOutcome::Stop(reason) => {
+                                self.redial_with_requested_size();
+                                return reason;
+                            }
                         }
                     }
 
@@ -2212,12 +2248,20 @@ impl SessionActor {
                         attempt
                     );
 
+                    let connected_at = tokio::time::Instant::now();
                     let reason = self
                         .run_real_session_loop(connection_result, transport, codec_policy)
                         .await;
                     match reason {
                         DisconnectReason::UserDisconnect => return,
-                        DisconnectReason::ConnectionLost => continue,
+                        DisconnectReason::ConnectionLost => {
+                            // A connection that held is a new start: losses
+                            // days apart must not add up to the last attempt.
+                            if connected_at.elapsed() >= RECONNECT_COUNT_RESET_AFTER {
+                                attempt = 0;
+                            }
+                            continue;
+                        }
                         // Task 9.3: a codec/decode terminal inside a
                         // reconnected session is still terminal — the
                         // incompatible-configuration rule (Req 9.6) applies
@@ -5182,6 +5226,96 @@ mod tests {
     /// every mock-session request is rejected, and no environment variable can
     /// bypass the gate because the allow-path is not compiled in (Req 12.10).
     #[cfg(not(feature = "test-support"))]
+    mod resize_requests {
+        use super::*;
+
+        fn actor_at(width: u32, height: u32) -> SessionActor {
+            let initial: SessionInfo = serde_json::from_value(serde_json::json!({
+                "network": null, "graphics": {"channels": [], "codecs": []},
+                "displayStalled": false, "id": "resize", "connectionId": "conn-resize",
+                "connectionName": "resize", "host": "test.invalid", "status": "connecting",
+                "fps": 0, "latency": 0, "bandwidth": 0, "width": width, "height": height,
+                "connectedAt": null, "reconnectAttempts": 0, "maxReconnectAttempts": 5, "lastError": null
+            }))
+            .unwrap();
+            let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+            let (info_tx, _info_rx) = watch::channel(initial);
+            let (clipboard_tx, _) = watch::channel(None);
+            let (events, _) = RecordedEvents::new();
+            let connect: ConnectFn = Arc::new(|_, _, _, _| {
+                Box::pin(async { ConnectionOutcome::Failed("unused".into()) })
+            });
+            let mut actor = SessionActor::new(
+                "resize".into(),
+                test_config("resize"),
+                None,
+                cmd_rx,
+                info_tx,
+                clipboard_tx,
+                Channel::new(|_| Ok(())),
+                SessionEventSink::recorded(events),
+                false,
+                None,
+                connect,
+            );
+            actor.width = width;
+            actor.height = height;
+            actor
+        }
+
+        /// Showing a session again reports its viewport once more; the size
+        /// the desktop already has is not asked of the server again.
+        #[tokio::test]
+        async fn the_size_the_session_has_is_not_asked_for_again() {
+            let mut actor = actor_at(1280, 720);
+            actor.queue_resize(1280, 720, None);
+            assert_eq!(actor.pending_resize, None);
+
+            actor.queue_resize(1024, 768, None);
+            assert_eq!(actor.pending_resize, Some((1024, 768)));
+            // Back before it was sent: nothing to send.
+            actor.queue_resize(1280, 720, None);
+            assert_eq!(actor.pending_resize, None);
+        }
+
+        /// The server may not have applied a request yet, so a repeat is
+        /// judged against the size last sent, and the way back is sent.
+        #[tokio::test]
+        async fn a_repeat_is_judged_against_the_size_last_sent() {
+            let mut actor = actor_at(1280, 720);
+            actor.resize_sent = Some((1024, 768));
+            actor.queue_resize(1024, 768, None);
+            assert_eq!(actor.pending_resize, None);
+            actor.queue_resize(1280, 720, None);
+            assert_eq!(actor.pending_resize, Some((1280, 720)));
+        }
+
+        /// Another display density alone still needs a layout with its scale,
+        /// and a repeat of the size does not cancel it.
+        #[tokio::test]
+        async fn a_new_scale_is_sent_at_the_same_size() {
+            let mut actor = actor_at(1280, 720);
+            actor.queue_resize(1280, 720, Some(140));
+            assert_eq!(actor.pending_resize, Some((1280, 720)));
+            actor.queue_resize(1280, 720, Some(140));
+            assert_eq!(actor.pending_resize, Some((1280, 720)));
+        }
+
+        /// A failed reactivation reconnects with the size that was asked
+        /// for, not with the one the lost connection had.
+        #[tokio::test]
+        async fn a_failed_reactivation_redials_with_the_size_asked_for() {
+            let mut actor = actor_at(1280, 720);
+            actor.redial_with_requested_size();
+            assert_eq!((actor.width, actor.height), (1280, 720));
+
+            actor.resize_sent = Some((1024, 768));
+            actor.redial_with_requested_size();
+            assert_eq!((actor.width, actor.height), (1024, 768));
+            assert_eq!(actor.resize_sent, None);
+        }
+    }
+
     mod production_mock_rejection {
         use super::*;
 
