@@ -1881,7 +1881,7 @@ mod tests {
             ),
             GraphicsObservation {
                 choice: Some(GraphicsChoice::Automatic),
-                h264_not_offered: Some("decoder not installed — download it in Settings".into()),
+                h264_not_offered: Some(crate::rdp::h264::connection::NOT_INSTALLED.into()),
                 ..Default::default()
             }
         );
@@ -1933,8 +1933,10 @@ mod tests {
             Codec1Type::Avc420,
         );
         assert!(
-            decoder.contains("this connection did not offer H.264: decoder not installed")
-                && decoder.contains("connect again"),
+            decoder.contains(&format!(
+                "this connection did not offer H.264: {}",
+                crate::rdp::h264::connection::NOT_INSTALLED
+            )) && decoder.contains("connect again"),
             "{decoder}"
         );
         for message in [setting, decoder] {

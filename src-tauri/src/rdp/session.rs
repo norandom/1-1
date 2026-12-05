@@ -8429,7 +8429,7 @@ mod tests {
             assert_eq!(graphics.decoder, None);
             assert_eq!(
                 graphics.h264_not_offered.as_deref(),
-                Some("decoder not installed — download it in Settings")
+                Some(crate::rdp::h264::connection::NOT_INSTALLED)
             );
             disconnect_and_wait(&egfx).await;
         }

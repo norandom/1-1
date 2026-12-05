@@ -479,10 +479,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(
-            NotOffered::NotInstalled.to_string(),
-            "decoder not installed — download it in Settings"
-        );
+        assert!(NotOffered::NotInstalled.to_string().contains("GStreamer"));
     }
 
     // Requirement 6.4: the decoder choice of a system without GStreamer, by

@@ -40,11 +40,19 @@ pub enum NotOffered {
     LoadFailed(String),
 }
 
+/// Without a decoder: on Linux, GStreamer's VA plugin is the other way to
+/// H.264 (requirement 6.1), so the reason names both.
+#[cfg(all(target_os = "linux", feature = "vaapi"))]
+pub const NOT_INSTALLED: &str = "no decoder — install GStreamer's VA plugin (gstreamer1.0-plugins-bad) \
+     or download Cisco's decoder in Settings";
+#[cfg(not(all(target_os = "linux", feature = "vaapi")))]
+pub const NOT_INSTALLED: &str = "decoder not installed — download it in Settings";
+
 impl fmt::Display for NotOffered {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable => f.write_str("no Cisco OpenH264 decoder for this platform"),
-            Self::NotInstalled => f.write_str("decoder not installed — download it in Settings"),
+            Self::NotInstalled => f.write_str(NOT_INSTALLED),
             Self::Mismatch => f.write_str(
                 "the decoder file does not match the pinned release — remove it and \
                  download it again in Settings",
@@ -379,10 +387,7 @@ pub(super) mod tests {
 
     #[test]
     fn the_reasons_say_what_to_do() {
-        assert_eq!(
-            NotOffered::NotInstalled.to_string(),
-            "decoder not installed — download it in Settings"
-        );
+        assert!(NotOffered::NotInstalled.to_string().contains("Settings"));
         assert!(
             NotOffered::Mismatch
                 .to_string()
