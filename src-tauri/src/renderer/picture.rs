@@ -125,6 +125,17 @@ impl SurfaceRect {
     pub fn is_empty(self) -> bool {
         self.width() == 0 || self.height() == 0
     }
+
+    /// The pixels both rectangles cover; `None` when they share none.
+    pub fn intersection(self, other: Self) -> Option<Self> {
+        Self::new(
+            self.left.max(other.left),
+            self.top.max(other.top),
+            self.right.min(other.right),
+            self.bottom.min(other.bottom),
+        )
+        .filter(|common| !common.is_empty())
+    }
 }
 
 /// A point in the session's output (the desktop the host draws).
@@ -223,6 +234,25 @@ mod tests {
             let rect = SurfaceRect::new(left, top, right, bottom).expect("a valid rectangle");
             assert!(rect.is_empty(), "{rect:?}");
         }
+    }
+
+    #[test]
+    fn two_surface_rects_intersect_in_their_common_pixels() {
+        let a = SurfaceRect::new(0, 0, 6, 6).expect("a valid rectangle");
+        let b = SurfaceRect::new(4, 2, 9, 5).expect("a valid rectangle");
+        assert_eq!(a.intersection(b), SurfaceRect::new(4, 2, 6, 5));
+        assert_eq!(b.intersection(a), SurfaceRect::new(4, 2, 6, 5));
+    }
+
+    #[test]
+    fn surface_rects_that_only_touch_or_miss_share_nothing() {
+        let a = SurfaceRect::new(0, 0, 4, 4).expect("a valid rectangle");
+        let touching = SurfaceRect::new(4, 0, 8, 4).expect("a valid rectangle");
+        let apart = SurfaceRect::new(10, 10, 12, 12).expect("a valid rectangle");
+        let empty = SurfaceRect::new(2, 2, 2, 3).expect("a valid rectangle");
+        assert_eq!(a.intersection(touching), None);
+        assert_eq!(a.intersection(apart), None);
+        assert_eq!(a.intersection(empty), None);
     }
 
     #[test]

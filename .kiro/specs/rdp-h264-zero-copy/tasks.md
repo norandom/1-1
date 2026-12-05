@@ -66,7 +66,7 @@ Review record: the independent task-graph review ran twice. The first pass gave 
   - _Requirements: 1.1, 1.4, 2.3, 6.2_
 
 - [ ] 3. Step 1 for AVC420
-- [ ] 3.1 (P) Rectangle sets
+- [x] 3.1 (P) Rectangle sets
   - A region of disjoint surface rectangles: add, subtract, intersects, the parts of a rectangle outside it. Use upstream's region type instead if it subtracts.
   - Done when property tests compare every operation sequence against a bitmap model on a small grid.
   - _Boundary: Region_
@@ -265,3 +265,5 @@ Review record: the independent task-graph review ran twice. The first pass gave 
 - For 2.5: flip `CapabilityOnlyDecoder::supports_yuv420` and handle AVC444 (today an AVC444 update at the tap ends the session with upstream's error, without painting first). Also flush `GfxTap::write` after each piece or at a small threshold: a crafted update with many full-frame regions makes it hold up to 256 MiB plus copies before forwarding, where upstream alone peaks at about twice the picture. `WriteBuf::clear()` shrinks to 16 KiB, so `pictures` is not really reused: correct the comment or use a `Vec`. Add a test for an AVC420 update to a surface deleted earlier in the same message, and keep one upstream-only test with an RGBA-only decoder.
 - A region above 256 MiB of pixels is written in row bands: same image, more handler calls than upstream alone.
 - Not run here: `recorded_streams_paint_as_upstream_alone_with_ciscos_decoder` (needs `ONE_ONE_OPENH264_BZ2` and `ONE_ONE_H264_STREAM` or `ONE_ONE_H264_STREAMS`) and anything against a real host.
+- Order (maintainer, 5 December 2026): group 3 is built before the baseline of 1.5 has been read; requirement 9.1's "before step 1 is built" is given up for the order, not for the measurement. The baseline stays possible afterwards with `ONE_ONE_H264_PICTURE=cpu` on the same build. 3.1 was started before 2.5 because it depends only on 2.1 and fitted the time left that day.
+- 3.1 (5 December 2026): `renderer/region.rs` has `Region` (disjoint, non-empty rectangles; no canonical form, so no equality) and `SurfaceRect` gained `intersection`. Upstream's `ironrdp_graphics` region has no subtraction and was not used. Checked against a bitmap model on a 12x10 grid.
