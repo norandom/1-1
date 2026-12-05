@@ -25,7 +25,9 @@
 //! front of the upstream client ([`GraphicsProcessor::Tap`]). `ActiveStage`
 //! finds its pipeline by type and then leaves it alone, so the session drains
 //! it with upstream's public `composite_graphics_pipeline`, as upstream
-//! documents for that placement ([`GraphicsDrain`]).
+//! documents for that placement ([`GraphicsDrain`]). The tap owns the
+//! connection's decoder for AVC420 from a decoder with planes (task 2.4);
+//! otherwise the upstream client keeps it ([`GraphicsChannel`]).
 //!
 //! Design note (shape resolution, not a fork): design.md's illustrative
 //! `attach(active_stage, handler)` resolves to a CONNECTOR-time attachment â€”
@@ -48,15 +50,18 @@ use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageOutput, SessionResult};
 
-use crate::rdp::codec_policy::{AvcVariant, CodecErrorPolicy};
-use crate::rdp::h264::picture::PictureChoice;
+use crate::rdp::codec_policy::{AvcVariant, CodecErrorPolicy, CodecPolicy};
+use crate::rdp::h264::connection::ReadyDecoder;
+use crate::rdp::h264::picture::{
+    H264Codec, PictureChoice, PictureDecoder, PlanesDecoder, RgbaOnly, TapRefusal,
+};
 use crate::renderer::picture::PicturePath;
 
 #[cfg(test)]
 mod differential;
 mod tap;
 
-use tap::GfxTap;
+use tap::{GfxTap, UpdateCodec};
 
 /// Per-session EGFX handler (design "EGFX Session Handler": one instance per
 /// SessionActor, created at connection time).
@@ -73,16 +78,29 @@ use tap::GfxTap;
 /// intentionally carries no framebuffer state.
 ///
 /// It does not construct or reference an H.264 decoder; the connection's
-/// decoder goes to `GraphicsPipelineClient::new` (task 8).
+/// decoder goes to `GraphicsPipelineClient::new` (task 8), or to the tap.
 pub struct DriftGfxHandler {
     policy: Arc<CodecErrorPolicy>,
+    /// The codec of each bitmap: upstream's tag, or, behind the tap, the
+    /// codec of the pictures the tap writes as uncompressed updates.
+    codec: UpdateCodec,
 }
 
 impl DriftGfxHandler {
     /// One handler per session, reporting to the session's shared
     /// [`CodecErrorPolicy`] (task 9.3).
     pub fn new(policy: Arc<CodecErrorPolicy>) -> Self {
-        Self { policy }
+        Self {
+            policy,
+            codec: UpdateCodec::default(),
+        }
+    }
+
+    /// The handler of the upstream client behind the tap, which reports the
+    /// codec of the pictures the tap writes as the tap names it in `codec`
+    /// (spec rdp-h264-zero-copy, requirement 6.2).
+    fn behind_tap(policy: Arc<CodecErrorPolicy>, codec: UpdateCodec) -> Self {
+        Self { policy, codec }
     }
 }
 
@@ -166,7 +184,7 @@ impl GraphicsPipelineHandler for DriftGfxHandler {
     /// for supported codecs, a terminal unsupported-codec error otherwise
     /// (task 9.3, Req 9.6/9.7).
     fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
-        self.policy.note_bitmap_delivered(update.codec_id);
+        self.policy.note_bitmap_delivered(self.codec.of(update));
         if !update.data.is_empty() {
             self.policy.note_surface_draw(
                 update.surface_id,
@@ -222,6 +240,103 @@ impl GraphicsProcessor {
             None | Some(PicturePath::CpuConversion) => Self::Upstream,
             Some(PicturePath::GpuConversion | PicturePath::NoCopy) => Self::Tap,
         }
+    }
+}
+
+/// The graphics channel of one connection: the processor that serves it,
+/// the H.264 decoder that processor owns, and the path the pictures take in
+/// effect (spec rdp-h264-zero-copy, task 2.4).
+pub struct GraphicsChannel {
+    owner: DecoderOwner,
+    picture: Option<PictureChoice>,
+}
+
+/// Who decodes the connection's H.264.
+enum DecoderOwner {
+    /// The upstream client, which `ActiveStage` drains: today's path.
+    Upstream(Option<Box<dyn H264Decoder>>),
+    /// The tap, in front of an upstream client whose decoder only answers
+    /// the capability filter.
+    Tap(Option<Box<dyn PictureDecoder>>),
+}
+
+impl GraphicsChannel {
+    /// The channel of a connection whose graphics are `codecs`, decoded by
+    /// `decoder`, with the picture path `picture` chosen: served by the
+    /// processor the path asks for ([`GraphicsProcessor::for_picture`]),
+    /// where it can be.
+    pub fn for_connection(
+        codecs: CodecPolicy,
+        decoder: Option<ReadyDecoder>,
+        picture: Option<PictureChoice>,
+    ) -> Self {
+        Self::new(
+            GraphicsProcessor::for_picture(picture),
+            codecs,
+            decoder,
+            picture,
+        )
+    }
+
+    /// The channel when `asked` is asked to serve it. The tap owns the
+    /// decoder only for AVC420 from a decoder that hands over planes (AVC444
+    /// follows in task 2.5). Otherwise the upstream client keeps the decoder
+    /// as before the tap existed, and the path in effect says why the
+    /// pictures are converted on the CPU. Without a decoder the processor
+    /// asked for serves the channel.
+    pub fn new(
+        asked: GraphicsProcessor,
+        codecs: CodecPolicy,
+        decoder: Option<ReadyDecoder>,
+        picture: Option<PictureChoice>,
+    ) -> Self {
+        let in_effect = picture.map(PictureChoice::in_effect);
+        let upstream = |decoder: Option<ReadyDecoder>, refusal: Option<TapRefusal>| Self {
+            owner: DecoderOwner::Upstream(decoder.map(|ready| ready.decoder)),
+            picture: match refusal {
+                Some(refusal) => picture.map(|chosen| chosen.without_tap(refusal)),
+                None => in_effect,
+            },
+        };
+        let Some(ready) = decoder else {
+            return match asked {
+                GraphicsProcessor::Upstream => upstream(None, None),
+                GraphicsProcessor::Tap => Self {
+                    owner: DecoderOwner::Tap(None),
+                    picture: in_effect,
+                },
+            };
+        };
+        match (asked, H264Codec::in_force(codecs)) {
+            (GraphicsProcessor::Upstream, _) | (GraphicsProcessor::Tap, None) => {
+                upstream(Some(ready), None)
+            }
+            (GraphicsProcessor::Tap, Some(H264Codec::Avc420)) => match PlanesDecoder::new(ready) {
+                Ok(planes) => Self {
+                    owner: DecoderOwner::Tap(Some(Box::new(planes))),
+                    picture: in_effect,
+                },
+                Err(RgbaOnly(ready)) => upstream(Some(ready), Some(TapRefusal::RgbaOnly)),
+            },
+            (GraphicsProcessor::Tap, Some(codec @ H264Codec::Avc444)) => {
+                upstream(Some(ready), Some(TapRefusal::Codec(codec)))
+            }
+        }
+    }
+
+    /// The processor that serves the channel.
+    #[cfg(test)]
+    pub fn processor(&self) -> GraphicsProcessor {
+        match self.owner {
+            DecoderOwner::Upstream(_) => GraphicsProcessor::Upstream,
+            DecoderOwner::Tap(_) => GraphicsProcessor::Tap,
+        }
+    }
+
+    /// The path the pictures take in effect, for the session's details and
+    /// the summary's counts; `None` without H.264 in force.
+    pub fn picture_in_effect(&self) -> Option<PictureChoice> {
+        self.picture
     }
 }
 
@@ -354,7 +469,7 @@ pub fn dropped_updates(stage: &mut ActiveStage) -> Option<u64> {
     }
     stage
         .get_dvc_mut::<GfxTap>()
-        .map(|mut tap| tap.processor_mut().pipeline_mut().dropped_updates())
+        .map(|mut tap| tap.processor_mut().dropped_updates())
 }
 
 /// Each test twice: with the upstream client serving the graphics channel
@@ -410,19 +525,29 @@ pub(crate) use for_each_graphics_processor;
 /// policy asks for it: for RemoteFX without the graphics pipeline
 /// (requirement 4.4) a server that opened the channel anyway would meet
 /// upstream's own V8 fallback advertisement instead of no pipeline.
-/// `processor` says whether the pipeline serves the channel itself or behind
-/// the tap.
+/// `channel` says whether the pipeline serves the channel itself or behind
+/// the tap, and which of them owns the H.264 decoder.
 fn drdynvc_with_display_channels(
     policy: &Arc<CodecErrorPolicy>,
-    decoder: Option<Box<dyn H264Decoder>>,
-    processor: GraphicsProcessor,
+    channel: GraphicsChannel,
 ) -> DrdynvcClient {
     let mut drdynvc = DrdynvcClient::new();
     if policy.codecs().support_dyn_vc_gfx_protocol() {
-        let pipeline = graphics_pipeline(policy, decoder);
-        drdynvc = match processor {
-            GraphicsProcessor::Upstream => drdynvc.with_dynamic_channel(pipeline),
-            GraphicsProcessor::Tap => drdynvc.with_dynamic_channel(GfxTap::new(pipeline)),
+        drdynvc = match channel.owner {
+            DecoderOwner::Upstream(decoder) => {
+                drdynvc.with_dynamic_channel(graphics_pipeline(policy, decoder))
+            }
+            DecoderOwner::Tap(decoder) => {
+                debug_assert!(
+                    decoder.is_none() || policy.codecs().advertises_avc(AvcVariant::Avc420),
+                    "a decoder goes only to a connection that offers H.264"
+                );
+                let policy = Arc::clone(policy);
+                drdynvc.with_dynamic_channel(GfxTap::new(
+                    |codec| Box::new(DriftGfxHandler::behind_tap(policy, codec)),
+                    decoder,
+                ))
+            }
         };
     }
     drdynvc.with_dynamic_channel(ironrdp_displaycontrol::client::DisplayControlClient::new(
@@ -435,29 +560,27 @@ fn drdynvc_with_display_channels(
 /// Called by `attempt_rdp_connection` next to the CliprdrClient attachment:
 /// the connector joins the DRDYNVC static channel at MCS, binds the
 /// server-assigned channel id at finalize, and hands the whole set to the
-/// session stage through `ConnectionResult::static_channels` â€” from where
+/// session stage through `ConnectionResult::static_channels` — from where
 /// `ActiveStage::process` routes EGFX traffic to the graphics pipeline and
 /// drains its compositor into the session image. `policy` is the session's
 /// shared codec-error policy (task 9.3): the handler constructed here
-/// reports into it, the session loop reads it. `decoder` is the
-/// connection's H.264 decoder, if its choice in force is H.264. `processor`
-/// is the processor that serves the graphics channel
-/// ([`GraphicsProcessor::for_picture`]).
+/// reports into it, the session loop reads it. `channel` is the processor
+/// that serves the graphics channel with the connection's H.264 decoder, if
+/// its choice in force is H.264 ([`GraphicsChannel::for_connection`]).
 pub fn attach_to_connector(
     connector: &mut ironrdp_connector::ClientConnector,
     policy: &Arc<CodecErrorPolicy>,
-    decoder: Option<Box<dyn H264Decoder>>,
-    processor: GraphicsProcessor,
+    channel: GraphicsChannel,
 ) {
-    connector.attach_static_channel(drdynvc_with_display_channels(policy, decoder, processor));
+    connector.attach_static_channel(drdynvc_with_display_channels(policy, channel));
 }
 
 /// Actor-test seam twin of [`attach_to_connector`] (task 9.2): bind the same
 /// DRDYNVC + graphics pipeline wiring to a scripted `ConnectionResult`'s
-/// static channels with an explicit server-assigned channel id â€” mirroring
+/// static channels with an explicit server-assigned channel id — mirroring
 /// what the connector does at finalize (`attach_channel_id_by_key`) and
-/// upstream's own session fixtures â€” so scripted-server tests exercise the
-/// production DVC registration shape end-to-end.
+/// upstream's own session fixtures — so scripted-server tests exercise the
+/// production DVC registration shape end-to-end. No H.264 decoder.
 #[cfg(test)]
 pub(crate) fn attach_to_stage_channels(
     static_channels: &mut ironrdp_svc::StaticChannelSet,
@@ -465,26 +588,23 @@ pub(crate) fn attach_to_stage_channels(
     policy: &Arc<CodecErrorPolicy>,
     processor: GraphicsProcessor,
 ) {
-    attach_to_stage_channels_with_decoder(
+    attach_to_stage_channels_with(
         static_channels,
         drdynvc_channel_id,
         policy,
-        None,
-        processor,
+        GraphicsChannel::new(processor, policy.codecs(), None, None),
     );
 }
 
-/// [`attach_to_stage_channels`] with an H.264 decoder in the pipeline.
+/// [`attach_to_stage_channels`] with the graphics channel `channel`.
 #[cfg(test)]
-pub(crate) fn attach_to_stage_channels_with_decoder(
+pub(crate) fn attach_to_stage_channels_with(
     static_channels: &mut ironrdp_svc::StaticChannelSet,
     drdynvc_channel_id: u16,
     policy: &Arc<CodecErrorPolicy>,
-    decoder: Option<Box<dyn H264Decoder>>,
-    processor: GraphicsProcessor,
+    channel: GraphicsChannel,
 ) {
-    let existing =
-        static_channels.insert(drdynvc_with_display_channels(policy, decoder, processor));
+    let existing = static_channels.insert(drdynvc_with_display_channels(policy, channel));
     debug_assert!(
         existing.is_none(),
         "task 9.2: the EGFX wiring attaches the DRDYNVC channel exactly once"
@@ -578,7 +698,7 @@ mod tests {
 
     /// Solid-color RGBA block for the glyph-cache fixture (ClearCodec's glyph
     /// path engages at <= 1024 pixels).
-    fn solid_rgba(width: u16, height: u16, value: [u8; 3]) -> Vec<u8> {
+    pub(super) fn solid_rgba(width: u16, height: u16, value: [u8; 3]) -> Vec<u8> {
         let pixels = usize::from(width) * usize::from(height);
         let mut rgba = Vec::with_capacity(pixels * 4);
         for _ in 0..pixels {
@@ -1033,6 +1153,110 @@ mod tests {
         }
     }
 
+    // Spec rdp-h264-zero-copy, task 2.4 (decision 1): the tap owns the
+    // connection's decoder only for AVC420 from a decoder that hands over
+    // planes. With AVC444 in force or an RGBA-only decoder the upstream
+    // client keeps the decoder as before the tap, and the path in effect
+    // says why the CPU converts the pictures.
+    #[test]
+    fn the_tap_owns_the_decoder_only_for_avc420_with_planes() {
+        use crate::rdp::h264::picture::{H264Codec, PictureChoice, PictureOverride, PictureReason};
+        use crate::renderer::display_path::Path;
+        use crate::renderer::picture::PicturePath;
+
+        let asking = |requested| PictureConditions {
+            display: Path::Native,
+            requested,
+            ..PictureConditions::canvas()
+        };
+        let channel = |host, decoder: Result<ReadyDecoder, NotOffered>, requested| {
+            let in_force = graphics_in_force(host, || decoder, asking(requested));
+            super::GraphicsChannel::for_connection(
+                in_force.codecs,
+                in_force.decoder,
+                in_force.picture,
+            )
+        };
+        let cpu = |reason| PictureChoice {
+            path: PicturePath::CpuConversion,
+            reason,
+        };
+        let owns_decoder = |channel: &super::GraphicsChannel| match &channel.owner {
+            super::DecoderOwner::Upstream(decoder) => decoder.is_some(),
+            super::DecoderOwner::Tap(decoder) => decoder.is_some(),
+        };
+
+        for requested in [PictureOverride::Convert, PictureOverride::NoCopy] {
+            let tap = channel(
+                GraphicsChoice::Avc420,
+                ready(PatternPlanesDecoder),
+                requested,
+            );
+            assert_eq!(tap.processor(), GraphicsProcessor::Tap, "{requested:?}");
+            assert!(owns_decoder(&tap));
+            assert_eq!(
+                tap.picture_in_effect(),
+                Some(cpu(PictureReason::NotBuilt(PicturePath::GpuConversion)))
+            );
+
+            let avc444 = channel(GraphicsChoice::Avc444, ready(GrayPlanesDecoder), requested);
+            assert_eq!(avc444.processor(), GraphicsProcessor::Upstream);
+            assert!(
+                owns_decoder(&avc444),
+                "the upstream client keeps the decoder"
+            );
+            let in_effect = avc444.picture_in_effect().expect("H.264 in force");
+            assert_eq!(
+                in_effect,
+                cpu(PictureReason::NotBuiltFor(
+                    PicturePath::GpuConversion,
+                    H264Codec::Avc444
+                ))
+            );
+            assert_eq!(
+                in_effect.reason.to_string(),
+                "conversion on the GPU is not built yet for AVC444"
+            );
+
+            let rgba = channel(GraphicsChoice::Avc420, ready(RgbaPictureDecoder), requested);
+            assert_eq!(rgba.processor(), GraphicsProcessor::Upstream);
+            assert!(owns_decoder(&rgba));
+            let in_effect = rgba.picture_in_effect().expect("H.264 in force");
+            assert_eq!(in_effect, cpu(PictureReason::RgbaOnly));
+            assert_eq!(
+                in_effect.reason.to_string(),
+                "the decoder returns RGBA only"
+            );
+        }
+
+        // Today's path asked for, no H.264, no decoder: no tap.
+        let today = channel(
+            GraphicsChoice::Avc420,
+            ready(PatternPlanesDecoder),
+            PictureOverride::Cpu,
+        );
+        assert_eq!(today.processor(), GraphicsProcessor::Upstream);
+        assert!(owns_decoder(&today));
+        assert_eq!(
+            today.picture_in_effect(),
+            Some(cpu(PictureReason::Requested))
+        );
+        let automatic = channel(
+            GraphicsChoice::Automatic,
+            Err(NotOffered::NotInstalled),
+            PictureOverride::Convert,
+        );
+        assert_eq!(automatic.processor(), GraphicsProcessor::Upstream);
+        assert_eq!(automatic.picture_in_effect(), None);
+        let missing = channel(
+            GraphicsChoice::Avc420,
+            Err(NotOffered::NotInstalled),
+            PictureOverride::Convert,
+        );
+        assert_eq!(missing.processor(), GraphicsProcessor::Upstream);
+        assert_eq!(missing.picture_in_effect(), None, "Automatic in force");
+    }
+
     for_each_graphics_processor! {
     #[test]
     fn attach_to_connector_registers_the_drdynvc_static_channel(processor) {
@@ -1074,11 +1298,11 @@ mod tests {
                 .is_none(),
             "pre-attach control: no DRDYNVC channel on the connector"
         );
+        let policy = Arc::new(CodecErrorPolicy::new());
         crate::rdp::egfx::attach_to_connector(
             &mut connector,
-            &Arc::new(CodecErrorPolicy::new()),
-            None,
-            processor,
+            &policy,
+            crate::rdp::egfx::GraphicsChannel::new(processor, policy.codecs(), None, None),
         );
         let drdynvc = connector
             .static_channels
@@ -1372,11 +1596,11 @@ mod tests {
         DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame,
     };
 
-    /// Stands in for Cisco's decoder on the RGBA path: every picture is
-    /// `expected_rgba(W, H)`.
-    struct PictureDecoder;
+    /// Stands in for a decoder on the RGBA path only: every picture is
+    /// `expected_rgba(W, H)`. The tap cannot own it.
+    struct RgbaPictureDecoder;
 
-    impl H264Decoder for PictureDecoder {
+    impl H264Decoder for RgbaPictureDecoder {
         fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
             Ok(DecodedFrame::new(
                 expected_rgba(W, H),
@@ -1413,6 +1637,47 @@ mod tests {
         }
     }
 
+    /// A `W` x `H` picture whose every sample differs by place.
+    fn pattern_planes() -> Yuv420Frame {
+        let (w, h) = (usize::from(W), usize::from(H));
+        let plane = |len: usize, step: usize| -> Vec<u8> {
+            (0..len).map(|i| ((i * step + 17) % 256) as u8).collect()
+        };
+        Yuv420Frame::new(
+            W,
+            H,
+            plane(w * h, 3),
+            w,
+            plane(w * h / 4, 5),
+            plane(w * h / 4, 11),
+            w / 2,
+        )
+        .expect("valid planes")
+    }
+
+    /// Stands in for Cisco's decoder: every picture is [`pattern_planes`],
+    /// which upstream converts to [`pattern_rgba`].
+    struct PatternPlanesDecoder;
+
+    impl H264Decoder for PatternPlanesDecoder {
+        fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
+            Err(DecoderError::msg("planes only"))
+        }
+
+        fn decode_yuv420(&mut self, _data: &[u8]) -> DecoderResult<Yuv420Frame> {
+            Ok(pattern_planes())
+        }
+
+        fn supports_yuv420(&self) -> bool {
+            true
+        }
+    }
+
+    /// The image of a whole-surface [`PatternPlanesDecoder`] picture.
+    fn pattern_rgba() -> Vec<u8> {
+        pattern_planes().to_rgba().data().to_vec()
+    }
+
     fn ready(decoder: impl H264Decoder + 'static) -> Result<ReadyDecoder, NotOffered> {
         Ok(ReadyDecoder {
             name: "Test decoder".into(),
@@ -1424,6 +1689,20 @@ mod tests {
         Arc::new(CodecErrorPolicy::for_codecs(in_force.codecs).with_h264(in_force.h264.as_ref()))
     }
 
+    /// The graphics channel of a connection whose graphics are `in_force`
+    /// when `processor` is asked to serve it.
+    fn channel_in_force(
+        in_force: GraphicsInForce,
+        processor: GraphicsProcessor,
+    ) -> super::GraphicsChannel {
+        super::GraphicsChannel::new(
+            processor,
+            in_force.codecs,
+            in_force.decoder,
+            in_force.picture,
+        )
+    }
+
     /// The wired stage of a connection whose graphics are `in_force`, as
     /// `attempt_rdp_connection_with_share` builds it.
     fn stage_in_force(
@@ -1432,12 +1711,11 @@ mod tests {
     ) -> (Wired, DecodedImage, Arc<CodecErrorPolicy>) {
         let policy = policy_of(&in_force);
         let mut connection_result = crate::rdp::baseline::synthetic_connection_result(W, H);
-        super::attach_to_stage_channels_with_decoder(
+        super::attach_to_stage_channels_with(
             &mut connection_result.static_channels,
             DRDYNVC_CHANNEL_ID,
             &policy,
-            in_force.decoder,
-            processor,
+            channel_in_force(in_force, processor),
         );
         let stage = crate::rdp::client::active_stage_from_connection_result(connection_result);
         (
@@ -1447,8 +1725,8 @@ mod tests {
         )
     }
 
-    /// What the processor `processor` with the pipeline of `in_force`
-    /// advertises when its channel opens.
+    /// What the graphics channel of `in_force`, `processor` asked to serve
+    /// it, advertises when it opens.
     fn advertised(
         in_force: GraphicsInForce,
         processor: GraphicsProcessor,
@@ -1456,10 +1734,15 @@ mod tests {
         use ironrdp_core::ReadCursor;
         use ironrdp_dvc::DvcProcessor;
         let policy = policy_of(&in_force);
-        let mut pipeline = super::graphics_pipeline(&policy, in_force.decoder);
-        let messages = match processor {
-            GraphicsProcessor::Upstream => pipeline.start(GFX_DVC_CHANNEL_ID),
-            GraphicsProcessor::Tap => GfxTap::new(pipeline).start(GFX_DVC_CHANNEL_ID),
+        let messages = match channel_in_force(in_force, processor).owner {
+            super::DecoderOwner::Upstream(decoder) => {
+                super::graphics_pipeline(&policy, decoder).start(GFX_DVC_CHANNEL_ID)
+            }
+            super::DecoderOwner::Tap(decoder) => GfxTap::new(
+                |codec| Box::new(super::DriftGfxHandler::behind_tap(policy, codec)),
+                decoder,
+            )
+            .start(GFX_DVC_CHANNEL_ID),
         };
         let mut sets = Vec::new();
         for message in messages.expect("start") {
@@ -1497,15 +1780,22 @@ mod tests {
             "10.7 without AVC_DISABLED offers AVC444: {avc444:?}"
         );
 
-        let avc420 = advertised(
-            graphics_in_force(
-                GraphicsChoice::Avc420,
-                || ready(PictureDecoder),
-                PictureConditions::canvas(),
-            ),
-            processor,
-        );
-        assert_eq!(avc420, CodecPolicy::new(GraphicsChoice::Avc420).egfx_caps());
+        // An RGBA-only decoder stays with the upstream client; one with
+        // planes goes to the tap when the tap serves the channel.
+        for decoder in [
+            ready(RgbaPictureDecoder),
+            ready(PatternPlanesDecoder),
+        ] {
+            let avc420 = advertised(
+                graphics_in_force(
+                    GraphicsChoice::Avc420,
+                    || decoder,
+                    PictureConditions::canvas(),
+                ),
+                processor,
+            );
+            assert_eq!(avc420, CodecPolicy::new(GraphicsChoice::Avc420).egfx_caps());
+        }
 
         for reason in [
             NotOffered::NotInstalled,
@@ -1530,18 +1820,30 @@ mod tests {
 
     // Requirements 4.7 and 5.1: AVC420 frames decoded by the connection's
     // decoder reach the session image, and the details name the codec and
-    // the decoder.
+    // the decoder. Behind the tap, the tap owns the decoder (spec
+    // rdp-h264-zero-copy, task 2.4).
     for_each_graphics_processor! {
     #[test]
     fn avc420_frames_decoded_by_the_connections_decoder_reach_the_image(processor) {
-        let (mut stage, mut image, policy) = stage_in_force(
-            graphics_in_force(
-                GraphicsChoice::Avc420,
-                || ready(PictureDecoder),
-                PictureConditions::canvas(),
-            ),
-            processor,
+        let in_force = graphics_in_force(
+            GraphicsChoice::Avc420,
+            || ready(PatternPlanesDecoder),
+            PictureConditions::canvas(),
         );
+        assert_eq!(
+            channel_in_force(
+                graphics_in_force(
+                    GraphicsChoice::Avc420,
+                    || ready(PatternPlanesDecoder),
+                    PictureConditions::canvas(),
+                ),
+                processor,
+            )
+            .processor(),
+            processor,
+            "the processor asked for owns the decoder"
+        );
+        let (mut stage, mut image, policy) = stage_in_force(in_force, processor);
         let mut compressor = Compressor::new();
         open_graphics_channel_confirming(
             &mut stage,
@@ -1568,7 +1870,7 @@ mod tests {
         assert_eq!(policy.terminal_error(), None);
         assert_eq!(dropped_updates(&mut stage), 0, "the picture decodes");
         assert!(!regions.is_empty(), "the frame reaches the session output");
-        assert_eq!(image.data(), expected_rgba(W, H).as_slice());
+        assert_eq!(image.data(), pattern_rgba().as_slice());
         let observation = policy.observation();
         assert_eq!(observation.codecs, ["avc420"]);
         assert_eq!(observation.choice, Some(GraphicsChoice::Avc420));

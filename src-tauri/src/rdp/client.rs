@@ -11,7 +11,7 @@ use crate::rdp::clipboard::SessionClipboardBackend;
 use crate::rdp::h264::connection::{
     FindDecoder, GraphicsInForce, H264Details, NotOffered, graphics_in_force,
 };
-use crate::rdp::h264::picture::{PictureChoice, PictureConditions};
+use crate::rdp::h264::picture::PictureConditions;
 use crate::rdp::network_metrics::{MeasuredStream, NetworkCounters};
 use crate::rdp::peer_identity::{self, ConnectionTarget};
 use crate::store::connections::ConnectionConfig;
@@ -559,10 +559,15 @@ pub(crate) async fn attempt_rdp_connection_with_share(
         }
         None => {}
     }
+    // The tap serves the graphics channel and owns the decoder when the
+    // chosen path asks for it and it can take the pictures (spec
+    // rdp-h264-zero-copy, task 2.4); the path in effect says what happens.
+    let graphics_channel =
+        crate::rdp::egfx::GraphicsChannel::for_connection(codecs, decoder, picture);
+    let picture_in_effect = graphics_channel.picture_in_effect();
     if let Some(picture) = picture {
         log::info!("H.264 picture path for this connection: {picture}");
-        let in_effect = picture.in_effect();
-        if in_effect != picture {
+        if let Some(in_effect) = picture_in_effect.filter(|in_effect| *in_effect != picture) {
             log::info!("H.264 pictures take {in_effect}");
         }
     }
@@ -589,20 +594,16 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     let codec_policy = std::sync::Arc::new(
         crate::rdp::codec_policy::CodecErrorPolicy::for_codecs(codecs)
             .with_h264(h264.as_ref())
-            .with_picture(picture.map(PictureChoice::in_effect)),
+            .with_picture(picture_in_effect),
     );
     // Task 9.2 (Req 9.2/9.4): register the graphics pipeline DVC on the
     // DRDYNVC static channel — the EGFX adapter, with the connection's H.264
     // decoder if any. Without this, a real server's EGFX channel creation
     // meets an unregistered processor even though 9.1 advertises
     // `support_dyn_vc_gfx_protocol`. The tap serves the channel when the
-    // chosen picture path asks for it (spec rdp-h264-zero-copy, task 2.3).
-    crate::rdp::egfx::attach_to_connector(
-        &mut connector,
-        &codec_policy,
-        decoder,
-        crate::rdp::egfx::GraphicsProcessor::for_picture(picture),
-    );
+    // chosen picture path asks for it (spec rdp-h264-zero-copy, tasks 2.3
+    // and 2.4).
+    crate::rdp::egfx::attach_to_connector(&mut connector, &codec_policy, graphics_channel);
 
     let network_counters = std::sync::Arc::new(NetworkCounters::default());
     if config.host_profile.security == crate::store::connections::SecurityLayer::Legacy {

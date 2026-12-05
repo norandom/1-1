@@ -6,9 +6,15 @@
 //! An outcome is everything a user of the channel can observe: the replies as
 //! encoded bytes (or the kind and cause of the error), what
 //! `composite_graphics_pipeline` puts into a session image, the handler's
-//! callbacks with their arguments, and the H.264 decoder's calls. Nothing here
-//! assumes what the tap does with a PDU; a stage in which the tap decodes H.264
-//! itself compares the parts of an [`Outcome`] that must stay equal.
+//! callbacks with their arguments, the H.264 decoder's calls, and the count
+//! of dropped updates.
+//!
+//! One part is normalized: the codec of a bitmap callback is recorded as the
+//! handler reports it, through [`UpdateCodec`], as 1-1's handler does. The tap
+//! writes the AVC420 pictures it decodes into the upstream surfaces as
+//! uncompressed updates, which upstream tags `Uncompressed`; the surface,
+//! the rectangle, the pixels and the order of those callbacks are compared as
+//! they come.
 //!
 //! No recorded graphics streams exist in the repository (the spike's H.264
 //! files are bitstreams, not graphics channel messages), so the streams are
@@ -21,7 +27,7 @@ use ironrdp_dvc::{DvcMessage, DvcProcessor};
 use ironrdp_egfx::client::{
     BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler, Surface,
 };
-use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder};
+use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
 use ironrdp_egfx::pdu::{
     CacheImportReplyPdu, CacheToSurfacePdu, CapabilitySet, Codec1Type, DeleteEncodingContextPdu,
     EvictCacheEntryPdu, GfxPdu, MapSurfaceToScaledOutputPdu, MapSurfaceToScaledWindowPdu,
@@ -37,7 +43,11 @@ use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use ironrdp_session::composite_graphics_pipeline;
 use ironrdp_session::image::DecodedImage;
 
-use super::tap::GfxTap;
+use super::tap::{GfxTap, UpdateCodec};
+use crate::rdp::codec_policy::CodecPolicy;
+use crate::rdp::h264::connection::ReadyDecoder;
+use crate::rdp::h264::picture::{PictureDecoder, PlanesDecoder};
+use crate::store::connections::GraphicsChoice;
 
 /// The dynamic channel id the scripted server gives the graphics channel.
 const CHANNEL_ID: u32 = 7;
@@ -131,12 +141,36 @@ pub(crate) enum DecoderCall {
     Reset,
 }
 
-/// A handler that logs every callback and advertises upstream's default sets.
+/// What a side's handler advertises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Advertised {
+    /// Upstream's default sets.
+    UpstreamDefault,
+    /// The sets 1-1 advertises with AVC420 in force, the only codec with
+    /// which the tap owns a decoder (task 2.4).
+    Avc420,
+}
+
+/// A handler that logs every callback, the bitmaps' codecs as
+/// [`UpdateCodec`] reports them, and advertises `advertised`.
 struct RecordingHandler {
     calls: Log<Call>,
+    codec: UpdateCodec,
+    advertised: Advertised,
 }
 
 impl GraphicsPipelineHandler for RecordingHandler {
+    fn capabilities(&self) -> Vec<CapabilitySet> {
+        match self.advertised {
+            Advertised::UpstreamDefault => {
+                struct Default;
+                impl GraphicsPipelineHandler for Default {}
+                Default.capabilities()
+            }
+            Advertised::Avc420 => CodecPolicy::new(GraphicsChoice::Avc420).egfx_caps(),
+        }
+    }
+
     fn on_capabilities_confirmed(&mut self, caps: &CapabilitySet) {
         self.calls.push(Call::CapabilitiesConfirmed(caps.clone()));
     }
@@ -177,7 +211,7 @@ impl GraphicsPipelineHandler for RecordingHandler {
         self.calls.push(Call::BitmapUpdated {
             surface_id: update.surface_id,
             destination: update.destination_rectangle.clone(),
-            codec: update.codec_id,
+            codec: self.codec.of(update),
             rgba: Pixels(update.data.clone()),
             width: update.width,
             height: update.height,
@@ -251,49 +285,130 @@ impl GraphicsPipelineHandler for RecordingHandler {
     }
 }
 
-/// A stand-in for an RGBA H.264 decoder that logs its calls. Each picture is
-/// `width` x `height` RGBA whose bytes depend on the access unit and on the
-/// number of pictures before it, so a reordered or skipped call changes the
-/// pixels as well as the log.
+/// An access unit the fake decoder fails on: its first byte.
+pub(crate) const FAILING: u8 = 0xEE;
+
+/// Whether a fake decoder is ready when the channel opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Readiness {
+    Ready,
+    NotReady,
+}
+
+/// What a fake decoder returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Output {
+    /// YUV 4:2:0 planes (`decode_yuv420`), as Cisco's decoder: the tap can
+    /// own it.
+    Planes,
+    /// RGBA only: upstream drops the AVC444 sets for it.
+    Rgba,
+}
+
+/// A fake H.264 decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Fake {
+    /// The size of every picture, which may differ from any surface's.
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) readiness: Readiness,
+    pub(crate) output: Output,
+}
+
+impl Fake {
+    /// A ready decoder of `width` x `height` planes.
+    pub(crate) fn planes(width: u16, height: u16) -> Self {
+        Self {
+            width,
+            height,
+            readiness: Readiness::Ready,
+            output: Output::Planes,
+        }
+    }
+}
+
+/// A stand-in for an H.264 decoder that logs its calls. Each picture's
+/// samples depend on the access unit and on the number of pictures before
+/// it, as a real decoder's state does, so a reordered, repeated or skipped
+/// call changes the pixels as well as the log. Planes have rows padded past
+/// the picture's width, as decoders align them. An access unit starting with
+/// [`FAILING`] fails.
 struct RecordingDecoder {
     calls: Log<DecoderCall>,
-    width: u16,
-    height: u16,
-    pictures: u8,
+    fake: Fake,
+    pictures: usize,
+}
+
+impl RecordingDecoder {
+    /// The next picture's seed; `None` for a failing access unit.
+    fn next(&mut self, data: &[u8]) -> Option<usize> {
+        self.pictures += 1;
+        if data.first() == Some(&FAILING) {
+            return None;
+        }
+        Some(data.iter().fold(self.pictures, |seed, byte| {
+            seed.wrapping_mul(31).wrapping_add(usize::from(*byte))
+        }))
+    }
 }
 
 impl H264Decoder for RecordingDecoder {
     fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
         self.calls.push(DecoderCall::Decode(data.to_vec()));
-        self.pictures = self.pictures.wrapping_add(1);
-        let seed = data
-            .iter()
-            .fold(self.pictures, |seed, byte| seed.wrapping_add(*byte));
-        let len = usize::from(self.width) * usize::from(self.height) * 4;
+        let seed = self
+            .next(data)
+            .ok_or_else(|| DecoderError::msg("fake decoder failure"))?;
+        let len = usize::from(self.fake.width) * usize::from(self.fake.height) * 4;
         let rgba = (0..len)
             .map(|i| {
                 if i % 4 == 3 {
                     255
                 } else {
-                    (i as u8).wrapping_mul(7) ^ seed
+                    (seed.wrapping_add(i * 7) % 256) as u8
                 }
             })
             .collect();
         Ok(DecodedFrame::new(
             rgba,
-            u32::from(self.width),
-            u32::from(self.height),
+            u32::from(self.fake.width),
+            u32::from(self.fake.height),
         ))
     }
 
-    fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<ironrdp_egfx::decode::Yuv420Frame> {
+    fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
         self.calls.push(DecoderCall::DecodeYuv420(data.to_vec()));
-        Err(ironrdp_egfx::decode::DecoderError::msg("RGBA only"))
+        if self.fake.output == Output::Rgba {
+            return Err(DecoderError::msg("RGBA only"));
+        }
+        let seed = self
+            .next(data)
+            .ok_or_else(|| DecoderError::msg("fake decoder failure"))?;
+        let (w, h) = (usize::from(self.fake.width), usize::from(self.fake.height));
+        let (luma_stride, chroma_stride) = (w + 7, w.div_ceil(2) + 3);
+        let plane = |len: usize, step: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| (seed.wrapping_add(i * step) % 256) as u8)
+                .collect()
+        };
+        let chroma_len = chroma_stride * h.div_ceil(2);
+        Yuv420Frame::new(
+            self.fake.width,
+            self.fake.height,
+            plane(luma_stride * h, 7),
+            luma_stride,
+            plane(chroma_len, 13),
+            plane(chroma_len, 29),
+            chroma_stride,
+        )
+    }
+
+    fn supports_yuv420(&self) -> bool {
+        self.fake.output == Output::Planes
     }
 
     fn wait_until_ready(&mut self) -> bool {
         self.calls.push(DecoderCall::WaitUntilReady);
-        true
+        self.fake.readiness == Readiness::Ready
     }
 
     fn reset(&mut self) {
@@ -301,14 +416,18 @@ impl H264Decoder for RecordingDecoder {
     }
 }
 
-/// The H.264 decoder each side's client gets.
+/// The H.264 decoder of each side: upstream alone owns one, the tap an
+/// identical one wrapped as a picture decoder.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Decoder {
     None,
-    /// A [`RecordingDecoder`] with pictures of this size.
-    Recording {
-        width: u16,
-        height: u16,
+    /// The same fake on both sides; it must return planes.
+    Same(Fake),
+    /// Different fakes: upstream alone's, the tap's (which must return
+    /// planes).
+    Each {
+        direct: Fake,
+        tap: Fake,
     },
 }
 
@@ -338,6 +457,8 @@ pub(crate) struct Outcome {
     pub(crate) composited: Composited,
     pub(crate) calls: Vec<Call>,
     pub(crate) decoder_calls: Vec<DecoderCall>,
+    /// The lifetime count of updates dropped after a decoding failure.
+    pub(crate) dropped: u64,
 }
 
 /// The outcomes of one step on both sides.
@@ -365,10 +486,42 @@ struct Observed {
 }
 
 impl Observed {
+    fn new() -> Self {
+        let (width, height) = INITIAL_IMAGE;
+        Self {
+            calls: Log::new(),
+            decoder_calls: Log::new(),
+            image: DecodedImage::new(ImageFormat::RgbA32, width, height),
+        }
+    }
+
+    /// A handler that logs into these recorders.
+    fn handler(
+        &self,
+        codec: UpdateCodec,
+        advertised: Advertised,
+    ) -> Box<dyn GraphicsPipelineHandler> {
+        Box::new(RecordingHandler {
+            calls: self.calls.share(),
+            codec,
+            advertised,
+        })
+    }
+
+    /// A fake decoder that logs into these recorders.
+    fn decoder(&self, fake: Fake) -> RecordingDecoder {
+        RecordingDecoder {
+            calls: self.decoder_calls.share(),
+            fake,
+            pictures: 0,
+        }
+    }
+
     fn outcome(
         &mut self,
         replies: PduResult<Vec<DvcMessage>>,
         pipeline: &mut GraphicsPipelineClient,
+        dropped: u64,
     ) -> Outcome {
         let composited = composite_graphics_pipeline(pipeline, &mut self.image)
             .expect("the pipeline composites into the image");
@@ -389,6 +542,7 @@ impl Observed {
             },
             calls: self.calls.take(),
             decoder_calls: self.decoder_calls.take(),
+            dropped,
         }
     }
 }
@@ -399,32 +553,16 @@ fn encoded(message: &DvcMessage) -> Vec<u8> {
     buf.filled().to_vec()
 }
 
-/// An upstream client with recorders, and what they will see.
-fn recorded_client(decoder: Decoder) -> (GraphicsPipelineClient, Observed) {
-    let calls = Log::new();
-    let decoder_calls = Log::new();
-    let h264: Option<Box<dyn H264Decoder>> = match decoder {
-        Decoder::None => None,
-        Decoder::Recording { width, height } => Some(Box::new(RecordingDecoder {
-            calls: decoder_calls.share(),
-            width,
-            height,
-            pictures: 0,
-        })),
+/// `decoder` as the tap owns it.
+pub(crate) fn picture_decoder(decoder: Box<dyn H264Decoder>) -> Box<dyn PictureDecoder> {
+    let ready = ReadyDecoder {
+        name: "Test decoder".into(),
+        decoder,
     };
-    let client = GraphicsPipelineClient::new(
-        Box::new(RecordingHandler {
-            calls: calls.share(),
-        }),
-        h264,
-    );
-    let (width, height) = INITIAL_IMAGE;
-    let observed = Observed {
-        calls,
-        decoder_calls,
-        image: DecodedImage::new(ImageFormat::RgbA32, width, height),
-    };
-    (client, observed)
+    match PlanesDecoder::new(ready) {
+        Ok(planes) => Box::new(planes),
+        Err(refused) => panic!("the tap owns only a decoder with planes: {refused}"),
+    }
 }
 
 /// An upstream client alone and a tap in front of an identical one.
@@ -436,13 +574,47 @@ pub(crate) struct Differential {
 }
 
 impl Differential {
+    /// Upstream alone owns the direct fake, the tap its own. With a decoder,
+    /// both handlers advertise 1-1's AVC420 sets, otherwise upstream's
+    /// default sets.
     pub(crate) fn new(decoder: Decoder) -> Self {
-        let (direct, direct_observed) = recorded_client(decoder);
-        let (inner, tap_observed) = recorded_client(decoder);
+        let (direct_observed, tap_observed) = (Observed::new(), Observed::new());
+        let (direct, tap) = match decoder {
+            Decoder::None => (None, None),
+            Decoder::Same(fake) => (Some(fake), Some(fake)),
+            Decoder::Each { direct, tap } => (Some(direct), Some(tap)),
+        };
+        let direct =
+            direct.map(|fake| -> Box<dyn H264Decoder> { Box::new(direct_observed.decoder(fake)) });
+        let tap = tap.map(|fake| picture_decoder(Box::new(tap_observed.decoder(fake))));
+        Self::with_observed(direct_observed, direct, tap_observed, tap)
+    }
+
+    /// Upstream alone owns `direct`, the tap `tap`, both unobserved (their
+    /// calls are not logged); the handlers advertise 1-1's AVC420 sets.
+    pub(crate) fn with_decoders(
+        direct: Box<dyn H264Decoder>,
+        tap: Box<dyn PictureDecoder>,
+    ) -> Self {
+        Self::with_observed(Observed::new(), Some(direct), Observed::new(), Some(tap))
+    }
+
+    fn with_observed(
+        direct_observed: Observed,
+        direct: Option<Box<dyn H264Decoder>>,
+        tap_observed: Observed,
+        tap: Option<Box<dyn PictureDecoder>>,
+    ) -> Self {
+        let advertised = match (&direct, &tap) {
+            (None, None) => Advertised::UpstreamDefault,
+            _ => Advertised::Avc420,
+        };
+        let direct_handler = direct_observed.handler(UpdateCodec::default(), advertised);
+        let tap = GfxTap::new(|codec| tap_observed.handler(codec, advertised), tap);
         Self {
-            direct,
+            direct: GraphicsPipelineClient::new(direct_handler, direct),
             direct_observed,
-            tap: GfxTap::new(inner),
+            tap,
             tap_observed,
         }
     }
@@ -456,9 +628,22 @@ impl Differential {
 
     /// One message of the server, as it arrives on the channel.
     pub(crate) fn send(&mut self, payload: &[u8]) -> Step {
+        self.send_timed(payload).0
+    }
+
+    /// [`Differential::send`], with the time upstream alone and the tap
+    /// each took to process the message.
+    pub(crate) fn send_timed(
+        &mut self,
+        payload: &[u8],
+    ) -> (Step, std::time::Duration, std::time::Duration) {
+        let started = std::time::Instant::now();
         let direct = self.direct.process(CHANNEL_ID, payload);
+        let direct_time = started.elapsed();
+        let started = std::time::Instant::now();
         let tap = self.tap.process(CHANNEL_ID, payload);
-        self.step(direct, tap)
+        let tap_time = started.elapsed();
+        (self.step(direct, tap), direct_time, tap_time)
     }
 
     /// The channel closes.
@@ -481,9 +666,15 @@ impl Differential {
         direct: PduResult<Vec<DvcMessage>>,
         tap: PduResult<Vec<DvcMessage>>,
     ) -> Step {
+        let direct_dropped = self.direct.dropped_updates();
+        let tap_dropped = self.tap.dropped_updates();
         Step {
-            direct: self.direct_observed.outcome(direct, &mut self.direct),
-            tap: self.tap_observed.outcome(tap, self.tap.pipeline_mut()),
+            direct: self
+                .direct_observed
+                .outcome(direct, &mut self.direct, direct_dropped),
+            tap: self
+                .tap_observed
+                .outcome(tap, self.tap.pipeline_mut(), tap_dropped),
         }
     }
 }

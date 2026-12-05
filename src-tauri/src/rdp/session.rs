@@ -8066,18 +8066,22 @@ mod tests {
                             // actor loop samples — mirroring
                             // `attempt_rdp_connection`'s connector-side
                             // creation and hand-off.
-                            use crate::rdp::h264::picture::PictureChoice;
+                            let channel = crate::rdp::egfx::GraphicsChannel::new(
+                                processor,
+                                graphics.codecs,
+                                graphics.decoder,
+                                graphics.picture,
+                            );
                             let codec_policy = Arc::new(
                                 CodecErrorPolicy::for_codecs(graphics.codecs)
                                     .with_h264(graphics.h264.as_ref())
-                                    .with_picture(graphics.picture.map(PictureChoice::in_effect)),
+                                    .with_picture(channel.picture_in_effect()),
                             );
-                            crate::rdp::egfx::attach_to_stage_channels_with_decoder(
+                            crate::rdp::egfx::attach_to_stage_channels_with(
                                 &mut connection_result.static_channels,
                                 DRDYNVC_CHANNEL_ID,
                                 &codec_policy,
-                                graphics.decoder,
-                                processor,
+                                channel,
                             );
                             ConnectionOutcome::RealSessionLocal {
                                 connection_result: Box::new(connection_result),
@@ -8384,7 +8388,33 @@ mod tests {
         }
         }
 
-        /// Stands in for Cisco's decoder: every picture is the fixture.
+        /// The planes of every [`FixtureDecoder`] picture: `W` x `H`, every
+        /// sample different by place.
+        fn fixture_planes() -> ironrdp_egfx::decode::Yuv420Frame {
+            let (w, h) = (usize::from(W), usize::from(H));
+            let plane = |len: usize, step: usize| -> Vec<u8> {
+                (0..len).map(|i| ((i * step + 41) % 256) as u8).collect()
+            };
+            ironrdp_egfx::decode::Yuv420Frame::new(
+                W,
+                H,
+                plane(w * h, 3),
+                w,
+                plane(w * h / 4, 7),
+                plane(w * h / 4, 13),
+                w / 2,
+            )
+            .expect("valid planes")
+        }
+
+        /// The image of a whole-surface [`FixtureDecoder`] picture, as
+        /// upstream converts it.
+        fn fixture_rgba() -> Vec<u8> {
+            fixture_planes().to_rgba().data().to_vec()
+        }
+
+        /// Stands in for Cisco's decoder, which hands over planes: every
+        /// picture is [`fixture_planes`].
         struct FixtureDecoder;
 
         impl ironrdp_egfx::decode::H264Decoder for FixtureDecoder {
@@ -8393,11 +8423,19 @@ mod tests {
                 _data: &[u8],
             ) -> ironrdp_egfx::decode::DecoderResult<ironrdp_egfx::decode::DecodedFrame>
             {
-                Ok(ironrdp_egfx::decode::DecodedFrame::new(
-                    expected_rgba(W, H),
-                    u32::from(W),
-                    u32::from(H),
-                ))
+                Err(ironrdp_egfx::decode::DecoderError::msg("planes only"))
+            }
+
+            fn decode_yuv420(
+                &mut self,
+                _data: &[u8],
+            ) -> ironrdp_egfx::decode::DecoderResult<ironrdp_egfx::decode::Yuv420Frame>
+            {
+                Ok(fixture_planes())
+            }
+
+            fn supports_yuv420(&self) -> bool {
+                true
             }
         }
 
@@ -8462,7 +8500,7 @@ mod tests {
             let packets = egfx.packets.lock().unwrap().clone();
             assert_eq!(
                 parse_packet(&packets[0]).pixels,
-                expected_rgba(W, H),
+                fixture_rgba(),
                 "the decoded picture reaches the canvas"
             );
             let graphics = graphics_with_codecs(&manager, &egfx).await;

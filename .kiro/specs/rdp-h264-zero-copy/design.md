@@ -388,16 +388,18 @@ pub fn choose_picture_path(facts: &PictureFacts) -> PictureChoice;
 | Requirements | 1.2, 1.3, 1.4, 2.1, 6.2, 8.1 |
 
 **Responsibilities & Constraints**
-- Implements `DvcProcessor` under `ironrdp_egfx::CHANNEL_NAME` and owns the upstream `GraphicsPipelineClient`, which gets a decoder that only answers the capability filter and is never called.
+- Implements `DvcProcessor` under `ironrdp_egfx::CHANNEL_NAME` and owns the upstream `GraphicsPipelineClient`, which gets a stand-in decoder. The stand-in answers the capability filter, passes upstream's `wait_until_ready` and `reset` on to the real decoder at upstream's own call points, and is never asked to decode (amended in task 2.4).
 - Per message: decompress (ZGFX), walk the PDUs with upstream's decoder, forward runs of untouched PDUs re-wrapped as uncompressed segments, return upstream's replies as its own.
 - H.264 `WireToSurface1`: decode with the connection's `PictureDecoder`, then per update choose the GPU mode or the CPU mode (`Disposition`).
 - Tracks per surface: size, mapping to the output, held region.
-- Reports the codec of each handled update to `CodecErrorPolicy`, as the handler does for the others (6.2).
+- The codec of each handled update reaches `CodecErrorPolicy` as AVC420 or AVC444: upstream labels the tap's writes "uncompressed", so the handler asks the tap (`UpdateCodec`) which codec they stand for (6.2).
 
 ##### Service Interface
 ```rust
 impl GfxTap {
-    pub fn new(inner: GraphicsPipelineClient, decoder: Box<dyn PictureDecoder>, sink: PictureSink) -> Self;
+    // As built in task 2.4: the tap builds the upstream client itself, because the
+    // stand-in decoder must be wired in at that point. The sink arrives with task 3.7.
+    pub fn new(handler: impl FnOnce(UpdateCodec) -> Box<dyn GraphicsPipelineHandler>, decoder: Box<dyn PictureDecoder>) -> Self;
     /// The upstream client, for `composite_graphics_pipeline`.
     pub fn pipeline_mut(&mut self) -> &mut GraphicsPipelineClient;
     /// Pays back every held pixel; afterwards every update takes the CPU mode.

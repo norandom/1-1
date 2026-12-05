@@ -105,52 +105,58 @@ pub enum PictureOutput {
 }
 
 /// An H.264 decoder as the graphics tap uses it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the graphics tap decodes through this seam")
-)]
 pub trait PictureDecoder: Send {
     /// One picture for one access unit; never holds a picture back.
     fn decode(&mut self, access_unit: &[u8]) -> DecoderResult<Picture>;
 
     /// The name the session details show.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the details take the name from the connection")
+    )]
     fn name(&self) -> &str;
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the hardware decoders of step 2 yield surfaces")
+    )]
     fn output(&self) -> PictureOutput;
 
     /// Asks for planes from now on; a decoder that only has planes ignores
     /// it.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the hardware decoders of step 2 yield surfaces")
+    )]
     fn use_planes(&mut self);
 
     /// Finishes starting the decoder and says whether it can decode, as
-    /// upstream's `H264Decoder::wait_until_ready`. The tap calls it once,
-    /// when the graphics channel opens and before any H.264 capability is
-    /// advertised; with `false` no H.264 is advertised.
+    /// upstream's `H264Decoder::wait_until_ready`. Called once when the
+    /// graphics channel opens, before any H.264 capability is advertised
+    /// (the upstream client behind the tap calls it where it calls its own
+    /// decoder's); with `false` no H.264 is advertised.
     fn wait_until_ready(&mut self) -> bool;
 
     /// Drops the decoder's stream state, as upstream's `H264Decoder::reset`.
-    /// The tap calls it on a graphics reset (`ResetGraphics`); the host then
-    /// starts again with an IDR picture.
+    /// Called where upstream resets its own decoder: on a graphics reset
+    /// (`ResetGraphics`) and a protocol reset; the host then starts again
+    /// with an IDR picture.
     fn reset(&mut self);
 }
 
 /// Any upstream decoder that returns planes (Cisco's, VA-API with
 /// read-back) as a picture decoder.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the graphics tap wraps the connection's decoder")
-)]
 pub struct PlanesDecoder {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the details take the name from the connection")
+    )]
     name: String,
     decoder: Box<dyn H264Decoder>,
 }
 
 /// A decoder that returns only RGBA, handed back: planes cannot be made
 /// from RGBA, so it stays with the upstream client on today's path.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the graphics tap wraps the connection's decoder")
-)]
 pub struct RgbaOnly(pub ReadyDecoder);
 
 impl fmt::Debug for RgbaOnly {
@@ -167,10 +173,6 @@ impl fmt::Display for RgbaOnly {
 
 impl std::error::Error for RgbaOnly {}
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the graphics tap wraps the connection's decoder")
-)]
 impl PlanesDecoder {
     /// Wraps the decoder `find_decoder` returned. A decoder whose
     /// `supports_yuv420()` is false is handed back in [`RgbaOnly`].
@@ -372,6 +374,11 @@ pub enum PictureReason {
     /// This path was chosen, but 1-1 cannot take it yet: the pictures are
     /// converted on the CPU.
     NotBuilt(PicturePath),
+    /// This path was chosen, but 1-1 cannot take it for this codec yet: the
+    /// upstream client converts its pictures on the CPU.
+    NotBuiltFor(PicturePath, H264Codec),
+    /// The decoder returns RGBA, from which no path but today's can start.
+    RgbaOnly,
 }
 
 impl fmt::Display for PictureReason {
@@ -382,8 +389,20 @@ impl fmt::Display for PictureReason {
             Self::NoDecoderSurfaces => f.write_str("the decoder hands over planes in main memory"),
             Self::PlatformDefault(codec) => write!(f, "the default for {codec} on this platform"),
             Self::NotBuilt(chosen) => write!(f, "{chosen} is not built yet"),
+            Self::NotBuiltFor(chosen, codec) => write!(f, "{chosen} is not built yet for {codec}"),
+            Self::RgbaOnly => f.write_str("the decoder returns RGBA only"),
         }
     }
+}
+
+/// Why the graphics tap does not take a connection's pictures although its
+/// path asks for the tap (task 2.4): the upstream client keeps the decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapRefusal {
+    /// The tap does not decode this codec yet.
+    Codec(H264Codec),
+    /// The decoder returns RGBA only.
+    RgbaOnly,
 }
 
 /// The path chosen for a connection and why.
@@ -404,6 +423,23 @@ impl PictureChoice {
             chosen @ (PicturePath::GpuConversion | PicturePath::NoCopy) => Self {
                 path: PicturePath::CpuConversion,
                 reason: PictureReason::NotBuilt(chosen),
+            },
+        }
+    }
+
+    /// The path the pictures take in effect when the tap does not take them
+    /// for `refusal`: conversion on the CPU by the upstream client, saying
+    /// why, unless conversion on the CPU was chosen anyway.
+    pub fn without_tap(self, refusal: TapRefusal) -> Self {
+        let chosen = match self.path {
+            PicturePath::CpuConversion => return self,
+            chosen @ (PicturePath::GpuConversion | PicturePath::NoCopy) => chosen,
+        };
+        Self {
+            path: PicturePath::CpuConversion,
+            reason: match refusal {
+                TapRefusal::Codec(codec) => PictureReason::NotBuiltFor(chosen, codec),
+                TapRefusal::RgbaOnly => PictureReason::RgbaOnly,
             },
         }
     }
@@ -761,6 +797,44 @@ mod tests {
                 .in_effect()
                 .to_string(),
             "conversion on the CPU (no copy is not built yet)"
+        );
+    }
+
+    // Task 2.4: when the tap does not take the pictures, the upstream client
+    // converts them on the CPU and the reason says why; a choice of today's
+    // path keeps its own reason.
+    #[test]
+    fn without_the_tap_the_reason_says_why_the_cpu_converts() {
+        let avc444 = TapRefusal::Codec(H264Codec::Avc444);
+        for refusal in [avc444, TapRefusal::RgbaOnly] {
+            let today = choice(PicturePath::CpuConversion, PictureReason::Canvas);
+            assert_eq!(today.without_tap(refusal), today);
+        }
+        for chosen in [PicturePath::GpuConversion, PicturePath::NoCopy] {
+            let asked = choice(chosen, PictureReason::Requested);
+            assert_eq!(
+                asked.without_tap(avc444),
+                choice(
+                    PicturePath::CpuConversion,
+                    PictureReason::NotBuiltFor(chosen, H264Codec::Avc444)
+                )
+            );
+            assert_eq!(
+                asked.without_tap(TapRefusal::RgbaOnly),
+                choice(PicturePath::CpuConversion, PictureReason::RgbaOnly)
+            );
+        }
+        assert_eq!(
+            choice(PicturePath::NoCopy, PictureReason::Requested)
+                .without_tap(avc444)
+                .to_string(),
+            "conversion on the CPU (no copy is not built yet for AVC444)"
+        );
+        assert_eq!(
+            choice(PicturePath::GpuConversion, PictureReason::Requested)
+                .without_tap(TapRefusal::RgbaOnly)
+                .to_string(),
+            "conversion on the CPU (the decoder returns RGBA only)"
         );
     }
 }

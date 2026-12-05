@@ -16,9 +16,9 @@
 use super::super::real_session_reactivation::bitmap_wire_frames;
 use super::*;
 use crate::rdp::codec_policy::{CopyDamage, FastPathCodec, GraphicsObservation, H264Counts};
-use crate::rdp::egfx::GraphicsDrain;
+use crate::rdp::egfx::{GraphicsChannel, GraphicsDrain};
 use crate::rdp::h264::connection::{GraphicsInForce, ReadyDecoder, graphics_in_force};
-use crate::rdp::h264::picture::{PictureChoice, PictureConditions, PictureOverride};
+use crate::rdp::h264::picture::{PictureConditions, PictureOverride};
 use crate::renderer::picture::PicturePath;
 use crate::store::connections::GraphicsChoice;
 use ironrdp_egfx::pdu::{
@@ -100,19 +100,29 @@ impl Connection {
     /// A connection whose graphics are `graphics`, served by `processor`, as
     /// `attempt_rdp_connection_with_share` sets it up.
     fn new(graphics: GraphicsInForce, processor: GraphicsProcessor) -> Self {
+        let channel = GraphicsChannel::new(
+            processor,
+            graphics.codecs,
+            graphics.decoder,
+            graphics.picture,
+        );
+        assert_eq!(
+            channel.processor(),
+            processor,
+            "the processor asked for serves the channel"
+        );
         let policy = Arc::new(
             CodecErrorPolicy::for_codecs(graphics.codecs)
                 .with_h264(graphics.h264.as_ref())
-                .with_picture(graphics.picture.map(PictureChoice::in_effect)),
+                .with_picture(channel.picture_in_effect()),
         );
         let mut result = crate::rdp::baseline::synthetic_connection_result(W, H);
         let io_channel_id = result.activation_factory.io_channel_id();
-        crate::rdp::egfx::attach_to_stage_channels_with_decoder(
+        crate::rdp::egfx::attach_to_stage_channels_with(
             &mut result.static_channels,
             DRDYNVC_CHANNEL_ID,
             &policy,
-            graphics.decoder,
-            processor,
+            channel,
         );
         let mut stage = crate::rdp::client::active_stage_from_connection_result(result);
         let upstream_registered = stage
@@ -575,46 +585,111 @@ fn streams_without_h264_act_the_same_with_and_without_the_tap() {
     assert_eq!(after_close.regions, vec![whole(W, H)]);
 }
 
-// One AVC420 stream decoded by a fake decoder that the upstream client owns
-// in both connections. The host asked for conversion on the GPU, so the
-// production rule would install the tap; the details and the frame counts
-// name the path in effect.
+/// An access unit [`StreamDecoder`] fails on: its first byte.
+const FAILING: u8 = 0xEE;
+
+/// Stands in for Cisco's decoder in a stream: each picture's samples depend
+/// on the access unit and the pictures before it, as a decoder's state does;
+/// an access unit starting with [`FAILING`] fails.
+struct StreamDecoder {
+    pictures: usize,
+}
+
+impl ironrdp_egfx::decode::H264Decoder for StreamDecoder {
+    fn decode(
+        &mut self,
+        _data: &[u8],
+    ) -> ironrdp_egfx::decode::DecoderResult<ironrdp_egfx::decode::DecodedFrame> {
+        Err(ironrdp_egfx::decode::DecoderError::msg("planes only"))
+    }
+
+    fn decode_yuv420(
+        &mut self,
+        data: &[u8],
+    ) -> ironrdp_egfx::decode::DecoderResult<ironrdp_egfx::decode::Yuv420Frame> {
+        self.pictures += 1;
+        if data.first() == Some(&FAILING) {
+            return Err(ironrdp_egfx::decode::DecoderError::msg("fake failure"));
+        }
+        let seed = data.iter().fold(self.pictures, |seed, byte| {
+            seed.wrapping_mul(31).wrapping_add(usize::from(*byte))
+        });
+        let (w, h) = (usize::from(W), usize::from(H));
+        let plane = |len: usize, step: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| (seed.wrapping_add(i * step) % 256) as u8)
+                .collect()
+        };
+        ironrdp_egfx::decode::Yuv420Frame::new(
+            W,
+            H,
+            plane(w * h, 7),
+            w,
+            plane(w * h / 4, 13),
+            plane(w * h / 4, 29),
+            w / 2,
+        )
+    }
+
+    fn supports_yuv420(&self) -> bool {
+        true
+    }
+}
+
+/// The graphics of a host set to AVC420 that asked for conversion on the
+/// GPU, with `decoder`.
+fn avc420_asking_for_the_gpu(
+    decoder: impl ironrdp_egfx::decode::H264Decoder + 'static,
+) -> GraphicsInForce {
+    graphics_in_force(
+        GraphicsChoice::Avc420,
+        || {
+            Ok(ReadyDecoder {
+                name: "Test decoder".into(),
+                decoder: Box::new(decoder),
+            })
+        },
+        PictureConditions {
+            display: crate::renderer::display_path::Path::Native,
+            requested: PictureOverride::Convert,
+            ..PictureConditions::canvas()
+        },
+    )
+}
+
+/// An AVC420 update of surface 1 carrying `unit`, with `regions`.
+fn avc420_wire(regions: &[ironrdp_egfx::pdu::Avc420Region], unit: &[u8]) -> GfxPdu {
+    GfxPdu::WireToSurface1(WireToSurface1Pdu {
+        surface_id: 1,
+        codec_id: Codec1Type::Avc420,
+        pixel_format: PixelFormat::XRgb,
+        destination_rectangle: full_rect(W, H),
+        bitmap_data: ironrdp_egfx::pdu::encode_avc420_bitmap_stream(regions, unit),
+    })
+}
+
+// An AVC420 stream through a connection whose upstream client owns the
+// decoder and one whose tap owns it (task 2.4): whole and partial pictures,
+// pictures between other codecs that draw over them, a copy and the cache
+// reading a picture, a decode failure in the middle of a message, and a
+// graphics reset. The images, the presented regions, the details (which name
+// AVC420 and the path in effect) and the counters (H.264 frames, dropped
+// updates) are the same after every PDU.
 #[test]
 fn an_avc420_stream_acts_the_same_with_and_without_the_tap() {
-    let mut pair = Pair::new(|| {
-        graphics_in_force(
-            GraphicsChoice::Avc420,
-            || {
-                Ok(ReadyDecoder {
-                    name: "Test decoder".into(),
-                    decoder: Box::new(FixtureDecoder),
-                })
-            },
-            PictureConditions {
-                display: crate::renderer::display_path::Path::Native,
-                requested: PictureOverride::Convert,
-                ..PictureConditions::canvas()
-            },
-        )
-    });
+    use ironrdp_egfx::pdu::Avc420Region;
+    let mut pair = Pair::new(|| avc420_asking_for_the_gpu(StreamDecoder { pictures: 0 }));
     pair.open(&ironrdp_egfx::pdu::CapabilitySet::V8_1 {
         flags: ironrdp_egfx::pdu::CapabilitiesV81Flags::AVC420_ENABLED
             | ironrdp_egfx::pdu::CapabilitiesV81Flags::SMALL_CACHE,
     });
     pair.gfx(&[reset(W, H), create_surface(1, W, H), map_to_output(1)]);
-    let stream = ironrdp_egfx::pdu::encode_avc420_bitmap_stream(
-        &[ironrdp_egfx::pdu::Avc420Region::full_frame(W, H, 22)],
-        &[0, 0, 0, 1, 0x65],
+    let unit = |n: u8| vec![0, 0, 0, 1, 0x65, n];
+
+    let first = pair.frame(
+        1,
+        vec![avc420_wire(&[Avc420Region::full_frame(W, H, 22)], &unit(1))],
     );
-    let avc = GfxPdu::WireToSurface1(WireToSurface1Pdu {
-        surface_id: 1,
-        codec_id: Codec1Type::Avc420,
-        pixel_format: PixelFormat::XRgb,
-        destination_rectangle: full_rect(W, H),
-        bitmap_data: stream,
-    });
-    let first = pair.frame(1, vec![avc.clone()]);
-    assert_eq!(first.image, Pixels(expected_rgba(W, H)));
     assert_eq!(first.regions, vec![whole(W, H)]);
     assert_eq!(first.dropped, Some(0));
     assert_eq!(first.observation.codecs, ["avc420"]);
@@ -628,15 +703,141 @@ fn an_avc420_stream_acts_the_same_with_and_without_the_tap() {
     );
     assert_eq!(first.h264.frames(PicturePath::CpuConversion), 1);
     assert_eq!(first.h264.frames(PicturePath::GpuConversion), 0);
+    assert!(first.activity.bitmap_delivered);
 
     let second = pair.frame(
         2,
         vec![
             GfxPdu::WireToSurface1(sub_rect_clearcodec_wire([5, 6, 7], 0, 0, 16, 16)),
-            avc,
+            avc420_wire(
+                &[
+                    Avc420Region::new(8, 8, 40, 30, 22, 100),
+                    Avc420Region::new(40, 40, 80, 80, 22, 100),
+                ],
+                &unit(2),
+            ),
+            uncompressed_wire(1, &solid_rgba(8, 8, [240, 9, 130]), rect(36, 36, 8, 8)),
+            GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+                source_surface_id: 1,
+                destination_surface_id: 1,
+                source_rectangle: rect(8, 8, 16, 16),
+                destination_points: vec![Point { x: 44, y: 2 }],
+            }),
+            GfxPdu::SurfaceToCache(SurfaceToCachePdu {
+                surface_id: 1,
+                cache_key: 0x1111_2222_3333_4444,
+                cache_slot: 4,
+                source_rectangle: rect(40, 40, 16, 16),
+            }),
+            GfxPdu::CacheToSurface(CacheToSurfacePdu {
+                cache_slot: 4,
+                surface_id: 1,
+                destination_points: vec![Point { x: 0, y: 46 }],
+            }),
         ],
     );
+    assert_ne!(second.image, first.image);
     assert_eq!(second.h264.frames(PicturePath::CpuConversion), 2);
+    assert_eq!(second.observation.codecs, ["avc420", "clearcodec"]);
+
+    // A failing picture between two good ones, in one message: dropped and
+    // counted; the frame goes on.
+    let failing = pair.frame(
+        3,
+        vec![
+            avc420_wire(&[Avc420Region::new(0, 0, 32, 32, 22, 100)], &unit(3)),
+            avc420_wire(&[Avc420Region::full_frame(W, H, 22)], &[FAILING, 0, 0, 1]),
+            avc420_wire(&[], &unit(4)),
+        ],
+    );
+    assert_eq!(failing.dropped, Some(1));
+    assert_eq!(failing.h264.frames(PicturePath::CpuConversion), 3);
+
+    // A graphics reset between pictures, then pictures again.
+    let mut message = vec![reset(W, H), create_surface(1, W, H), map_to_output(1)];
+    message.extend(framed(4, vec![avc420_wire(&[], &unit(5))]));
+    let after_reset = pair.gfx(&message);
+    assert_eq!(after_reset.regions, vec![whole(W, H)]);
+    let last = pair.frame(
+        5,
+        vec![avc420_wire(&[Avc420Region::full_frame(W, H, 22)], &unit(6))],
+    );
+    assert_eq!(last.h264.frames(PicturePath::CpuConversion), 5);
+    assert_eq!(last.dropped, Some(1));
+}
+
+// Decision 1 of task 2.4: with AVC420 in force an AVC444 update is refused
+// as not offered, through the tap as with upstream alone: the same terminal
+// error. Upstream alone decodes it with a decoder that has planes and paints
+// it before the error; the tap hands it to the handler undecoded, as
+// upstream alone does when AVC444 is not advertised, so nothing foreign is
+// painted.
+#[test]
+fn an_avc444_update_ends_the_session_with_the_same_error_through_the_tap() {
+    use ironrdp_egfx::pdu::{Avc420BitmapStream, Avc444BitmapStream, Encoding, QuantQuality};
+    let mut upstream = Connection::new(
+        avc420_asking_for_the_gpu(StreamDecoder { pictures: 0 }),
+        GraphicsProcessor::Upstream,
+    );
+    let mut tap = Connection::new(
+        avc420_asking_for_the_gpu(StreamDecoder { pictures: 0 }),
+        GraphicsProcessor::Tap,
+    );
+    let mut compressor = Compressor::new();
+    let mut frames = vec![dvc_frame(&DrdynvcServerPdu::Create(CreateRequestPdu::new(
+        GFX_DVC_CHANNEL_ID,
+        CHANNEL_NAME.to_owned(),
+    )))];
+    let setup = [
+        GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu(RawCapabilitySet::from(
+            &ironrdp_egfx::pdu::CapabilitySet::V8_1 {
+                flags: ironrdp_egfx::pdu::CapabilitiesV81Flags::AVC420_ENABLED
+                    | ironrdp_egfx::pdu::CapabilitiesV81Flags::SMALL_CACHE,
+            },
+        ))),
+        reset(W, H),
+        create_surface(1, W, H),
+        map_to_output(1),
+    ];
+    frames.extend(setup.iter().map(|pdu| gfx_data(pdu, &mut compressor)));
+    let access_unit = [0, 0, 0, 1, 0x65, 1];
+    let main_view = Avc444BitmapStream {
+        encoding: Encoding::LUMA,
+        stream1: Avc420BitmapStream {
+            rectangles: vec![full_rect(W, H)],
+            quant_qual_vals: vec![QuantQuality {
+                quantization_parameter: 22,
+                progressive: false,
+                quality: 100,
+            }],
+            data: &access_unit,
+        },
+        stream2: None,
+    };
+    let avc444 = GfxPdu::WireToSurface1(WireToSurface1Pdu {
+        surface_id: 1,
+        codec_id: Codec1Type::Avc444,
+        pixel_format: PixelFormat::XRgb,
+        destination_rectangle: full_rect(W, H),
+        bitmap_data: encode_vec(&main_view).unwrap(),
+    });
+    frames.extend(
+        framed(1, vec![avc444])
+            .iter()
+            .map(|pdu| gfx_data(pdu, &mut compressor)),
+    );
+    for frame in &frames {
+        upstream.process(Action::X224, frame);
+        tap.process(Action::X224, frame);
+    }
+    let refused = upstream.policy.terminal_error().expect("AVC444 is refused");
+    assert!(refused.contains("avc444"), "{refused}");
+    assert_eq!(tap.policy.terminal_error(), Some(refused));
+    assert_eq!(
+        crate::rdp::egfx::dropped_updates(&mut tap.stage),
+        Some(0),
+        "refused, not dropped"
+    );
 }
 
 /// What a session whose graphics channel `processor` serves shows of
@@ -767,7 +968,7 @@ async fn a_host_asking_for_the_gpu_is_served_by_the_tap_and_the_details_name_the
     .await;
     wait_for_store(&native, 1).await;
     let snapshot = native.shared_frame.publish().expect("the picture");
-    assert_eq!(snapshot.data, expected_rgba(W, H));
+    assert_eq!(snapshot.data, fixture_rgba());
     let details = graphics_with_codecs(&manager, &native).await;
     assert_eq!(details.codecs, ["avc420"]);
     assert_eq!(details.decoder.as_deref(), Some("Cisco OpenH264 2.7.0"));

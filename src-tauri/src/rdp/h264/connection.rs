@@ -87,9 +87,9 @@ pub struct GraphicsInForce {
     /// What the connection advertises: the host's setting, or Automatic when
     /// no decoder is ready for an H.264 value.
     pub codecs: CodecPolicy,
-    /// Handed to `GraphicsPipelineClient::new`; only for an H.264 choice in
-    /// force.
-    pub decoder: Option<Box<dyn H264Decoder>>,
+    /// Handed to `GraphicsPipelineClient::new`, or to the graphics tap (spec
+    /// rdp-h264-zero-copy); only for an H.264 choice in force.
+    pub decoder: Option<ReadyDecoder>,
     /// `None` for a host not set to H.264.
     pub h264: Option<H264Details>,
     /// The path of the H.264 pictures (spec rdp-h264-zero-copy, requirement
@@ -123,28 +123,21 @@ pub fn graphics_in_force(
 fn codecs_in_force(
     host: GraphicsChoice,
     find_decoder: impl FnOnce() -> Result<ReadyDecoder, NotOffered>,
-) -> (
-    CodecPolicy,
-    Option<Box<dyn H264Decoder>>,
-    Option<H264Details>,
-) {
+) -> (CodecPolicy, Option<ReadyDecoder>, Option<H264Details>) {
     if !matches!(host, GraphicsChoice::Avc420 | GraphicsChoice::Avc444) {
         return (CodecPolicy::new(host), None, None);
     }
     match find_decoder() {
-        Ok(ReadyDecoder { name, decoder }) => {
+        Ok(ready) => {
             // AVC444 recombines YUV planes; a decoder that returns only RGBA
             // can serve AVC420 alone (upstream drops the AVC444 sets for it).
-            let choice = if host == GraphicsChoice::Avc444 && !decoder.supports_yuv420() {
+            let choice = if host == GraphicsChoice::Avc444 && !ready.decoder.supports_yuv420() {
                 GraphicsChoice::Avc420
             } else {
                 host
             };
-            (
-                CodecPolicy::new(choice),
-                Some(decoder),
-                Some(H264Details::Decoder(name)),
-            )
+            let details = H264Details::Decoder(ready.name.clone());
+            (CodecPolicy::new(choice), Some(ready), Some(details))
         }
         Err(reason) => (
             CodecPolicy::new(GraphicsChoice::Automatic),
@@ -221,7 +214,7 @@ pub fn load_openh264(path: &Path) -> DecoderResult<Box<dyn H264Decoder>> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use std::cell::RefCell;
     use std::path::PathBuf;
 
@@ -604,7 +597,7 @@ pub(super) mod tests {
             in_force.h264,
             Some(H264Details::Decoder(format!("Cisco OpenH264 {RELEASE}")))
         );
-        let mut decoder = in_force.decoder.expect("Cisco's library loads");
+        let mut decoder = in_force.decoder.expect("Cisco's library loads").decoder;
 
         // One access unit per call, as the graphics pipeline passes them;
         // AVC444 needs each call's own picture back.
@@ -626,7 +619,7 @@ pub(super) mod tests {
 
     /// Splits an Annex B stream before each NAL unit that starts a new
     /// picture (an IDR or non-IDR slice), keeping SPS and PPS with it.
-    pub(in crate::rdp::h264) fn access_units(stream: &[u8]) -> Vec<&[u8]> {
+    pub(crate) fn access_units(stream: &[u8]) -> Vec<&[u8]> {
         let starts: Vec<usize> = (0..stream.len().saturating_sub(3))
             .filter(|&i| stream[i..i + 3] == [0, 0, 1])
             .collect();

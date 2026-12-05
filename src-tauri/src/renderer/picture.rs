@@ -16,10 +16,6 @@ use super::yuv::YuvFrame;
 /// A decoded H.264 picture, 4:2:0. Immutable once made; shared by the
 /// operations that draw it.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the graphics tap hands pictures to the layer")
-)]
 pub enum Picture {
     /// Planes in main memory (software decoder, hardware decoder with
     /// read-back).
