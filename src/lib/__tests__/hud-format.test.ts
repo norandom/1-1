@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import type { PicturePath } from '../../types';
 import { formatBandwidth, fpsLevel, graphicsDetails, latencyLevel } from '../hud-format';
 
 describe('formatBandwidth', () => {
@@ -40,16 +41,34 @@ describe('latencyLevel', () => {
 
 describe('graphicsDetails', () => {
   it('names the choice in force and, for H.264, the decoder or why it is not offered', () => {
-    expect(graphicsDetails(undefined)).toEqual({ setting: null, notOffered: null });
-    expect(graphicsDetails({ channels: [], codecs: [] })).toEqual({ setting: null, notOffered: null });
+    expect(graphicsDetails(undefined)).toEqual({ setting: null, notOffered: null, picture: null });
+    expect(graphicsDetails({ channels: [], codecs: [] })).toEqual({ setting: null, notOffered: null, picture: null });
     expect(graphicsDetails({ channels: ['egfx'], codecs: ['clearcodec'], choice: 'automatic' }))
-      .toEqual({ setting: 'Automatic', notOffered: null });
+      .toEqual({ setting: 'Automatic', notOffered: null, picture: null });
     expect(graphicsDetails({ channels: ['egfx'], codecs: ['avc444'], choice: 'avc444', decoder: 'Cisco OpenH264 2.7.0' }))
-      .toEqual({ setting: 'H.264 AVC444 · Cisco OpenH264 2.7.0', notOffered: null });
+      .toEqual({ setting: 'H.264 AVC444 · Cisco OpenH264 2.7.0', notOffered: null, picture: null });
     expect(graphicsDetails({
       channels: ['egfx'], codecs: ['clearcodec'], choice: 'automatic', decoder: null,
       h264NotOffered: 'decoder not installed — download it in Settings',
-    })).toEqual({ setting: 'Automatic', notOffered: 'H.264 not offered: decoder not installed — download it in Settings' });
+    })).toEqual({ setting: 'Automatic', notOffered: 'H.264 not offered: decoder not installed — download it in Settings', picture: null });
     expect(graphicsDetails({ channels: [], codecs: [], choice: 'remotefx' }).setting).toBe('RemoteFX');
+  });
+
+  it('names the picture path, with its reason when there is one, and nothing without H.264 in force', () => {
+    const picture = (picturePath?: PicturePath | null, picturePathReason?: string | null) =>
+      graphicsDetails({ channels: ['egfx'], codecs: ['avc444'], choice: 'avc444', picturePath, picturePathReason }).picture;
+    expect(picture(undefined)).toBeNull();
+    expect(picture(null, 'ignored without a path')).toBeNull();
+    expect(picture('noCopy')).toBe('Picture: no copy');
+    expect(picture('gpuConversion')).toBe('Picture: conversion on the GPU');
+    expect(picture('cpuConversion')).toBe('Picture: conversion on the CPU');
+    expect(picture('cpuConversion', '')).toBe('Picture: conversion on the CPU');
+    expect(picture('noCopy', 'the default for AVC444 on this platform'))
+      .toBe('Picture: no copy · the default for AVC444 on this platform');
+    expect(picture('gpuConversion', 'chosen with ONE_ONE_H264_PICTURE'))
+      .toBe('Picture: conversion on the GPU · chosen with ONE_ONE_H264_PICTURE');
+    expect(picture('cpuConversion', 'the canvas shows the session'))
+      .toBe('Picture: conversion on the CPU · the canvas shows the session');
+    expect(graphicsDetails(undefined).picture).toBeNull();
   });
 });

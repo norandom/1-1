@@ -8037,7 +8037,8 @@ mod tests {
                             // creation and hand-off.
                             let codec_policy = Arc::new(
                                 CodecErrorPolicy::for_codecs(graphics.codecs)
-                                    .with_h264(graphics.h264.as_ref()),
+                                    .with_h264(graphics.h264.as_ref())
+                                    .with_picture(graphics.picture),
                             );
                             crate::rdp::egfx::attach_to_stage_channels_with_decoder(
                                 &mut connection_result.static_channels,

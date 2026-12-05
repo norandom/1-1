@@ -4,11 +4,13 @@
 
 use std::fmt;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// How the H.264 pictures of a session reach the screen, best first
-/// (requirement 4.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// (requirement 4.1). On the wire the variant name in camelCase:
+/// `noCopy`, `gpuConversion`, `cpuConversion`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum PicturePath {
     /// Step 2: the hardware decoder's picture is shown without a copy to
     /// main memory.

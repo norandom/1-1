@@ -54,6 +54,8 @@ use ironrdp_pdu::rdp::capability_sets::{
 };
 
 use crate::rdp::h264::connection::H264Details;
+use crate::rdp::h264::picture::PictureChoice;
+use crate::renderer::picture::PicturePath;
 use crate::store::connections::GraphicsChoice;
 
 /// The graphics advertisement of one connection (task 9.1; spec
@@ -573,6 +575,13 @@ pub struct GraphicsObservation {
     /// Why a host set to H.264 is offered no H.264 on this connection.
     #[serde(default)]
     pub h264_not_offered: Option<String>,
+    /// How the H.264 pictures reach the screen; `None` without H.264 in
+    /// force (spec rdp-h264-zero-copy, requirement 6.1).
+    #[serde(default)]
+    pub picture_path: Option<PicturePath>,
+    /// Why that path was chosen (requirement 5.4).
+    #[serde(default)]
+    pub picture_path_reason: Option<String>,
 }
 
 /// The compositor only emits a rectangle for an effective visible copy. A
@@ -730,6 +739,17 @@ impl CodecErrorPolicy {
                 }
                 None => {}
             }
+        }
+        self
+    }
+
+    /// The session details name the picture path of H.264 and why it was
+    /// chosen (requirements 5.4 and 6.1).
+    pub fn with_picture(self, choice: Option<PictureChoice>) -> Self {
+        if let Some(choice) = choice {
+            let mut state = self.state.lock().unwrap();
+            state.observation.picture_path = Some(choice.path);
+            state.observation.picture_path_reason = Some(choice.reason.to_string());
         }
         self
     }
@@ -1903,6 +1923,45 @@ mod tests {
         let old: GraphicsObservation =
             serde_json::from_value(serde_json::json!({"channels": [], "codecs": []})).unwrap();
         assert_eq!(old, GraphicsObservation::default());
+    }
+
+    // Requirements 5.4 and 6.1: the details carry the picture path and why.
+    #[test]
+    fn the_details_name_the_picture_path_and_its_reason() {
+        use crate::rdp::h264::picture::{PictureChoice, PictureReason};
+        use crate::renderer::picture::PicturePath;
+        let policy = || CodecErrorPolicy::for_codecs(CodecPolicy::new(GraphicsChoice::Avc444));
+
+        // Without H.264 in force there is no picture path.
+        assert_eq!(policy().with_picture(None).observation().picture_path, None);
+
+        let observation = policy()
+            .with_picture(Some(PictureChoice {
+                path: PicturePath::CpuConversion,
+                reason: PictureReason::Canvas,
+            }))
+            .observation();
+        assert_eq!(observation.picture_path, Some(PicturePath::CpuConversion));
+        assert_eq!(
+            observation.picture_path_reason.as_deref(),
+            Some("the canvas shows the session")
+        );
+
+        let json = serde_json::to_value(&observation).unwrap();
+        assert_eq!(json["picturePath"], "cpuConversion");
+        assert_eq!(json["picturePathReason"], "the canvas shows the session");
+        for (path, wire) in [
+            (PicturePath::NoCopy, "noCopy"),
+            (PicturePath::GpuConversion, "gpuConversion"),
+            (PicturePath::CpuConversion, "cpuConversion"),
+        ] {
+            assert_eq!(serde_json::to_value(path).unwrap(), wire);
+        }
+        let old: GraphicsObservation =
+            serde_json::from_value(serde_json::json!({"channels": [], "codecs": []})).unwrap();
+        assert_eq!(old.picture_path, None);
+        let round: GraphicsObservation = serde_json::from_value(json).unwrap();
+        assert_eq!(round, observation);
     }
 
     // Requirement 4.6: an H.264 arrival the connection did not offer says

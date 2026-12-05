@@ -188,6 +188,7 @@ mod tests {
             choice: Some(GraphicsChoice::Avc444),
             decoder: Some("VA-API (GStreamer vah264dec)".into()),
             h264_not_offered: None,
+            ..GraphicsObservation::default()
         };
         let summary = ConnectionSummary {
             session: "s1",
@@ -217,6 +218,7 @@ mod tests {
             choice: Some(GraphicsChoice::Automatic),
             decoder: None,
             h264_not_offered: Some("decoder not installed".into()),
+            ..GraphicsObservation::default()
         };
         let summary = ConnectionSummary {
             session: "s2",

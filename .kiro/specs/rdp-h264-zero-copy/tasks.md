@@ -15,7 +15,7 @@ Review record: the independent task-graph review ran twice. The first pass gave 
   - Done when unit tests cover every combination of facts and override, a test shows the advertised capabilities are equal with every value of the variable, and a connection to an H.264 host logs the chosen path and reason once.
   - _Boundary: Picture path_
   - _Requirements: 4.1, 4.2, 4.3, 4.4, 7.4, 9.4_
-- [ ] 1.2 Show the path in the session's details
+- [x] 1.2 Show the path in the session's details
   - The graphics observation carries the picture path and its reason; mirrored in `src/types.ts`; the HUD formats one line next to the decoder ("Picture: conversion on the CPU").
   - Done when a session against an H.264 host shows the line, and the frontend tests cover each path with and without a reason.
   - _Boundary: Picture path, frontend_
@@ -244,5 +244,5 @@ Review record: the independent task-graph review ran twice. The first pass gave 
 
 - 1.1 (5 December 2026): the choice lives in `rdp/h264/picture.rs` (`choose_picture_path`, `PictureConditions`, `PictureChoice`) and travels on `GraphicsInForce.picture`; it is `None` without H.264 in force. The display path is read on every connection attempt through a `DisplaySource` closure.
 - On Windows, `cargo clippy --all-targets -- -D warnings` fails on nine dead-code warnings in Linux-only code that predates this spec (`keyboard/detect.rs`, `keyboard/klid.rs`, `renderer/display_path.rs`, `renderer/native_layer.rs`). Until that is fixed, check changed files on Windows with `-A dead_code` added and rely on Linux CI for the strict run.
-- For 1.2: `PicturePath` serializes as `"NoCopy"`, `"GpuConversion"`, `"CpuConversion"`; settle the wire form when `src/types.ts` mirrors it (`display_path::Path` uses lowercase).
+- 1.2 (5 December 2026): `PicturePath` goes over the wire as `noCopy`, `gpuConversion`, `cpuConversion`; the observation carries `picturePath` and `picturePathReason` (set by `CodecErrorPolicy::with_picture`), and the HUD shows "Picture: …" after the Graphics line. Not yet seen against a real H.264 host: check the line in 1.5.
 - For 3.8: a session whose first attempt read the native path can be sent `UseCanvas` afterwards; the chosen picture path must follow that switch.

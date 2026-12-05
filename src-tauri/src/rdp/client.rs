@@ -582,7 +582,9 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     // The session details carry the decoder in use or why H.264 is not
     // offered.
     let codec_policy = std::sync::Arc::new(
-        crate::rdp::codec_policy::CodecErrorPolicy::for_codecs(codecs).with_h264(h264.as_ref()),
+        crate::rdp::codec_policy::CodecErrorPolicy::for_codecs(codecs)
+            .with_h264(h264.as_ref())
+            .with_picture(picture),
     );
     // Task 9.2 (Req 9.2/9.4): register the graphics pipeline DVC on the
     // DRDYNVC static channel — the EGFX adapter, with the connection's H.264

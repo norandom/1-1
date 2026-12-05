@@ -85,6 +85,7 @@ export function PerformanceHUD({ fps, latency, network, graphics, resolution }: 
                 <div>Channel: {graphics?.channels.join(', ') || 'Unknown'}</div>
                 <div>Codecs: {graphics?.codecs.join(', ') || 'Unknown'}</div>
                 {details.setting && <div title="The host's Graphics setting as this connection applies it">Graphics: {details.setting}</div>}
+                {details.picture && <div title="How the H.264 pictures reach the screen">{details.picture}</div>}
                 {details.notOffered && <div className="text-yellow-400/80">{details.notOffered}</div>}
                 <div title={displayPath.reason}>Renderer: {displayPath.path === 'native' ? 'native layer' : 'web canvas'}</div>
                 {keyboard && <div title={keyboardDescription(keyboard)}>Keyboard: {keyboardLabel(keyboard)} ({keyboard.source === 'closestMatch' ? 'closest match' : keyboard.source})</div>}

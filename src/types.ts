@@ -187,7 +187,14 @@ export interface GraphicsObservation {
   decoder?: string | null;
   /** Why a host set to H.264 is offered no H.264 on this connection. */
   h264NotOffered?: string | null;
+  /** How the H.264 pictures reach the screen; absent without H.264 in force. */
+  picturePath?: PicturePath | null;
+  /** Why that path was chosen. */
+  picturePathReason?: string | null;
 }
+
+/** Mirrors `renderer::picture::PicturePath`, serialized in camelCase. */
+export type PicturePath = 'noCopy' | 'gpuConversion' | 'cpuConversion';
 
 /** Rust's externally tagged SessionState::Error carries its message. */
 export type SessionInfoWire = Omit<SessionInfo, 'status' | 'connectedAt'> & {
