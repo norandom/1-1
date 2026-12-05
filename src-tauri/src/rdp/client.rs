@@ -290,10 +290,12 @@ pub(crate) fn build_connector_config(
         platform: MajorPlatformType::UNSPECIFIED,
         enable_server_pointer: true,
         request_data: None,
-        // With NLA the sign-in happens before the session. Without it the
-        // host signs in with the sent password only when asked to; a host
-        // set to always prompt shows its sign-in screen all the same.
-        autologon: legacy && !password.is_empty(),
+        // With NLA the sign-in happens before the session and the host
+        // ignores this. Without it (xrdp offers TLS only, a legacy host
+        // neither) the host signs in with the sent password only when asked
+        // to; a host set to always prompt shows its sign-in screen all the
+        // same.
+        autologon: !password.is_empty(),
         enable_audio_playback: false,
         enable_audio_capture: false,
         // The pointer is the local cursor (rdp/remote_pointer.rs), not part of frames.
@@ -810,7 +812,10 @@ mod tests {
         let automatic = build_connector_config(&automatic, "pw", 1280, 720);
         assert!(automatic.enable_tls && automatic.enable_credssp);
         assert!(!automatic.enable_standard_rdp_security);
-        assert!(!automatic.autologon, "NLA signs in before the session");
+        assert!(
+            automatic.autologon,
+            "a host without NLA signs in with the password"
+        );
         let asked = build_connector_config(&legacy, "", 1280, 720);
         assert!(!asked.autologon, "no password, nothing to sign in with");
         let legacy = build_connector_config(&legacy, "pw", 1280, 720);
