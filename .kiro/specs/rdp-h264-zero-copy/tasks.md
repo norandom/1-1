@@ -26,7 +26,7 @@ Review record: the independent task-graph review ran twice. The first pass gave 
   - _Boundary: summary, render thread timing_
   - _Depends: 1.1_
   - _Requirements: 9.1, 9.2_
-- [ ] 1.4 (P) A CPU sampler for macOS
+- [x] 1.4 (P) A CPU sampler for macOS
   - A script under `scripts/macos/` that samples per second the CPU time of 1-1, its WebKit content process and its GPU process, with the same columns as `scripts/windows/Measure-AppCpu.ps1`.
   - Done when the script runs on the MacBook without admin rights (that run is on the machine) and `measurements.md` names the command used on each of the three systems (the Windows script, the Linux profiler of `docs/profiling-linux.md`, this script).
   - _Boundary: scripts_
@@ -248,3 +248,5 @@ Review record: the independent task-graph review ran twice. The first pass gave 
 - For 3.8: a session whose first attempt read the native path can be sent `UseCanvas` afterwards; the chosen picture path must follow that switch.
 - 1.3 (5 December 2026): the connection summary line carries "H.264 frames <per path>; read-backs N; received to presented median X ms, p95 Y ms over K of N presents" on the native layer. Frames are graphics frames that carried H.264 (upstream reports one update per region rectangle, so updates would overcount). The clock starts when the data is read off the network (`process_started`), so decode and conversion are inside it, and stops after `frame.present()`. Not timed: a session switch, a present that times out, a window minimized on Windows or macOS. The latest 16,384 samples are kept. `CodecErrorPolicy::note_read_back` is the increment point for 3.5.
 - For 1.5: the render-loop wiring and a real session's line have not run with a GPU window and a host; confirm the line first. On Linux a minimized window does not report a zero size, so watch for one long sample after a minimize. A session that switches to the canvas loses its samples.
+- 1.4 (5 December 2026): `scripts/macos/measure-app-cpu.sh` and `measurements.md` are written. The script has not run on a Mac: only its awk part ran, on synthetic input, on Windows. To check on the MacBook in 1.5: `ps -p` with a comma list, `ps -o comm=` giving the full path, the `ps -o time=` format, the WebKit command strings, perl at `/usr/bin/perl`, `\x27` in awk, Ctrl+C printing the summary. It counts every WebKit process on the Mac unless `-w` passes PIDs, and prints NA for the main thread. `*.sh` is kept LF by `.gitattributes`.
+- For 1.5: the Linux profiler has no whole-app column (`main=N% web=N%`); the summary line's `process CPU` is Linux-only. The app totals of the three systems are therefore not the same quantity; compare each platform with itself (requirement 9.3).
