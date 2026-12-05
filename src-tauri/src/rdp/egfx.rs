@@ -39,6 +39,10 @@ use ironrdp_egfx::pdu::{CapabilitySet, GfxPdu};
 
 use crate::rdp::codec_policy::{AvcVariant, CodecErrorPolicy};
 
+#[cfg(test)]
+mod differential;
+mod tap;
+
 /// Per-session EGFX handler (design "EGFX Session Handler": one instance per
 /// SessionActor, created at connection time).
 ///
@@ -285,8 +289,8 @@ mod tests {
     const DRDYNVC_CHANNEL_ID: u16 = 1005;
     /// Dynamic channel id the scripted server picks for the graphics channel.
     const GFX_DVC_CHANNEL_ID: u32 = 7;
-    const W: u16 = 64;
-    const H: u16 = 64;
+    pub(super) const W: u16 = 64;
+    pub(super) const H: u16 = 64;
 
     // ------------------------------------------------------------------
     // Fixture payload builders (deterministic patterns)
@@ -295,7 +299,7 @@ mod tests {
     /// Deterministic RGBA pattern: pixel n has
     /// (n % 256, 100 + n % 100, 200 + n % 55, 255) â€” every byte differs per
     /// pixel so any channel swap, row reversal or wrong-stride copy fails.
-    fn expected_rgba(width: u16, height: u16) -> Vec<u8> {
+    pub(super) fn expected_rgba(width: u16, height: u16) -> Vec<u8> {
         let pixels = usize::from(width) * usize::from(height);
         let mut rgba = Vec::with_capacity(pixels * 4);
         for n in 0..pixels {
@@ -326,7 +330,7 @@ mod tests {
 
     /// ClearCodec takes BGRA on the wire side of the encoder (alpha is not
     /// transported; the decoder refills 0xFF).
-    fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
+    pub(super) fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
         let (pixels, _) = rgba.as_chunks::<4>();
         pixels
             .iter()
@@ -345,13 +349,13 @@ mod tests {
         rgba
     }
 
-    fn clearcodec_payload(bgra: &[u8], width: u16, height: u16) -> Vec<u8> {
+    pub(super) fn clearcodec_payload(bgra: &[u8], width: u16, height: u16) -> Vec<u8> {
         ironrdp_graphics::clearcodec::ClearCodecEncoder::new().encode(bgra, width, height)
     }
 
     /// Planar (RDP6) payload from expected RGBA. `BitmapStreamEncoder` takes
     /// RGB rows; both RLE modes are exercised across tests.
-    fn planar_payload(rgba: &[u8], width: u16, height: u16, rle: bool) -> Vec<u8> {
+    pub(super) fn planar_payload(rgba: &[u8], width: u16, height: u16, rle: bool) -> Vec<u8> {
         use ironrdp_graphics::rdp6::{BitmapStreamEncoder, RgbChannels};
 
         let (pixels, _) = rgba.as_chunks::<4>();
@@ -366,7 +370,7 @@ mod tests {
 
     /// Uncompressed wire format is 32-bit LE [B, G, R, A]; the client decodes
     /// to RGBA with alpha forced opaque.
-    fn uncompressed_payload(rgba: &[u8]) -> Vec<u8> {
+    pub(super) fn uncompressed_payload(rgba: &[u8]) -> Vec<u8> {
         rgba_to_bgra(rgba)
     }
 
@@ -417,7 +421,7 @@ mod tests {
         )))
     }
 
-    fn full_rect(width: u16, height: u16) -> ironrdp_pdu::geometry::ExclusiveRectangle {
+    pub(super) fn full_rect(width: u16, height: u16) -> ironrdp_pdu::geometry::ExclusiveRectangle {
         ironrdp_pdu::geometry::ExclusiveRectangle {
             left: 0,
             top: 0,
@@ -426,7 +430,7 @@ mod tests {
         }
     }
 
-    fn wire_pdu(codec: Codec1Type, bitmap_data: Vec<u8>) -> WireToSurface1Pdu {
+    pub(super) fn wire_pdu(codec: Codec1Type, bitmap_data: Vec<u8>) -> WireToSurface1Pdu {
         WireToSurface1Pdu {
             surface_id: 1,
             codec_id: codec,
@@ -458,7 +462,7 @@ mod tests {
         }
     }
 
-    fn frame_pdus(frame_id: u32, wire: WireToSurface1Pdu) -> Vec<GfxPdu> {
+    pub(super) fn frame_pdus(frame_id: u32, wire: WireToSurface1Pdu) -> Vec<GfxPdu> {
         vec![
             GfxPdu::StartFrame(StartFramePdu {
                 timestamp: Timestamp {
@@ -474,7 +478,7 @@ mod tests {
         ]
     }
 
-    fn reset_pdu(width: u16, height: u16) -> GfxPdu {
+    pub(super) fn reset_pdu(width: u16, height: u16) -> GfxPdu {
         GfxPdu::ResetGraphics(ResetGraphicsPdu {
             width: u32::from(width),
             height: u32::from(height),
@@ -482,7 +486,7 @@ mod tests {
         })
     }
 
-    fn create_surface_pdu(width: u16, height: u16) -> GfxPdu {
+    pub(super) fn create_surface_pdu(width: u16, height: u16) -> GfxPdu {
         GfxPdu::CreateSurface(CreateSurfacePdu {
             surface_id: 1,
             width,
@@ -491,7 +495,7 @@ mod tests {
         })
     }
 
-    fn map_surface_pdu() -> GfxPdu {
+    pub(super) fn map_surface_pdu() -> GfxPdu {
         GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
             surface_id: 1,
             output_origin_x: 0,
