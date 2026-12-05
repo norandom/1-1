@@ -1,16 +1,24 @@
 //! The path of a connection's H.264 pictures (spec rdp-h264-zero-copy,
-//! requirement 4; design "Picture path").
+//! requirement 4; design "Picture path") and the decoder seam that yields
+//! them (design "PictureDecoder").
 //!
 //! The choice is a pure function of facts known when the connection's
 //! graphics are decided, so every combination is tested without a GPU or a
 //! host. It is made after the codec policy and only reads it: no path ever
 //! changes what is advertised (requirement 4.4).
+//!
+//! The seam gives one picture per access unit whatever the decoder;
+//! `PlanesDecoder` makes any upstream decoder one (requirements 2.2, 7.1).
 
 use std::fmt;
 
+use ironrdp_egfx::decode::{DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
+
 use crate::rdp::codec_policy::CodecPolicy;
+use crate::rdp::h264::connection::ReadyDecoder;
 use crate::renderer::display_path::{self, Platform};
-use crate::renderer::picture::PicturePath;
+use crate::renderer::picture::{Picture, PicturePath};
+use crate::renderer::yuv::{Chroma, YuvFrame, YuvMatrix};
 use crate::store::connections::GraphicsChoice;
 
 /// The environment variable that overrides the platform's defaults, so the
@@ -94,6 +102,140 @@ pub enum PictureOutput {
         expect(dead_code, reason = "the hardware decoders of step 2 yield surfaces")
     )]
     Surfaces,
+}
+
+/// An H.264 decoder as the graphics tap uses it.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the graphics tap decodes through this seam")
+)]
+pub trait PictureDecoder: Send {
+    /// One picture for one access unit; never holds a picture back.
+    fn decode(&mut self, access_unit: &[u8]) -> DecoderResult<Picture>;
+
+    /// The name the session details show.
+    fn name(&self) -> &str;
+
+    fn output(&self) -> PictureOutput;
+
+    /// Asks for planes from now on; a decoder that only has planes ignores
+    /// it.
+    fn use_planes(&mut self);
+
+    /// Finishes starting the decoder and says whether it can decode, as
+    /// upstream's `H264Decoder::wait_until_ready`. The tap calls it once,
+    /// when the graphics channel opens and before any H.264 capability is
+    /// advertised; with `false` no H.264 is advertised.
+    fn wait_until_ready(&mut self) -> bool;
+
+    /// Drops the decoder's stream state, as upstream's `H264Decoder::reset`.
+    /// The tap calls it on a graphics reset (`ResetGraphics`); the host then
+    /// starts again with an IDR picture.
+    fn reset(&mut self);
+}
+
+/// Any upstream decoder that returns planes (Cisco's, VA-API with
+/// read-back) as a picture decoder.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the graphics tap wraps the connection's decoder")
+)]
+pub struct PlanesDecoder {
+    name: String,
+    decoder: Box<dyn H264Decoder>,
+}
+
+/// A decoder that returns only RGBA, handed back: planes cannot be made
+/// from RGBA, so it stays with the upstream client on today's path.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the graphics tap wraps the connection's decoder")
+)]
+pub struct RgbaOnly(pub ReadyDecoder);
+
+impl fmt::Debug for RgbaOnly {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("RgbaOnly").field(&self.0.name).finish()
+    }
+}
+
+impl fmt::Display for RgbaOnly {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} returns RGBA only, no YUV planes", self.0.name)
+    }
+}
+
+impl std::error::Error for RgbaOnly {}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the graphics tap wraps the connection's decoder")
+)]
+impl PlanesDecoder {
+    /// Wraps the decoder `find_decoder` returned. A decoder whose
+    /// `supports_yuv420()` is false is handed back in [`RgbaOnly`].
+    pub fn new(ready: ReadyDecoder) -> Result<Self, RgbaOnly> {
+        if !ready.decoder.supports_yuv420() {
+            return Err(RgbaOnly(ready));
+        }
+        let ReadyDecoder { name, decoder } = ready;
+        Ok(Self { name, decoder })
+    }
+}
+
+impl PictureDecoder for PlanesDecoder {
+    fn decode(&mut self, access_unit: &[u8]) -> DecoderResult<Picture> {
+        let frame = self.decoder.decode_yuv420(access_unit)?;
+        Ok(Picture::Planes(i420(&frame)?))
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn output(&self) -> PictureOutput {
+        PictureOutput::Planes
+    }
+
+    fn use_planes(&mut self) {}
+
+    fn wait_until_ready(&mut self) -> bool {
+        self.decoder.wait_until_ready()
+    }
+
+    fn reset(&mut self) {
+        self.decoder.reset();
+    }
+}
+
+/// `frame`'s planes as tight I420: rows exactly as wide as the picture
+/// (chroma rounded up), whatever the decoder's strides were. AVC420 streams
+/// convert with MS-RDPEGFX's full-range BT.709, as upstream's `to_rgba`.
+fn i420(frame: &Yuv420Frame) -> DecoderResult<YuvFrame> {
+    let (width, height) = (frame.width(), frame.height());
+    let (luma_rows, chroma_rows) = (usize::from(height), usize::from(height.div_ceil(2)));
+    Ok(YuvFrame {
+        width: u32::from(width),
+        height: u32::from(height),
+        y: rows(luma_rows, |row| frame.luma_row(row))?,
+        y_stride: u32::from(width),
+        chroma: Chroma::Planar {
+            u: rows(chroma_rows, |row| frame.u_row(row))?,
+            v: rows(chroma_rows, |row| frame.v_row(row))?,
+        },
+        chroma_stride: u32::from(width.div_ceil(2)),
+        matrix: YuvMatrix::Bt709FullRdpegfx,
+    })
+}
+
+/// Rows `0..count` of a plane, back to back.
+fn rows<'a>(count: usize, row: impl Fn(usize) -> Option<&'a [u8]>) -> DecoderResult<Vec<u8>> {
+    let mut plane = Vec::new();
+    for index in 0..count {
+        let bytes = row(index).ok_or_else(|| DecoderError::msg("YUV 4:2:0 row missing"))?;
+        plane.extend_from_slice(bytes);
+    }
+    Ok(plane)
 }
 
 /// Whether measurement made a step the default for a codec on a platform
@@ -293,6 +435,9 @@ pub fn choose_picture_path(facts: &PictureFacts) -> PictureChoice {
         }
     }
 }
+
+#[cfg(test)]
+mod decoder_tests;
 
 #[cfg(test)]
 mod tests {

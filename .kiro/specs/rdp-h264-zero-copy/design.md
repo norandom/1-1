@@ -347,6 +347,11 @@ pub trait PictureDecoder: Send {
     fn output(&self) -> PictureOutput;
     /// Asks for planes from now on; a decoder that only has planes ignores it.
     fn use_planes(&mut self);
+    /// As upstream's `H264Decoder`: the tap calls it when the graphics channel
+    /// starts, before H.264 is advertised.
+    fn wait_until_ready(&mut self) -> bool;
+    /// As upstream's: the tap calls it on a graphics reset.
+    fn reset(&mut self);
 }
 pub enum PictureOutput { Planes, Surfaces }
 

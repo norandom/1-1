@@ -5,7 +5,8 @@
 //! `connection` loads it for a connection to a host set to H.264 and decides
 //! the graphics choice in force. `gstreamer` decodes with VA-API on Linux
 //! when GStreamer is installed, before Cisco's is tried. `picture` chooses
-//! how the pictures reach the screen (spec rdp-h264-zero-copy).
+//! how the pictures reach the screen and holds the decoder seam that yields
+//! them (spec rdp-h264-zero-copy).
 
 pub mod cisco;
 pub mod connection;

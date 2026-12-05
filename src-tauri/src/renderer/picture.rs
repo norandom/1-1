@@ -1,10 +1,157 @@
-//! How H.264 pictures reach the screen (spec rdp-h264-zero-copy, design
-//! "Picture contract"). The rest of the shared contract (the picture, its
-//! views and operations) joins it with the tasks that use it.
+//! The contract between H.264 decoders and the layer (spec rdp-h264-zero-copy,
+//! design "Picture contract"): what a decoder yields, what it is for, where it
+//! goes, and how the pictures of a session reach the screen.
+//!
+//! Surface coordinates, output coordinates and picture sizes are separate
+//! types with no conversions between them, so they cannot be mixed.
 
 use std::fmt;
+use std::sync::Arc;
 
+use ironrdp_egfx::avc444::Avc444Layout;
 use serde::{Deserialize, Serialize};
+
+use super::yuv::YuvFrame;
+
+/// A decoded H.264 picture, 4:2:0. Immutable once made; shared by the
+/// operations that draw it.
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the graphics tap hands pictures to the layer")
+)]
+pub enum Picture {
+    /// Planes in main memory (software decoder, hardware decoder with
+    /// read-back).
+    Planes(YuvFrame),
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the graphics tap hands pictures to the layer")
+)]
+impl Picture {
+    /// The picture's size in pixels, which can exceed the rectangles it is
+    /// drawn into (decoders work in whole 16x16 macroblocks).
+    pub fn size(&self) -> PictureSize {
+        match self {
+            Self::Planes(frame) => PictureSize {
+                width: frame.width,
+                height: frame.height,
+            },
+        }
+    }
+}
+
+/// What an H.264 picture is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(dead_code, reason = "the graphics tap names each picture's view")]
+pub enum View {
+    /// The one picture of an AVC420 update.
+    Avc420,
+    /// The main view of an AVC444 update: luma and subsampled chroma.
+    Avc444Main,
+    /// The auxiliary view of an AVC444 update: the chroma the main view
+    /// leaves out. Upstream's layout, so the GPU pass mirrors upstream's
+    /// `Yuv444Frame::apply_auxiliary_view` without a mapping.
+    Avc444Auxiliary(Avc444Layout),
+}
+
+/// One picture for some rectangles of the session's output.
+#[derive(Debug, Clone)]
+#[expect(dead_code, reason = "the graphics tap sends picture operations")]
+pub struct PictureOp {
+    pub picture: Arc<Picture>,
+    pub view: View,
+    /// Where the picture's surface sits in the output.
+    pub surface_origin: OutputPoint,
+    /// The update's region rectangles, in surface coordinates.
+    pub rects: Vec<SurfaceRect>,
+}
+
+/// A rectangle in a surface's coordinates, right and bottom exclusive, as
+/// MS-RDPEGFX sends them (`RDPGFX_RECT16`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the graphics tap takes the update's rectangles")
+)]
+pub struct SurfaceRect {
+    left: u16,
+    top: u16,
+    right: u16,
+    bottom: u16,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the graphics tap takes the update's rectangles")
+)]
+impl SurfaceRect {
+    /// The rectangle from `left`, `top` up to `right`, `bottom`; `None` when
+    /// it is inverted. A rectangle without area is valid and empty.
+    pub fn new(left: u16, top: u16, right: u16, bottom: u16) -> Option<Self> {
+        (left <= right && top <= bottom).then_some(Self {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+
+    pub fn left(self) -> u16 {
+        self.left
+    }
+
+    pub fn top(self) -> u16 {
+        self.top
+    }
+
+    /// The first column right of the rectangle.
+    pub fn right(self) -> u16 {
+        self.right
+    }
+
+    /// The first row below the rectangle.
+    pub fn bottom(self) -> u16 {
+        self.bottom
+    }
+
+    pub fn width(self) -> u16 {
+        self.right - self.left
+    }
+
+    pub fn height(self) -> u16 {
+        self.bottom - self.top
+    }
+
+    /// Whether the rectangle covers no pixel.
+    pub fn is_empty(self) -> bool {
+        self.width() == 0 || self.height() == 0
+    }
+}
+
+/// A point in the session's output (the desktop the host draws).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the graphics tap places surfaces in the output")
+)]
+pub struct OutputPoint {
+    pub x: u32,
+    pub y: u32,
+}
+
+/// A picture's size in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the layer sizes its textures from pictures")
+)]
+pub struct PictureSize {
+    pub width: u32,
+    pub height: u32,
+}
 
 /// How the H.264 pictures of a session reach the screen, best first
 /// (requirement 4.1). On the wire the variant name in camelCase:
@@ -35,6 +182,58 @@ impl fmt::Display for PicturePath {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Compiles only while `$to` has no `From<$from>` (and so no `Into` from
+    /// it): with such an impl both blanket impls below apply and the call is
+    /// ambiguous. The technique of `static_assertions::assert_not_impl_any`;
+    /// checked whenever the tests compile (`cargo nextest run`, `cargo
+    /// clippy --all-targets`).
+    macro_rules! assert_no_conversion {
+        ($from:ty => $to:ty) => {
+            const _: fn() = || {
+                trait AmbiguousIfConverts<Marker> {
+                    fn check() {}
+                }
+                impl<T: ?Sized> AmbiguousIfConverts<()> for T {}
+                impl<T: From<$from>> AmbiguousIfConverts<u8> for T {}
+                <$to as AmbiguousIfConverts<_>>::check();
+            };
+        };
+    }
+
+    // Surface and output coordinates and picture sizes never mix
+    // (design "Picture contract").
+    assert_no_conversion!(SurfaceRect => OutputPoint);
+    assert_no_conversion!(SurfaceRect => PictureSize);
+    assert_no_conversion!(OutputPoint => SurfaceRect);
+    assert_no_conversion!(OutputPoint => PictureSize);
+    assert_no_conversion!(PictureSize => SurfaceRect);
+    assert_no_conversion!(PictureSize => OutputPoint);
+
+    #[test]
+    fn a_surface_rect_keeps_its_edges_and_knows_its_size() {
+        let rect = SurfaceRect::new(3, 4, 10, 6).expect("a valid rectangle");
+        assert_eq!(
+            (rect.left(), rect.top(), rect.right(), rect.bottom()),
+            (3, 4, 10, 6)
+        );
+        assert_eq!((rect.width(), rect.height()), (7, 2));
+        assert!(!rect.is_empty());
+    }
+
+    #[test]
+    fn a_surface_rect_without_area_is_empty() {
+        for (left, top, right, bottom) in [(5, 5, 5, 9), (5, 5, 9, 5), (0, 0, 0, 0)] {
+            let rect = SurfaceRect::new(left, top, right, bottom).expect("a valid rectangle");
+            assert!(rect.is_empty(), "{rect:?}");
+        }
+    }
+
+    #[test]
+    fn an_inverted_surface_rect_is_refused() {
+        assert_eq!(SurfaceRect::new(6, 0, 5, 1), None);
+        assert_eq!(SurfaceRect::new(0, 6, 1, 5), None);
+    }
 
     #[test]
     fn each_path_has_the_name_the_details_show() {
