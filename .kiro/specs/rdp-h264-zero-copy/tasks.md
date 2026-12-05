@@ -96,8 +96,8 @@ Review record: the independent task-graph review ran twice. The first pass gave 
   - Done when a GPU test reads back exactly the pixels of the model after queued pictures, and tests cover the three failures without blocking past the bound.
   - _Boundary: SessionPicture, SharedFrame_
   - _Requirements: 1.2, 5.3_
-- [ ] 3.6 (P) The held regions of a connection
-  - Per surface: size, mapping to the output, held region. Updates that write a destination shrink it; surface copies and cache stores whose source touches it are readers; delete, create and reset empty it. Eligible for the GPU: the session has a GPU picture, the surface is mapped unscaled to the output and not to a window, read-backs are below the limit.
+- [x] 3.6 (P) The held regions of a connection
+  - Per surface: size, mapping to the output, held region. Updates that write a destination shrink it; surface copies and cache stores whose source touches it are readers; delete, create and reset empty it. Eligible for the GPU: the session has a GPU picture, the surface is mapped unscaled to the output and not to a window, read-backs are not above the limit.
   - Done when unit tests cover every graphics command as writer, reader or neither, and every eligibility condition.
   - _Boundary: HeldRegions_
   - _Depends: 3.1_
@@ -267,3 +267,7 @@ Review record: the independent task-graph review ran twice. The first pass gave 
 - Not run here: `recorded_streams_paint_as_upstream_alone_with_ciscos_decoder` (needs `ONE_ONE_OPENH264_BZ2` and `ONE_ONE_H264_STREAM` or `ONE_ONE_H264_STREAMS`) and anything against a real host.
 - Order (maintainer, 5 December 2026): group 3 is built before the baseline of 1.5 has been read; requirement 9.1's "before step 1 is built" is given up for the order, not for the measurement. The baseline stays possible afterwards with `ONE_ONE_H264_PICTURE=cpu` on the same build. 3.1 was started before 2.5 because it depends only on 2.1 and fitted the time left that day.
 - 3.1 (5 December 2026): `renderer/region.rs` has `Region` (disjoint, non-empty rectangles; no canonical form, so no equality) and `SurfaceRect` gained `intersection`. Upstream's `ironrdp_graphics` region has no subtraction and was not used. Checked against a bitmap model on a 12x10 grid.
+- 3.6 (5 December 2026): `rdp/egfx/held.rs` has `HeldRegions`. For each PDU the tap calls `effect`, then `pay_back_first` (surfaces to read back; `paid_back` after each), forwards, then `apply`; `hold` adds an H.264 update's rectangles; `eligibility` gives the surface's origin or the reason. Not wired yet. The limit is 32 read-backs per connection (eligible at 32, not at 33), provisional until 3.9.
+- Classification rules worth knowing: an H.264 update passed to upstream may write anywhere on the surface (upstream clips region rectangles to the surface, not to the destination), so it pays the whole surface back first; so do progressive updates, a paste from a cache slot of unknown size, and any PDU this module does not know. RemoteFX and alpha stay within the destination. Every mapping command reads the whole surface.
+- Upstream's `GfxPdu` is `#[non_exhaustive]`: a new variant compiles and lands in the "pay everything back" arm. Check the enum by hand on every `ironrdp-egfx` version change.
+- For 3.7: compare `GraphicsPipelineClient::dropped_updates()` before and after forwarding a command classed as a write; if it grew, upstream wrote nothing, so pay that surface back after forwarding instead of trusting the subtraction. Do not call `apply` while upstream is in a protocol reset, and call `reset_protocol()` when it starts one. Memory refusals in upstream's compositor (256 MiB shared by surfaces and cache) cannot be seen through its public API: a known limit.

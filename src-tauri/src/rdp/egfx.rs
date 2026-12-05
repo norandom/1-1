@@ -59,6 +59,7 @@ use crate::renderer::picture::PicturePath;
 
 #[cfg(test)]
 mod differential;
+mod held;
 mod tap;
 
 use tap::{GfxTap, UpdateCodec};
