@@ -150,10 +150,15 @@ pub(crate) type ConnectFn = Arc<
 pub(crate) type ShareSource =
     Arc<dyn Fn(&str) -> Vec<crate::store::share_grants::ShareGrant> + Send + Sync>;
 
-/// Production connector with the host's shared folder, if one is granted.
-pub(crate) fn real_connect_with_shares(shares: ShareSource) -> ConnectFn {
+/// Production connector with the host's shared folder, if one is granted,
+/// and the H.264 decoder `h264` finds for a host set to H.264.
+pub(crate) fn real_connect_with_shares(
+    shares: ShareSource,
+    h264: crate::rdp::h264::connection::DecoderSource,
+) -> ConnectFn {
     Arc::new(move |config, password, width, height| {
         let share = shares(&config.id);
+        let h264 = Arc::clone(&h264);
         Box::pin(async move {
             crate::rdp::client::attempt_rdp_connection_with_share(
                 &config,
@@ -161,6 +166,7 @@ pub(crate) fn real_connect_with_shares(shares: ShareSource) -> ConnectFn {
                 width,
                 height,
                 share,
+                &*h264,
             )
             .await
         })
@@ -230,10 +236,13 @@ mod share_source_tests {
         .unwrap();
         let reads = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&reads);
-        let connect = real_connect_with_shares(Arc::new(move |id| {
-            seen.lock().unwrap().push(id.to_owned());
-            Vec::new()
-        }));
+        let connect = real_connect_with_shares(
+            Arc::new(move |id| {
+                seen.lock().unwrap().push(id.to_owned());
+                Vec::new()
+            }),
+            Arc::new(|| panic!("an Automatic host never asks for a decoder")),
+        );
         for _ in 0..2 {
             let outcome = connect(config.clone(), None, 800, 600).await;
             assert!(matches!(outcome, ConnectionOutcome::Failed(_)));
@@ -243,6 +252,48 @@ mod share_source_tests {
             ["host-7", "host-7"],
             "one read per attempt"
         );
+    }
+
+    // Spec rdp-terminal-graphics task 8: a host set to H.264 asks for its
+    // decoder on every attempt, so a reconnect sees one installed or removed
+    // meanwhile, and a missing decoder does not fail the attempt by itself.
+    #[tokio::test]
+    async fn every_attempt_of_an_h264_host_asks_for_the_decoder_again() {
+        // A server that accepts and hangs up: each attempt reaches the
+        // graphics decision and then fails at negotiation.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                drop(socket);
+            }
+        });
+        let mut config: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "host-8", "name": "Host", "host": "127.0.0.1", "port": port,
+            "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        config.host_profile.graphics = crate::store::connections::GraphicsChoice::Avc444;
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let connect = real_connect_with_shares(
+            Arc::new(|_| Vec::new()),
+            Arc::new(move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(crate::rdp::h264::connection::NotOffered::NotInstalled)
+            }),
+        );
+        for _ in 0..2 {
+            let outcome = connect(config.clone(), None, 800, 600).await;
+            match outcome {
+                ConnectionOutcome::Failed(reason) => assert!(
+                    !reason.contains("H.264") && !reason.contains("decoder"),
+                    "the decoder is not why it failed: {reason}"
+                ),
+                _ => panic!("the server hangs up"),
+            }
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
 
@@ -3043,6 +3094,7 @@ impl SessionManager {
         auto_reconnect: bool,
         shared_frame: Option<Arc<SharedFrame>>,
         shares: ShareSource,
+        h264: crate::rdp::h264::connection::DecoderSource,
     ) -> Result<String, String> {
         self.create_session_with_transport(
             config,
@@ -3051,7 +3103,7 @@ impl SessionManager {
             SessionEventSink::app(app_handle),
             auto_reconnect,
             shared_frame,
-            real_connect_with_shares(shares),
+            real_connect_with_shares(shares, h264),
         )
         .await
     }
@@ -7583,6 +7635,11 @@ mod tests {
         /// The scripted server's full frame sequence: DVC creation handshake,
         /// compositor surface setup, then one ClearCodec frame.
         fn egfx_server_frames(expected: &[u8]) -> Vec<Vec<u8>> {
+            egfx_server_frames_drawing(clearcodec_wire(expected, W, H))
+        }
+
+        /// [`egfx_server_frames`] with `wire` as the one frame's update.
+        fn egfx_server_frames_drawing(wire: WireToSurface1Pdu) -> Vec<Vec<u8>> {
             let mut compressor = Compressor::new();
             let mut frames = vec![dvc_frame(&DrdynvcServerPdu::Create(CreateRequestPdu::new(
                 GFX_DVC_CHANNEL_ID,
@@ -7624,11 +7681,7 @@ mod tests {
                 }),
                 &mut compressor,
             ));
-            frames.extend(egfx_frame_frames(
-                1,
-                clearcodec_wire(expected, W, H),
-                &mut compressor,
-            ));
+            frames.extend(egfx_frame_frames(1, wire, &mut compressor));
             frames
         }
 
@@ -7829,7 +7882,24 @@ mod tests {
             server_frames: Vec<Vec<u8>>,
             shared_frame: Arc<SharedFrame>,
         ) -> EgfxTestSession {
-            create_egfx_session_on(manager, tag, server_frames, shared_frame, true, true).await
+            create_egfx_session_on(
+                manager,
+                tag,
+                server_frames,
+                shared_frame,
+                true,
+                true,
+                automatic(),
+            )
+            .await
+        }
+
+        /// The graphics of a host set to Automatic.
+        fn automatic() -> crate::rdp::h264::connection::GraphicsInForce {
+            crate::rdp::h264::connection::graphics_in_force(
+                crate::store::connections::GraphicsChoice::Automatic,
+                || unreachable!("Automatic asks for no decoder"),
+            )
         }
 
         /// Canvas path: frames go out as IPC packets.
@@ -7840,9 +7910,21 @@ mod tests {
             shared_frame: Arc<SharedFrame>,
             auto_ack: bool,
         ) -> EgfxTestSession {
-            create_egfx_session_on(manager, tag, server_frames, shared_frame, auto_ack, false).await
+            create_egfx_session_on(
+                manager,
+                tag,
+                server_frames,
+                shared_frame,
+                auto_ack,
+                false,
+                automatic(),
+            )
+            .await
         }
 
+        /// `graphics` is what `attempt_rdp_connection_with_share` decided for
+        /// the connection: its policy and decoder go into the scripted
+        /// connection's graphics pipeline.
         async fn create_egfx_session_on(
             manager: &SessionManager,
             tag: &str,
@@ -7850,6 +7932,7 @@ mod tests {
             shared_frame: Arc<SharedFrame>,
             auto_ack: bool,
             native: bool,
+            graphics: crate::rdp::h264::connection::GraphicsInForce,
         ) -> EgfxTestSession {
             let (events, events_rx) = RecordedEvents::new();
             let frame_sizes = Arc::new(StdMutex::new(Vec::new()));
@@ -7891,14 +7974,14 @@ mod tests {
                 std::future::pending::<()>().await;
             });
 
-            let scripted_once = StdMutex::new(Some(client_end));
+            let scripted_once = StdMutex::new(Some((client_end, graphics)));
             let calls = Arc::clone(&connect_calls);
             let connect: ConnectFn = Arc::new(move |_config, _password, _width, _height| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 let scripted = scripted_once.lock().unwrap().take();
                 Box::pin(async move {
                     match scripted {
-                        Some(stream) => {
+                        Some((stream, graphics)) => {
                             let mut connection_result =
                                 crate::rdp::baseline::synthetic_connection_result(W, H);
                             // Task 9.3: the scripted connection wires the
@@ -7906,11 +7989,15 @@ mod tests {
                             // actor loop samples — mirroring
                             // `attempt_rdp_connection`'s connector-side
                             // creation and hand-off.
-                            let codec_policy = Arc::new(CodecErrorPolicy::new());
-                            crate::rdp::egfx::attach_to_stage_channels(
+                            let codec_policy = Arc::new(
+                                CodecErrorPolicy::for_codecs(graphics.codecs)
+                                    .with_h264(graphics.h264.as_ref()),
+                            );
+                            crate::rdp::egfx::attach_to_stage_channels_with_decoder(
                                 &mut connection_result.static_channels,
                                 DRDYNVC_CHANNEL_ID,
                                 &codec_policy,
+                                graphics.decoder,
                             );
                             ConnectionOutcome::RealSessionLocal {
                                 connection_result: Box::new(connection_result),
@@ -8206,6 +8293,121 @@ mod tests {
                 "no IPC frames on the native path"
             );
             disconnect_and_wait(&native).await;
+        }
+
+        /// Stands in for Cisco's decoder: every picture is the fixture.
+        struct FixtureDecoder;
+
+        impl ironrdp_egfx::decode::H264Decoder for FixtureDecoder {
+            fn decode(
+                &mut self,
+                _data: &[u8],
+            ) -> ironrdp_egfx::decode::DecoderResult<ironrdp_egfx::decode::DecodedFrame>
+            {
+                Ok(ironrdp_egfx::decode::DecodedFrame::new(
+                    expected_rgba(W, H),
+                    u32::from(W),
+                    u32::from(H),
+                ))
+            }
+        }
+
+        /// The session details once a sample has observed a codec.
+        async fn graphics_with_codecs(
+            manager: &SessionManager,
+            egfx: &EgfxTestSession,
+        ) -> crate::rdp::codec_policy::GraphicsObservation {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+            loop {
+                let info = manager.get_session_info(&egfx.session.id).await.unwrap();
+                if !info.graphics.codecs.is_empty() {
+                    return info.graphics;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "no codec observed");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+
+        // Spec rdp-terminal-graphics task 8 (requirements 4.7, 5.1): with
+        // the decoder a host set to H.264 gets, AVC420 frames reach the
+        // canvas, and the session details name the codec and the decoder.
+        #[tokio::test(start_paused = true)]
+        async fn egfx_avc420_frame_reaches_packets_and_the_details_name_the_decoder() {
+            use crate::rdp::h264::connection::{ReadyDecoder, graphics_in_force};
+            use crate::store::connections::GraphicsChoice;
+            let manager = SessionManager::new();
+            let wire = WireToSurface1Pdu {
+                surface_id: 1,
+                codec_id: Codec1Type::Avc420,
+                pixel_format: PixelFormat::XRgb,
+                destination_rectangle: full_rect(W, H),
+                bitmap_data: ironrdp_egfx::pdu::encode_avc420_bitmap_stream(
+                    &[ironrdp_egfx::pdu::Avc420Region::full_frame(W, H, 22)],
+                    &[0, 0, 0, 1, 0x65],
+                ),
+            };
+            let graphics = graphics_in_force(GraphicsChoice::Avc420, || {
+                Ok(ReadyDecoder {
+                    name: "Cisco OpenH264 2.7.0".into(),
+                    decoder: Box::new(FixtureDecoder),
+                })
+            });
+            let egfx = create_egfx_session_on(
+                &manager,
+                "egfx-avc420",
+                egfx_server_frames_drawing(wire),
+                SharedFrame::new(u32::from(W), u32::from(H)),
+                true,
+                false,
+                graphics,
+            )
+            .await;
+
+            wait_for_packets(&egfx, |n| n >= 1).await;
+            let packets = egfx.packets.lock().unwrap().clone();
+            assert_eq!(
+                parse_packet(&packets[0]).pixels,
+                expected_rgba(W, H),
+                "the decoded picture reaches the canvas"
+            );
+            let graphics = graphics_with_codecs(&manager, &egfx).await;
+            assert_eq!(graphics.codecs, ["avc420"]);
+            assert_eq!(graphics.choice, Some(GraphicsChoice::Avc420));
+            assert_eq!(graphics.decoder.as_deref(), Some("Cisco OpenH264 2.7.0"));
+            assert_eq!(graphics.h264_not_offered, None);
+            disconnect_and_wait(&egfx).await;
+        }
+
+        // Requirement 4.3: a host set to H.264 without a decoder connects as
+        // Automatic, and the session details say why H.264 is not offered.
+        #[tokio::test(start_paused = true)]
+        async fn an_h264_host_without_a_decoder_connects_and_says_why() {
+            use crate::rdp::h264::connection::{NotOffered, graphics_in_force};
+            use crate::store::connections::GraphicsChoice;
+            let manager = SessionManager::new();
+            let graphics =
+                graphics_in_force(GraphicsChoice::Avc444, || Err(NotOffered::NotInstalled));
+            let egfx = create_egfx_session_on(
+                &manager,
+                "egfx-no-decoder",
+                egfx_server_frames(&expected_rgba(W, H)),
+                SharedFrame::new(u32::from(W), u32::from(H)),
+                true,
+                false,
+                graphics,
+            )
+            .await;
+
+            wait_for_packets(&egfx, |n| n >= 1).await;
+            let graphics = graphics_with_codecs(&manager, &egfx).await;
+            assert_eq!(graphics.codecs, ["clearcodec"]);
+            assert_eq!(graphics.choice, Some(GraphicsChoice::Automatic));
+            assert_eq!(graphics.decoder, None);
+            assert_eq!(
+                graphics.h264_not_offered.as_deref(),
+                Some("decoder not installed — download it in Settings")
+            );
+            disconnect_and_wait(&egfx).await;
         }
 
         /// Requirement 1.3: when the native layer fails, a running session

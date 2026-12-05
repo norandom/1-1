@@ -177,9 +177,16 @@ export interface NetworkMetrics {
   txBytesPerSecond: number;
 }
 
+/** Mirrors `rdp::codec_policy::GraphicsObservation`: the session's graphics details. */
 export interface GraphicsObservation {
   channels: string[];
   codecs: string[];
+  /** The choice in force: the host's Graphics setting, or automatic when H.264 could not be offered. */
+  choice?: HostProfile['graphics'] | null;
+  /** The H.264 decoder in use, for a host set to H.264. */
+  decoder?: string | null;
+  /** Why a host set to H.264 is offered no H.264 on this connection. */
+  h264NotOffered?: string | null;
 }
 
 /** Rust's externally tagged SessionState::Error carries its message. */

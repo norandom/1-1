@@ -121,7 +121,8 @@ pub fn run() {
             library_store.attach_share_grants(Arc::clone(&share_grants));
             app.manage(share_grants);
             // rdp-terminal-graphics task 7: where Cisco's OpenH264 is kept.
-            // Nothing is read or downloaded here; only the settings do.
+            // Nothing is read or downloaded here; the settings read it, and a
+            // connection to a host set to H.264 loads it (task 8).
             app.manage(rdp::h264::cisco::CiscoOpenH264::for_app(&data_dir));
             let settings_store = SettingsStore::new(data_dir);
             let renderer_setting = settings_store.renderer_at_startup();

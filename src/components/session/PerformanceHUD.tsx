@@ -4,7 +4,7 @@ import { useSessionStore } from '../../stores/sessionStore';
 import { Card } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
-import { formatBandwidth, fpsLevel, latencyLevel } from '../../lib/hud-format';
+import { formatBandwidth, fpsLevel, graphicsDetails, latencyLevel } from '../../lib/hud-format';
 import { useDisplayPath } from '../../lib/display-path';
 import { keyboardDescription, keyboardLabel } from '../../lib/keyboard-status';
 import type { GraphicsObservation, NetworkMetrics } from '../../types';
@@ -25,6 +25,7 @@ export function PerformanceHUD({ fps, latency, network, graphics, resolution }: 
   const fpsTrend = fpsLevel(fps);
 
   const latencyTrend = latencyLevel(latency);
+  const details = graphicsDetails(graphics);
 
   return (
     <AnimatePresence>
@@ -83,6 +84,8 @@ export function PerformanceHUD({ fps, latency, network, graphics, resolution }: 
               <div className="text-[10px] text-white/60 break-words" title="Observed on this connection, not requested capabilities. Unknown means the wire encoding is not identified.">
                 <div>Channel: {graphics?.channels.join(', ') || 'Unknown'}</div>
                 <div>Codecs: {graphics?.codecs.join(', ') || 'Unknown'}</div>
+                {details.setting && <div title="The host's Graphics setting as this connection applies it">Graphics: {details.setting}</div>}
+                {details.notOffered && <div className="text-yellow-400/80">{details.notOffered}</div>}
                 <div title={displayPath.reason}>Renderer: {displayPath.path === 'native' ? 'native layer' : 'web canvas'}</div>
                 {keyboard && <div title={keyboardDescription(keyboard)}>Keyboard: {keyboardLabel(keyboard)} ({keyboard.source === 'closestMatch' ? 'closest match' : keyboard.source})</div>}
               </div>

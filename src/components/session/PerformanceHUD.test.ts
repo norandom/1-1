@@ -32,4 +32,20 @@ describe('network performance details', () => {
     expect(html).toContain('Excludes TCP/IP headers, retransmissions');
     expect(html).toContain('Totals reset on reconnect');
   });
+
+  it('shows the graphics choice in force with the decoder, or why H.264 is not offered', () => {
+    useSessionStore.getInitialState().showPerformanceHud = true;
+    const render = (graphics: Parameters<typeof PerformanceHUD>[0]['graphics']) =>
+      renderToStaticMarkup(createElement(PerformanceHUD, { fps: 20, latency: 30, resolution: '1920x1080', graphics }));
+    const decoding = render({ channels: ['egfx'], codecs: ['avc444'], choice: 'avc444', decoder: 'Cisco OpenH264 2.7.0' });
+    expect(decoding).toContain('Codecs: avc444');
+    expect(decoding).toContain('Graphics: H.264 AVC444 · Cisco OpenH264 2.7.0');
+    expect(decoding).not.toContain('not offered');
+    const missing = render({
+      channels: ['egfx'], codecs: ['clearcodec'], choice: 'automatic',
+      h264NotOffered: 'decoder not installed — download it in Settings',
+    });
+    expect(missing).toContain('Graphics: Automatic');
+    expect(missing).toContain('H.264 not offered: decoder not installed — download it in Settings');
+  });
 });

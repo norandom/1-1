@@ -69,9 +69,17 @@ ironrdp-input = "=0.9.0"
 ironrdp-cliprdr = "=0.9.0"
 ironrdp-rdpdr = "=0.9.0"
 ironrdp-displaycontrol = "=0.10.0"
-# no features: openh264/openh264-bundled/openh264-libloading stay OFF
-# (Req 9.1/9.5 — no H.264 decoder in the build).
-ironrdp-egfx = { version = "=0.5.0", default-features = false }
+# `openh264-libloading` only: Cisco's prebuilt OpenH264 is loaded at run time
+# from the app data folder (rdp/h264). `openh264-bundled` (OpenH264 compiled
+# into 1-1, not covered by Cisco's patent licence) stays OFF
+# (spec rdp-terminal-graphics, requirement 5.1).
+ironrdp-egfx = { version = "=0.5.0", default-features = false, features = ["openh264-libloading"] }
+# Exact pins of the bindings: loading a library of another release than the
+# bindings is undefined behaviour, so the Cisco release pinned in
+# rdp/h264/cisco.rs moves together with these. No default features: `source`
+# would compile OpenH264 in.
+openh264 = { version = "=0.9.10", default-features = false }
+openh264-sys2 = { version = "=0.9.10", default-features = false }
 # ironrdp-tls: `rustls-ring`, NOT `rustls` — in the 0.3 train the plain
 # `rustls` feature maps to aws-lc-rs; `rustls-ring` keeps the ring
 # CryptoProvider path Drift installs today.

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { formatBandwidth, fpsLevel, latencyLevel } from '../hud-format';
+import { formatBandwidth, fpsLevel, graphicsDetails, latencyLevel } from '../hud-format';
 
 describe('formatBandwidth', () => {
   it('formats byte rates below 1 KiB', () => {
@@ -35,5 +35,21 @@ describe('latencyLevel', () => {
     expect(latencyLevel(50)).toBe('medium');
     expect(latencyLevel(149)).toBe('medium');
     expect(latencyLevel(150)).toBe('bad');
+  });
+});
+
+describe('graphicsDetails', () => {
+  it('names the choice in force and, for H.264, the decoder or why it is not offered', () => {
+    expect(graphicsDetails(undefined)).toEqual({ setting: null, notOffered: null });
+    expect(graphicsDetails({ channels: [], codecs: [] })).toEqual({ setting: null, notOffered: null });
+    expect(graphicsDetails({ channels: ['egfx'], codecs: ['clearcodec'], choice: 'automatic' }))
+      .toEqual({ setting: 'Automatic', notOffered: null });
+    expect(graphicsDetails({ channels: ['egfx'], codecs: ['avc444'], choice: 'avc444', decoder: 'Cisco OpenH264 2.7.0' }))
+      .toEqual({ setting: 'H.264 AVC444 · Cisco OpenH264 2.7.0', notOffered: null });
+    expect(graphicsDetails({
+      channels: ['egfx'], codecs: ['clearcodec'], choice: 'automatic', decoder: null,
+      h264NotOffered: 'decoder not installed — download it in Settings',
+    })).toEqual({ setting: 'Automatic', notOffered: 'H.264 not offered: decoder not installed — download it in Settings' });
+    expect(graphicsDetails({ channels: [], codecs: [], choice: 'remotefx' }).setting).toBe('RemoteFX');
   });
 });

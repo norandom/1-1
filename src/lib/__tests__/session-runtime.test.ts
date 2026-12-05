@@ -72,7 +72,7 @@ describe('session-owned frame channels (8.6 integration remediation)', () => {
   it('keeps backend transport rates when local frame traffic and FPS timers run', async () => {
     const id = await connectSession('network');
     const network = { rxBytes: 1000, txBytes: 90, rxBytesPerSecond: 480, txBytesPerSecond: 12 };
-    const graphics = { channels: ['egfx'], codecs: ['clearcodec'] };
+    const graphics = { channels: ['egfx'], codecs: ['avc420'], choice: 'avc420' as const, decoder: 'Cisco OpenH264 2.7.0', h264NotOffered: null };
     const info = { ...useSessionStore.getState().sessions.get(id)!, bandwidth: 480, network, graphics };
     transport.statuses.get(`session-info-${id}`)!({ payload: info });
     send('network', packet(5));

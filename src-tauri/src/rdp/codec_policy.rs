@@ -53,6 +53,7 @@ use ironrdp_pdu::rdp::capability_sets::{
     RfxCapset, RfxClientCapsContainer, RfxICap, RfxICapFlags,
 };
 
+use crate::rdp::h264::connection::H264Details;
 use crate::store::connections::GraphicsChoice;
 
 /// The graphics advertisement of one connection (task 9.1; spec
@@ -62,10 +63,11 @@ use crate::store::connections::GraphicsChoice;
 /// A pure function of the graphics choice in force, so the connector config
 /// builder (`rdp::client::build_connector_config_with_codecs`), the EGFX
 /// handler (`rdp::egfx`) and the codec error policy share ONE source. The
-/// choice in force is the host's Graphics setting, except that task 8 passes
-/// Automatic for an H.264 value when no decoder is ready: upstream's own
-/// fallback (`GraphicsPipelineClient::start` drops the sets that promise
-/// H.264) would leave V8 alone, which is worse than Automatic.
+/// choice in force is the host's Graphics setting, except that
+/// `rdp::h264::connection::graphics_in_force` passes Automatic for an H.264
+/// value when no decoder is ready: upstream's own fallback
+/// (`GraphicsPipelineClient::start` drops the sets that promise H.264) would
+/// leave V8 alone, which is worse than Automatic.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CodecPolicy {
     choice: GraphicsChoice,
@@ -77,6 +79,11 @@ impl CodecPolicy {
         Self {
             choice: choice_in_force,
         }
+    }
+
+    /// The choice in force this advertisement was built from.
+    pub fn choice(self) -> GraphicsChoice {
+        self.choice
     }
 
     /// Capability sets advertised on the EGFX channel (RDPGFX_CAPS_ADVANCE),
@@ -510,13 +517,27 @@ pub struct CodecErrorPolicy {
     state: std::sync::Mutex<PolicyState>,
 }
 
-/// Observed on this connection, not a list of advertised capabilities.
-/// Empty lists mean unknown; some decoded callbacks do not retain wire encoding.
+/// The session's graphics details. `channels` and `codecs` are observed on
+/// this connection, not a list of advertised capabilities; empty lists mean
+/// unknown, since some decoded callbacks do not retain wire encoding. The
+/// rest is what the connection decided at connect (spec
+/// rdp-terminal-graphics, requirements 4.3 and 4.7), so the setting can be
+/// checked against the codecs the server uses.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphicsObservation {
     pub channels: Vec<String>,
     pub codecs: Vec<String>,
+    /// The choice in force: the host's Graphics setting, or Automatic when
+    /// H.264 could not be offered. `None` before a connection decided it.
+    #[serde(default)]
+    pub choice: Option<GraphicsChoice>,
+    /// The H.264 decoder in use, for a host set to H.264.
+    #[serde(default)]
+    pub decoder: Option<String>,
+    /// Why a host set to H.264 is offered no H.264 on this connection.
+    #[serde(default)]
+    pub h264_not_offered: Option<String>,
 }
 
 /// The compositor only emits a rectangle for an effective visible copy. A
@@ -646,7 +667,10 @@ impl CodecErrorPolicy {
         Self {
             codecs,
             state: std::sync::Mutex::new(PolicyState {
-                observation: GraphicsObservation::default(),
+                observation: GraphicsObservation {
+                    choice: Some(codecs.choice()),
+                    ..GraphicsObservation::default()
+                },
                 paints: DesktopPaints::default(),
                 copy_damage: CopyDamage::None,
                 completed_paint: false,
@@ -657,6 +681,22 @@ impl CodecErrorPolicy {
                 consecutive_failures: 0,
             }),
         }
+    }
+
+    /// The session details name the H.264 decoder in use, or why a host set
+    /// to H.264 is offered none (requirement 4.3).
+    pub fn with_h264(self, details: Option<&H264Details>) -> Self {
+        {
+            let mut state = self.state.lock().unwrap();
+            match details {
+                Some(H264Details::Decoder(name)) => state.observation.decoder = Some(name.clone()),
+                Some(H264Details::NotOffered(reason)) => {
+                    state.observation.h264_not_offered = Some(reason.to_string());
+                }
+                None => {}
+            }
+        }
+        self
     }
 
     /// What this connection advertises.
@@ -687,15 +727,39 @@ impl CodecErrorPolicy {
     }
 
     /// Terminal error for an unsupported observed codec: names the codec,
-    /// says why it cannot be decoded, and what to change before connecting
-    /// again (design "Error Handling": actionable, not a raw protocol code).
-    fn unsupported_codec_error(observed: &ObservedCodec) -> String {
+    /// says why it is refused, and what to change before connecting again
+    /// (design "Error Handling": actionable, not a raw protocol code). H.264
+    /// is decoded only when the connection offered it (requirement 4.6).
+    fn unsupported_codec_error(&self, observed: &ObservedCodec) -> String {
         match observed {
-            ObservedCodec::Avc(variant) => format!(
-                "Unsupported graphics codec {variant} (H.264/AVC) arrived on the graphics \
-                 pipeline; Drift does not decode H.264. Disable AVC/H.264 in the server's \
-                 graphics settings and connect again."
-            ),
+            ObservedCodec::Avc(variant) => {
+                let not_offered = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .observation
+                    .h264_not_offered
+                    .clone();
+                match not_offered {
+                    Some(reason) => format!(
+                        "H.264 graphics ({variant}) arrived although this connection did not \
+                         offer H.264: {reason}. Check the server's graphics settings and \
+                         connect again."
+                    ),
+                    None => {
+                        let setting = match variant {
+                            AvcVariant::Avc420 => "H.264 AVC420",
+                            AvcVariant::Avc444 | AvcVariant::Avc444v2 => "H.264 AVC444",
+                        };
+                        format!(
+                            "H.264 graphics ({variant}) arrived although this host's Graphics \
+                             setting did not offer {variant}. Set the host's Graphics to \
+                             {setting}, or check the server's graphics settings, and connect \
+                             again."
+                        )
+                    }
+                }
+            }
             other => format!(
                 "Unsupported graphics codec {other} arrived on the graphics pipeline; the \
                  advertised set is ClearCodec, Planar, Uncompressed, RemoteFX or RFX \
@@ -732,19 +796,19 @@ impl CodecErrorPolicy {
     /// pixels (Req 9.6, requirement 4.6).
     pub fn note_bitmap_delivered(&self, codec: Codec1Type) {
         self.note_graphics_channel("egfx");
+        let observed = ObservedCodec::from_wire_codec1(codec);
         // Uncompressed is ambiguous: upstream uses it for decoded progressive
         // tiles too. Only the wire-to-surface2 callback identifies progressive.
-        match codec {
-            Codec1Type::ClearCodec => self.note_observed_codec("clearcodec"),
-            Codec1Type::Planar => self.note_observed_codec("planar"),
-            Codec1Type::RemoteFx => self.note_observed_codec("remotefx"),
-            _ => {}
+        // AVC variants are named so the setting can be checked against what
+        // the server sends (requirement 4.7).
+        match observed {
+            ObservedCodec::Supported(SupportedCodec::Uncompressed) | ObservedCodec::Other(_) => {}
+            named => self.note_observed_codec(&named.to_string()),
         }
-        let observed = ObservedCodec::from_wire_codec1(codec);
         if self.codecs.accepts(observed) {
             self.state.lock().unwrap().delivered_bitmaps_since_sample += 1;
         } else {
-            self.set_terminal(Self::unsupported_codec_error(&observed));
+            self.set_terminal(self.unsupported_codec_error(&observed));
         }
     }
 
@@ -756,14 +820,15 @@ impl CodecErrorPolicy {
     /// stay non-terminal (no false session kills on benign oddities such
     /// as a server-side QoE acknowledge).
     ///
-    /// An advertised AVC444 lands here only when the decoder returns no YUV
-    /// planes; the choice in force must then not be AVC444 (task 8), so the
-    /// same rule as for delivered bitmaps applies.
+    /// An advertised AVC444 never lands here: the choice in force is AVC444
+    /// only with a decoder that returns YUV planes
+    /// (`rdp::h264::connection::graphics_in_force`), so the same rule as for
+    /// delivered bitmaps applies.
     pub fn note_unhandled_pdu(&self, pdu: &ironrdp_egfx::pdu::GfxPdu) {
         if let ironrdp_egfx::pdu::GfxPdu::WireToSurface1(wire) = pdu {
             let observed = ObservedCodec::from_wire_codec1(wire.codec_id);
             if !self.codecs.accepts(observed) {
-                self.set_terminal(Self::unsupported_codec_error(&observed));
+                self.set_terminal(self.unsupported_codec_error(&observed));
             }
         }
     }
@@ -1353,7 +1418,7 @@ mod tests {
     // and RFX Progressive stay selectable with AVC off).
     #[test]
     fn egfx_caps_advertise_and_confirm_without_avc_through_upstream_client() {
-        // AVC-free constructor (Req 9.5): no H.264 decoder exists in this build.
+        // Automatic hands no decoder to the graphics pipeline.
         let mut client =
             GraphicsPipelineClient::new(Box::new(PolicyCapsHandler(CodecPolicy::default())), None);
 
@@ -1514,31 +1579,36 @@ mod tests {
         );
     }
 
-    // Req 9.5 pin: the locked build graph carries no H.264 encoder crate.
-    // The advertisement-level AVC absence is proven above; this pins the
-    // dependency graph itself (deterministic: Cargo.lock is committed).
+    // Spec rdp-terminal-graphics requirement 5.1: OpenH264 is loaded at run
+    // time and never compiled into 1-1. The locked graph (Cargo.lock is
+    // committed and lists only activated dependencies) has the bindings with
+    // `libloading` and without the C build `source` brings (`cc`, `nasm-rs`),
+    // and no H.264 encoder crate.
     #[test]
-    fn build_carries_no_h264_encoder_dependency() {
+    fn openh264_is_loaded_at_run_time_and_never_compiled_in() {
         let lock_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
         let lock = std::fs::read_to_string(&lock_path)
             .unwrap_or_else(|e| panic!("read {}: {e}", lock_path.display()));
+        let package = |name: &str| {
+            lock.split("[[package]]")
+                .find(|entry| entry.contains(&format!("name = \"{name}\"\n")))
+                .unwrap_or_else(|| panic!("{name} is locked"))
+                .to_owned()
+        };
 
-        for banned in [
-            "openh264",
-            "openh264-sys",
-            "openh264-bundled",
-            "x264",
-            "x264-sys",
-        ] {
+        let sys = package("openh264-sys2");
+        assert!(sys.contains("version = \"0.9.10\""), "{sys}");
+        assert!(sys.contains("\"libloading"), "loaded at run time: {sys}");
+        for compiler in ["\"cc", "\"nasm-rs", "\"walkdir"] {
+            assert!(!sys.contains(compiler), "OpenH264 is not compiled: {sys}");
+        }
+        assert!(package("openh264").contains("version = \"0.9.10\""));
+        for banned in ["nasm-rs", "openh264-bundled", "x264", "x264-sys"] {
             assert!(
                 !lock.contains(&format!("name = \"{banned}\"")),
-                "H.264 encoder dependency '{banned}' must never enter the locked build (Req 9.5)"
+                "'{banned}' must never enter the locked build"
             );
         }
-        assert!(
-            lock.contains("name = \"ironrdp-egfx\""),
-            "the pinned EGFX crate must stay in the locked build"
-        );
     }
 
     // ------------------------------------------------------------------
@@ -1669,6 +1739,122 @@ mod tests {
                 "{choice:?}"
             );
             assert_eq!(policy.observation().codecs, ["remotefx"], "{choice:?}");
+        }
+    }
+
+    // Requirement 4.7: accepted AVC arrivals are named in the observation,
+    // so the setting can be checked against what the server sends.
+    #[test]
+    fn accepted_avc_arrivals_are_named() {
+        let policy = CodecErrorPolicy::for_codecs(CodecPolicy::new(GraphicsChoice::Avc444));
+        for codec in [
+            Codec1Type::Avc420,
+            Codec1Type::Avc444,
+            Codec1Type::Avc444v2,
+            Codec1Type::Avc444,
+        ] {
+            policy.note_bitmap_delivered(codec);
+        }
+        assert_eq!(policy.terminal_error(), None);
+        assert_eq!(
+            policy.observation().codecs,
+            ["avc420", "avc444", "avc444v2"]
+        );
+    }
+
+    // Requirements 4.3 and 4.7: the details carry the choice in force and,
+    // for a host set to H.264, the decoder in use or why H.264 is not offered.
+    #[test]
+    fn the_details_name_the_choice_in_force_and_the_decoder() {
+        use crate::rdp::h264::connection::NotOffered;
+        let observation = |choice, details: Option<H264Details>| {
+            CodecErrorPolicy::for_codecs(CodecPolicy::new(choice))
+                .with_h264(details.as_ref())
+                .observation()
+        };
+        assert_eq!(
+            observation(GraphicsChoice::Automatic, None),
+            GraphicsObservation {
+                choice: Some(GraphicsChoice::Automatic),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            observation(
+                GraphicsChoice::Avc444,
+                Some(H264Details::Decoder("Cisco OpenH264 2.7.0".into()))
+            ),
+            GraphicsObservation {
+                choice: Some(GraphicsChoice::Avc444),
+                decoder: Some("Cisco OpenH264 2.7.0".into()),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            observation(
+                GraphicsChoice::Automatic,
+                Some(H264Details::NotOffered(NotOffered::NotInstalled))
+            ),
+            GraphicsObservation {
+                choice: Some(GraphicsChoice::Automatic),
+                h264_not_offered: Some("decoder not installed — download it in Settings".into()),
+                ..Default::default()
+            }
+        );
+        // The UI reads camelCase; details absent before this change still read.
+        let json = serde_json::to_value(observation(
+            GraphicsChoice::Automatic,
+            Some(H264Details::NotOffered(NotOffered::Mismatch)),
+        ))
+        .unwrap();
+        assert_eq!(json["choice"], "automatic");
+        assert!(
+            json["h264NotOffered"]
+                .as_str()
+                .unwrap()
+                .contains("does not match")
+        );
+        let old: GraphicsObservation =
+            serde_json::from_value(serde_json::json!({"channels": [], "codecs": []})).unwrap();
+        assert_eq!(old, GraphicsObservation::default());
+    }
+
+    // Requirement 4.6: an H.264 arrival the connection did not offer says
+    // whether the host's setting or the missing decoder kept H.264 off.
+    #[test]
+    fn an_unoffered_h264_arrival_says_what_kept_it_off() {
+        use crate::rdp::h264::connection::NotOffered;
+        let arrival = |choice, details: Option<H264Details>, codec| {
+            let policy =
+                CodecErrorPolicy::for_codecs(CodecPolicy::new(choice)).with_h264(details.as_ref());
+            policy.note_unhandled_pdu(&GfxPdu::WireToSurface1(avc_wire_pdu(codec)));
+            policy.terminal_error().expect("terminal")
+        };
+
+        let setting = arrival(GraphicsChoice::Automatic, None, Codec1Type::Avc444);
+        assert!(
+            setting.contains("Graphics setting did not offer avc444")
+                && setting.contains("Set the host's Graphics to H.264 AVC444")
+                && setting.contains("connect again"),
+            "{setting}"
+        );
+        let only_420 = arrival(GraphicsChoice::Avc420, None, Codec1Type::Avc444v2);
+        assert!(only_420.contains("H.264 AVC444"), "{only_420}");
+        let avc420 = arrival(GraphicsChoice::RemoteFx, None, Codec1Type::Avc420);
+        assert!(avc420.contains("H.264 AVC420"), "{avc420}");
+
+        let decoder = arrival(
+            GraphicsChoice::Automatic,
+            Some(H264Details::NotOffered(NotOffered::NotInstalled)),
+            Codec1Type::Avc420,
+        );
+        assert!(
+            decoder.contains("this connection did not offer H.264: decoder not installed")
+                && decoder.contains("connect again"),
+            "{decoder}"
+        );
+        for message in [setting, decoder] {
+            assert!(!message.contains("does not decode"), "{message}");
         }
     }
 

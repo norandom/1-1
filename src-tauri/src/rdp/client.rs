@@ -8,6 +8,9 @@ use ironrdp_tokio::TokioFramed;
 use ironrdp_tokio::reqwest::ReqwestNetworkClient;
 
 use crate::rdp::clipboard::SessionClipboardBackend;
+use crate::rdp::h264::connection::{
+    FindDecoder, GraphicsInForce, H264Details, NotOffered, graphics_in_force,
+};
 use crate::rdp::network_metrics::{MeasuredStream, NetworkCounters};
 use crate::rdp::peer_identity::{self, ConnectionTarget};
 use crate::store::connections::ConnectionConfig;
@@ -378,7 +381,12 @@ pub async fn attempt_rdp_connection(
     width: u32,
     height: u32,
 ) -> ConnectionOutcome {
-    attempt_rdp_connection_with_share(config, password, width, height, Vec::new()).await
+    // No decoder: a host set to H.264 connects as Automatic (the probes'
+    // hosts are Automatic).
+    attempt_rdp_connection_with_share(config, password, width, height, Vec::new(), &|| {
+        Err(NotOffered::NotInstalled)
+    })
+    .await
 }
 
 /// What the user reads when X.224 negotiation fails. A server that refuses
@@ -477,13 +485,16 @@ async fn finish_legacy_connection(
 }
 
 /// [`attempt_rdp_connection`], offering each folder in `share` as a drive when
-/// the server and folder still match it (rdp-folder-sharing task 5.2).
+/// the server and folder still match it (rdp-folder-sharing task 5.2), and
+/// asking `find_decoder` for an H.264 decoder when the host is set to H.264
+/// (rdp-terminal-graphics task 8).
 pub(crate) async fn attempt_rdp_connection_with_share(
     config: &ConnectionConfig,
     password: Option<&str>,
     width: u32,
     height: u32,
     share: Vec<crate::store::share_grants::ShareGrant>,
+    find_decoder: &FindDecoder,
 ) -> ConnectionOutcome {
     let password = password.unwrap_or_default();
 
@@ -513,10 +524,24 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     }
 
     // The graphics choice in force for this connection (spec
-    // rdp-terminal-graphics): the host's Graphics setting. Task 8 passes
-    // Automatic here for an H.264 value when no decoder is ready. The
-    // connector config and the graphics pipeline both take it from `codecs`.
-    let codecs = crate::rdp::codec_policy::CodecPolicy::new(config.host_profile.graphics);
+    // rdp-terminal-graphics): the host's Graphics setting, or Automatic for
+    // an H.264 value when no decoder is ready, which never fails the
+    // connection (requirement 4.3). The connector config and the graphics
+    // pipeline both take it from `codecs`; the decoder goes to the pipeline.
+    let GraphicsInForce {
+        codecs,
+        decoder,
+        h264,
+    } = graphics_in_force(config.host_profile.graphics, find_decoder);
+    match &h264 {
+        Some(H264Details::Decoder(name)) => {
+            log::info!("H.264 decoder for this connection: {name}");
+        }
+        Some(H264Details::NotOffered(reason)) => {
+            log::warn!("H.264 not offered for this connection: {reason}");
+        }
+        None => {}
+    }
     log::info!("Advertising {codecs}");
 
     // Step 2: Create ClientConnector and begin negotiation
@@ -534,15 +559,17 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     // unsupported-codec arrivals and decoded deliveries into it, and the
     // returned handle carries it to the session loop, which samples the
     // upstream decode-failure counter.
-    let codec_policy = std::sync::Arc::new(crate::rdp::codec_policy::CodecErrorPolicy::for_codecs(
-        codecs,
-    ));
+    // The session details carry the decoder in use or why H.264 is not
+    // offered.
+    let codec_policy = std::sync::Arc::new(
+        crate::rdp::codec_policy::CodecErrorPolicy::for_codecs(codecs).with_h264(h264.as_ref()),
+    );
     // Task 9.2 (Req 9.2/9.4): register the graphics pipeline DVC on the
-    // DRDYNVC static channel — the EGFX adapter (no H.264 decoder). Without
-    // this, a real server's EGFX channel creation meets an unregistered
-    // processor even though 9.1 advertises
+    // DRDYNVC static channel — the EGFX adapter, with the connection's H.264
+    // decoder if any. Without this, a real server's EGFX channel creation
+    // meets an unregistered processor even though 9.1 advertises
     // `support_dyn_vc_gfx_protocol`.
-    crate::rdp::egfx::attach_to_connector(&mut connector, &codec_policy);
+    crate::rdp::egfx::attach_to_connector(&mut connector, &codec_policy, decoder);
 
     let network_counters = std::sync::Arc::new(NetworkCounters::default());
     if config.host_profile.security == crate::store::connections::SecurityLayer::Legacy {

@@ -1,11 +1,12 @@
 //! Task 9.2 (Req 4.1, 4.2, 9.2, 9.4): EGFX adapter.
 //!
 //! Registers the upstream [`GraphicsPipelineClient`] on the DRDYNVC dynamic
-//! virtual channel â€” with NO H.264 decoder (`GraphicsPipelineClient::new(
-//! handler, None)`, Req 9.1/9.5 invariant) â€” so a real server's EGFX channel
-//! creation resolves to a registered processor (the task 9.1 review
-//! checkpoint: 9.1 advertises `support_dyn_vc_gfx_protocol` but nothing was
-//! listening on the DVC).
+//! virtual channel so a real server's EGFX channel creation resolves to a
+//! registered processor (the task 9.1 review checkpoint: 9.1 advertises
+//! `support_dyn_vc_gfx_protocol` but nothing was listening on the DVC). The
+//! pipeline gets an H.264 decoder only when the connection's choice in force
+//! is H.264 (spec rdp-terminal-graphics task 8,
+//! `rdp::h264::connection::graphics_in_force`); otherwise `None`.
 //!
 //! Pixel adaptation deliberately does NOT happen in a hand-rolled drain: the
 //! pinned `ironrdp-session` 0.13 `ActiveStage::process` itself drains the
@@ -33,9 +34,10 @@ use ironrdp_dvc::DrdynvcClient;
 use ironrdp_egfx::client::{
     BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler, Surface,
 };
+use ironrdp_egfx::decode::H264Decoder;
 use ironrdp_egfx::pdu::{CapabilitySet, GfxPdu};
 
-use crate::rdp::codec_policy::CodecErrorPolicy;
+use crate::rdp::codec_policy::{AvcVariant, CodecErrorPolicy};
 
 /// Per-session EGFX handler (design "EGFX Session Handler": one instance per
 /// SessionActor, created at connection time).
@@ -51,8 +53,8 @@ use crate::rdp::codec_policy::CodecErrorPolicy;
 /// upstream compositor drain inside `ActiveStage::process` â€” so this type
 /// intentionally carries no framebuffer state.
 ///
-/// It does not construct or reference an H.264 decoder; the decoder goes to
-/// `GraphicsPipelineClient::new` (task 8).
+/// It does not construct or reference an H.264 decoder; the connection's
+/// decoder goes to `GraphicsPipelineClient::new` (task 8).
 pub struct DriftGfxHandler {
     policy: Arc<CodecErrorPolicy>,
 }
@@ -166,6 +168,20 @@ impl GraphicsPipelineHandler for DriftGfxHandler {
     }
 }
 
+/// The graphics pipeline of one connection: the handler reports into
+/// `policy`, and `decoder` is the connection's H.264 decoder, present only
+/// when the choice in force advertises H.264 (task 8).
+fn graphics_pipeline(
+    policy: &Arc<CodecErrorPolicy>,
+    decoder: Option<Box<dyn H264Decoder>>,
+) -> GraphicsPipelineClient {
+    debug_assert!(
+        decoder.is_none() || policy.codecs().advertises_avc(AvcVariant::Avc420),
+        "a decoder goes only to a connection that offers H.264"
+    );
+    GraphicsPipelineClient::new(Box::new(DriftGfxHandler::new(Arc::clone(policy))), decoder)
+}
+
 /// Build the shared DRDYNVC carrying graphics and display-control channels.
 /// (the design's `DrdynvcClient::with_dynamic_channel` attach shape).
 ///
@@ -173,14 +189,13 @@ impl GraphicsPipelineHandler for DriftGfxHandler {
 /// policy asks for it: for RemoteFX without the graphics pipeline
 /// (requirement 4.4) a server that opened the channel anyway would meet
 /// upstream's own V8 fallback advertisement instead of no pipeline.
-fn drdynvc_with_display_channels(policy: &Arc<CodecErrorPolicy>) -> DrdynvcClient {
+fn drdynvc_with_display_channels(
+    policy: &Arc<CodecErrorPolicy>,
+    decoder: Option<Box<dyn H264Decoder>>,
+) -> DrdynvcClient {
     let mut drdynvc = DrdynvcClient::new();
     if policy.codecs().support_dyn_vc_gfx_protocol() {
-        drdynvc = drdynvc.with_dynamic_channel(GraphicsPipelineClient::new(
-            Box::new(DriftGfxHandler::new(Arc::clone(policy))),
-            // None: no H.264 decoder yet; task 8 hands one over.
-            None,
-        ));
+        drdynvc = drdynvc.with_dynamic_channel(graphics_pipeline(policy, decoder));
     }
     drdynvc.with_dynamic_channel(ironrdp_displaycontrol::client::DisplayControlClient::new(
         |_| Ok(Vec::new()),
@@ -196,12 +211,14 @@ fn drdynvc_with_display_channels(policy: &Arc<CodecErrorPolicy>) -> DrdynvcClien
 /// `ActiveStage::process` routes EGFX traffic to the graphics pipeline and
 /// drains its compositor into the session image. `policy` is the session's
 /// shared codec-error policy (task 9.3): the handler constructed here
-/// reports into it, the session loop reads it.
+/// reports into it, the session loop reads it. `decoder` is the
+/// connection's H.264 decoder, if its choice in force is H.264.
 pub fn attach_to_connector(
     connector: &mut ironrdp_connector::ClientConnector,
     policy: &Arc<CodecErrorPolicy>,
+    decoder: Option<Box<dyn H264Decoder>>,
 ) {
-    connector.attach_static_channel(drdynvc_with_display_channels(policy));
+    connector.attach_static_channel(drdynvc_with_display_channels(policy, decoder));
 }
 
 /// Actor-test seam twin of [`attach_to_connector`] (task 9.2): bind the same
@@ -216,7 +233,18 @@ pub(crate) fn attach_to_stage_channels(
     drdynvc_channel_id: u16,
     policy: &Arc<CodecErrorPolicy>,
 ) {
-    let existing = static_channels.insert(drdynvc_with_display_channels(policy));
+    attach_to_stage_channels_with_decoder(static_channels, drdynvc_channel_id, policy, None);
+}
+
+/// [`attach_to_stage_channels`] with an H.264 decoder in the pipeline.
+#[cfg(test)]
+pub(crate) fn attach_to_stage_channels_with_decoder(
+    static_channels: &mut ironrdp_svc::StaticChannelSet,
+    drdynvc_channel_id: u16,
+    policy: &Arc<CodecErrorPolicy>,
+    decoder: Option<Box<dyn H264Decoder>>,
+) {
+    let existing = static_channels.insert(drdynvc_with_display_channels(policy, decoder));
     debug_assert!(
         existing.is_none(),
         "task 9.2: the EGFX wiring attaches the DRDYNVC channel exactly once"
@@ -518,6 +546,20 @@ mod tests {
         image: &mut DecodedImage,
         compressor: &mut Compressor,
     ) {
+        let confirm = ironrdp_egfx::pdu::CapabilitySet::V10_7 {
+            flags: ironrdp_egfx::pdu::CapabilitiesV107Flags::AVC_DISABLED
+                | ironrdp_egfx::pdu::CapabilitiesV107Flags::SMALL_CACHE,
+        };
+        open_graphics_channel_confirming(stage, image, compressor, &confirm);
+    }
+
+    /// [`open_graphics_channel`] with the server confirming `confirm`.
+    fn open_graphics_channel_confirming(
+        stage: &mut ActiveStage,
+        image: &mut DecodedImage,
+        compressor: &mut Compressor,
+        confirm: &ironrdp_egfx::pdu::CapabilitySet,
+    ) {
         let create = DrdynvcServerPdu::Create(CreateRequestPdu::new(
             GFX_DVC_CHANNEL_ID,
             CHANNEL_NAME.to_owned(),
@@ -530,16 +572,12 @@ mod tests {
             "channel creation must produce a response frame (create response + caps advertise)"
         );
 
-        let confirm = ironrdp_egfx::pdu::CapabilitySet::V10_7 {
-            flags: ironrdp_egfx::pdu::CapabilitiesV107Flags::AVC_DISABLED
-                | ironrdp_egfx::pdu::CapabilitiesV107Flags::SMALL_CACHE,
-        };
         feed(
             stage,
             image,
             &gfx_data(
                 &GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu(RawCapabilitySet::from(
-                    &confirm,
+                    confirm,
                 ))),
                 compressor,
             ),
@@ -698,7 +736,7 @@ mod tests {
                 .is_none(),
             "pre-attach control: no DRDYNVC channel on the connector"
         );
-        super::attach_to_connector(&mut connector, &Arc::new(CodecErrorPolicy::new()));
+        super::attach_to_connector(&mut connector, &Arc::new(CodecErrorPolicy::new()), None);
         assert!(
             connector
                 .static_channels
@@ -960,6 +998,246 @@ mod tests {
         );
     }
 
+    // ------------------------------------------------------------------
+    // Spec rdp-terminal-graphics task 8: the connection's H.264 decoder
+    // ------------------------------------------------------------------
+
+    use crate::rdp::h264::connection::{
+        GraphicsInForce, NotOffered, ReadyDecoder, graphics_in_force,
+    };
+    use crate::store::connections::GraphicsChoice;
+    use ironrdp_egfx::decode::{
+        DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame,
+    };
+
+    /// Stands in for Cisco's decoder on the RGBA path: every picture is
+    /// `expected_rgba(W, H)`.
+    struct PictureDecoder;
+
+    impl H264Decoder for PictureDecoder {
+        fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
+            Ok(DecodedFrame::new(
+                expected_rgba(W, H),
+                u32::from(W),
+                u32::from(H),
+            ))
+        }
+    }
+
+    /// Stands in for Cisco's decoder on the planes path AVC444 needs: every
+    /// picture is a flat gray (Y 180, no chroma).
+    struct GrayPlanesDecoder;
+
+    impl H264Decoder for GrayPlanesDecoder {
+        fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
+            Err(DecoderError::msg("planes only"))
+        }
+
+        fn decode_yuv420(&mut self, _data: &[u8]) -> DecoderResult<Yuv420Frame> {
+            let (w, h) = (usize::from(W), usize::from(H));
+            Yuv420Frame::new(
+                W,
+                H,
+                vec![180; w * h],
+                w,
+                vec![128; w * h / 4],
+                vec![128; w * h / 4],
+                w / 2,
+            )
+        }
+
+        fn supports_yuv420(&self) -> bool {
+            true
+        }
+    }
+
+    fn ready(decoder: impl H264Decoder + 'static) -> Result<ReadyDecoder, NotOffered> {
+        Ok(ReadyDecoder {
+            name: "Test decoder".into(),
+            decoder: Box::new(decoder),
+        })
+    }
+
+    fn policy_of(in_force: &GraphicsInForce) -> Arc<CodecErrorPolicy> {
+        Arc::new(CodecErrorPolicy::for_codecs(in_force.codecs).with_h264(in_force.h264.as_ref()))
+    }
+
+    /// The wired stage of a connection whose graphics are `in_force`, as
+    /// `attempt_rdp_connection_with_share` builds it.
+    fn stage_in_force(
+        in_force: GraphicsInForce,
+    ) -> (ActiveStage, DecodedImage, Arc<CodecErrorPolicy>) {
+        let policy = policy_of(&in_force);
+        let mut connection_result = crate::rdp::baseline::synthetic_connection_result(W, H);
+        super::attach_to_stage_channels_with_decoder(
+            &mut connection_result.static_channels,
+            DRDYNVC_CHANNEL_ID,
+            &policy,
+            in_force.decoder,
+        );
+        let stage = crate::rdp::client::active_stage_from_connection_result(connection_result);
+        (
+            stage,
+            DecodedImage::new(SessionPixelFormat::RgbA32, W, H),
+            policy,
+        )
+    }
+
+    /// What the pipeline of `in_force` advertises when its channel opens.
+    fn advertised(in_force: GraphicsInForce) -> Vec<ironrdp_egfx::pdu::CapabilitySet> {
+        use ironrdp_core::ReadCursor;
+        use ironrdp_dvc::DvcProcessor;
+        let policy = policy_of(&in_force);
+        let mut pipeline = super::graphics_pipeline(&policy, in_force.decoder);
+        let mut sets = Vec::new();
+        for message in pipeline.start(GFX_DVC_CHANNEL_ID).expect("start") {
+            let mut buf = WriteBuf::new();
+            encode_buf(message.as_ref(), &mut buf).expect("advertise encodes");
+            let mut cursor = ReadCursor::new(buf.filled());
+            if let GfxPdu::CapabilitiesAdvertise(advertise) =
+                ironrdp_pdu::decode_cursor::<GfxPdu>(&mut cursor).expect("advertise decodes")
+            {
+                sets.extend(advertise.0.iter().filter_map(|raw| raw.parsed().unwrap()));
+            }
+        }
+        sets
+    }
+
+    // Requirement 4.3: with a ready decoder the pipeline advertises the H.264
+    // sets of the host's value; without one, exactly Automatic's sets (not
+    // upstream's V8-only fallback).
+    #[test]
+    fn a_ready_decoder_advertises_h264_and_a_missing_one_advertises_automatic() {
+        let avc444 = advertised(graphics_in_force(GraphicsChoice::Avc444, || {
+            ready(GrayPlanesDecoder)
+        }));
+        assert_eq!(avc444, CodecPolicy::new(GraphicsChoice::Avc444).egfx_caps());
+        assert!(
+            avc444.contains(&ironrdp_egfx::pdu::CapabilitySet::V10_7 {
+                flags: ironrdp_egfx::pdu::CapabilitiesV107Flags::SMALL_CACHE,
+            }),
+            "10.7 without AVC_DISABLED offers AVC444: {avc444:?}"
+        );
+
+        let avc420 = advertised(graphics_in_force(GraphicsChoice::Avc420, || {
+            ready(PictureDecoder)
+        }));
+        assert_eq!(avc420, CodecPolicy::new(GraphicsChoice::Avc420).egfx_caps());
+
+        for reason in [
+            NotOffered::NotInstalled,
+            NotOffered::Mismatch,
+            NotOffered::Unavailable,
+            NotOffered::LoadFailed("no".into()),
+        ] {
+            for host in [GraphicsChoice::Avc420, GraphicsChoice::Avc444] {
+                let reason = reason.clone();
+                assert_eq!(
+                    advertised(graphics_in_force(host, || Err(reason))),
+                    CodecPolicy::new(GraphicsChoice::Automatic).egfx_caps(),
+                    "{host:?}"
+                );
+            }
+        }
+    }
+
+    // Requirements 4.7 and 5.1: AVC420 frames decoded by the connection's
+    // decoder reach the session image, and the details name the codec and
+    // the decoder.
+    #[test]
+    fn avc420_frames_decoded_by_the_connections_decoder_reach_the_image() {
+        let (mut stage, mut image, policy) =
+            stage_in_force(graphics_in_force(GraphicsChoice::Avc420, || {
+                ready(PictureDecoder)
+            }));
+        let mut compressor = Compressor::new();
+        open_graphics_channel_confirming(
+            &mut stage,
+            &mut image,
+            &mut compressor,
+            &ironrdp_egfx::pdu::CapabilitySet::V8_1 {
+                flags: ironrdp_egfx::pdu::CapabilitiesV81Flags::AVC420_ENABLED
+                    | ironrdp_egfx::pdu::CapabilitiesV81Flags::SMALL_CACHE,
+            },
+        );
+
+        let stream = ironrdp_egfx::pdu::encode_avc420_bitmap_stream(
+            &[ironrdp_egfx::pdu::Avc420Region::full_frame(W, H, 22)],
+            &[0, 0, 0, 1, 0x65],
+        );
+        let regions = feed_frame(
+            &mut stage,
+            &mut image,
+            &mut compressor,
+            1,
+            wire_pdu(Codec1Type::Avc420, stream),
+        );
+
+        assert_eq!(policy.terminal_error(), None);
+        assert_eq!(dropped_updates(&mut stage), 0, "the picture decodes");
+        assert!(!regions.is_empty(), "the frame reaches the session output");
+        assert_eq!(image.data(), expected_rgba(W, H).as_slice());
+        let observation = policy.observation();
+        assert_eq!(observation.codecs, ["avc420"]);
+        assert_eq!(observation.choice, Some(GraphicsChoice::Avc420));
+        assert_eq!(observation.decoder.as_deref(), Some("Test decoder"));
+        assert_eq!(observation.h264_not_offered, None);
+    }
+
+    // AVC444 needs a decoder returning planes: its frames reach the image too.
+    #[test]
+    fn avc444_frames_decoded_from_planes_reach_the_image() {
+        use ironrdp_egfx::pdu::{Avc420BitmapStream, Avc444BitmapStream, Encoding};
+        let (mut stage, mut image, policy) =
+            stage_in_force(graphics_in_force(GraphicsChoice::Avc444, || {
+                ready(GrayPlanesDecoder)
+            }));
+        let mut compressor = Compressor::new();
+        open_graphics_channel_confirming(
+            &mut stage,
+            &mut image,
+            &mut compressor,
+            &ironrdp_egfx::pdu::CapabilitySet::V10_7 {
+                flags: ironrdp_egfx::pdu::CapabilitiesV107Flags::SMALL_CACHE,
+            },
+        );
+
+        let main_view = Avc444BitmapStream {
+            encoding: Encoding::LUMA,
+            stream1: Avc420BitmapStream {
+                rectangles: vec![full_rect(W, H)],
+                quant_qual_vals: vec![ironrdp_egfx::pdu::QuantQuality {
+                    quantization_parameter: 22,
+                    progressive: false,
+                    quality: 100,
+                }],
+                data: &[0, 0, 0, 1, 0x65],
+            },
+            stream2: None,
+        };
+        let regions = feed_frame(
+            &mut stage,
+            &mut image,
+            &mut compressor,
+            1,
+            wire_pdu(Codec1Type::Avc444, encode_vec(&main_view).unwrap()),
+        );
+
+        assert_eq!(policy.terminal_error(), None);
+        assert_eq!(dropped_updates(&mut stage), 0, "the views decode");
+        assert!(!regions.is_empty(), "the frame reaches the session output");
+        assert_eq!(policy.observation().codecs, ["avc444"]);
+        let (pixels, _) = image.data().as_chunks::<4>();
+        assert!(
+            pixels.iter().all(|p| p[0] == p[1]
+                && p[1] == p[2]
+                && p[3] == 255
+                && (179..=181).contains(&p[0])),
+            "the gray picture: {:?}",
+            pixels[0]
+        );
+    }
+
     #[test]
     fn graphics_observation_distinguishes_wire_progressive_from_decoded_uncompressed() {
         use ironrdp_egfx::client::GraphicsPipelineHandler;
@@ -999,8 +1277,11 @@ mod tests {
         );
         assert_eq!(
             CodecErrorPolicy::new().observation(),
-            Default::default(),
-            "new connection resets observations"
+            crate::rdp::codec_policy::GraphicsObservation {
+                choice: Some(crate::store::connections::GraphicsChoice::Automatic),
+                ..Default::default()
+            },
+            "new connection resets observations; only the choice in force is known"
         );
     }
 

@@ -4,6 +4,8 @@
  * rewired into the component with identical semantics.
  */
 
+import type { GraphicsObservation, HostProfile } from '../types';
+
 export function formatBandwidth(bps: number): string {
   if (bps < 1024) return `${Math.round(bps)} B/s`;
   if (bps < 1024 * 1024) return `${(bps / 1024).toFixed(1)} KiB/s`;
@@ -18,4 +20,23 @@ export function fpsLevel(fps: number): HudTrendLevel {
 
 export function latencyLevel(latency: number): HudTrendLevel {
   return latency < 50 ? 'good' : latency < 150 ? 'medium' : 'bad';
+}
+
+const GRAPHICS_IN_FORCE: Record<HostProfile['graphics'], string> = {
+  automatic: 'Automatic',
+  avc420: 'H.264 AVC420',
+  avc444: 'H.264 AVC444',
+  remotefx: 'RemoteFX',
+};
+
+/**
+ * The graphics choice in force and, for H.264, the decoder in use or why
+ * H.264 is not offered (spec rdp-terminal-graphics, requirements 4.3, 4.7).
+ */
+export function graphicsDetails(graphics?: GraphicsObservation): { setting: string | null; notOffered: string | null } {
+  const choice = graphics?.choice ? GRAPHICS_IN_FORCE[graphics.choice] : null;
+  return {
+    setting: choice && graphics?.decoder ? `${choice} · ${graphics.decoder}` : choice,
+    notOffered: graphics?.h264NotOffered ? `H.264 not offered: ${graphics.h264NotOffered}` : null,
+  };
 }

@@ -62,6 +62,23 @@ fn share_source(
     })
 }
 
+/// The H.264 decoder of each connection attempt (spec rdp-terminal-graphics
+/// task 8): Cisco's library, loaded only from the path its status has just
+/// verified against the pinned checksum. The session actor has no app
+/// handle, so it gets this closure, like the folder grants.
+fn h264_source(app: AppHandle) -> crate::rdp::h264::connection::DecoderSource {
+    use crate::rdp::h264::{cisco::CiscoOpenH264, connection};
+    use tauri::Manager as _;
+    Arc::new(move || {
+        let status = app
+            .try_state::<CiscoOpenH264>()
+            .map_or(crate::rdp::h264::cisco::Status::Unavailable, |cisco| {
+                cisco.status()
+            });
+        connection::cisco_decoder(status, connection::load_openh264)
+    })
+}
+
 /// The password a session dials with: one entered at connect, otherwise the
 /// keychain's, and only for a host that saves its password.
 fn session_password(
@@ -206,6 +223,7 @@ pub async fn connect(
             )
         });
     let registered_frame = native_frame.clone();
+    let h264 = h264_source(app.clone());
     let session_id = session_mgr
         .create_session(
             config,
@@ -215,6 +233,7 @@ pub async fn connect(
             auto_reconnect,
             native_frame,
             share_source(Arc::clone(&share_grants)),
+            h264,
         )
         .await?;
     // The layer may have failed while this session was being created, after
