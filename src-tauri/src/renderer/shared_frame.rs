@@ -1,7 +1,30 @@
+use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
+use std::time::{Duration, Instant};
+
+/// Times to the presented picture kept per connection: the latest this
+/// many, at most 256 KiB, about four and a half minutes at 60 presents a
+/// second. Older ones are dropped and only counted.
+pub const PRESENT_SAMPLES: usize = 16_384;
+
+/// The times from received data to the presented picture of one session on
+/// the native layer (spec rdp-h264-zero-copy, requirement 9.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PresentTimes {
+    /// The latest times, oldest first, at most [`PRESENT_SAMPLES`].
+    pub samples: Vec<Duration>,
+    /// Every present that had a time, including those no longer kept.
+    pub total: u64,
+}
+
+#[derive(Default)]
+struct PresentRing {
+    samples: VecDeque<Duration>,
+    total: u64,
+}
 
 /// A copy of the whole picture (tests and diagnostics).
 #[cfg(test)]
@@ -54,6 +77,8 @@ struct SharedFrameInner {
     damage: Option<Region>,
     /// The frame was replaced (first frame, resize, reactivation).
     full: bool,
+    /// When the data of the oldest damage not yet taken was received.
+    received: Option<Instant>,
 }
 
 /// A session's picture on the native path: written by the session actor,
@@ -69,6 +94,10 @@ pub struct SharedFrame {
     inner: Mutex<SharedFrameInner>,
     dirty: AtomicBool,
     version: AtomicU64,
+    /// Written by the render thread after a present, drained by the session
+    /// at the end of a connection. A lock of its own: it never waits on a
+    /// copy of the picture.
+    presents: Mutex<PresentRing>,
 }
 
 /// Guard for batched writes. Holds the mutex for the duration of multiple update_rect calls.
@@ -143,6 +172,15 @@ impl WriteGuard<'_> {
         true
     }
 
+    /// The data of the damage written so far under this guard was received
+    /// at `at`. The oldest time of damage not yet taken is kept; without
+    /// pending damage there is nothing to time and `at` is dropped.
+    pub fn note_received(&mut self, at: Instant) {
+        if self.inner.damage.is_some() {
+            self.inner.received = Some(self.inner.received.map_or(at, |kept| kept.min(at)));
+        }
+    }
+
     pub fn width(&self) -> u32 {
         self.inner.width
     }
@@ -162,9 +200,11 @@ impl SharedFrame {
                 write_buf: vec![0u8; size],
                 damage: None,
                 full: false,
+                received: None,
             }),
             dirty: AtomicBool::new(false),
             version: AtomicU64::new(0),
+            presents: Mutex::default(),
         })
     }
 
@@ -230,10 +270,40 @@ impl SharedFrame {
     /// rectangle; `None` when nothing changed. Holds the lock only to copy
     /// that rectangle.
     pub fn take_damage(&self) -> Option<Damage> {
+        self.take_damage_received().map(|(damage, _)| damage)
+    }
+
+    /// [`Self::take_damage`] with the time its oldest data was received,
+    /// `None` when the writer gave none. Taking ends that time.
+    pub fn take_damage_received(&self) -> Option<(Damage, Option<Instant>)> {
         let mut inner = self.inner.lock().unwrap();
+        let received = inner.received.take();
         let region = inner.damage.take()?;
         let full = std::mem::take(&mut inner.full);
-        Some(copy_region(&inner, region, full))
+        Some((copy_region(&inner, region, full), received))
+    }
+
+    /// The picture with damage received at `received` was presented now.
+    pub fn note_presented(&self, received: Instant) {
+        self.record_present(received.elapsed());
+    }
+
+    fn record_present(&self, time: Duration) {
+        let mut ring = self.presents.lock().expect("present times lock poisoned");
+        if ring.samples.len() == PRESENT_SAMPLES {
+            ring.samples.pop_front();
+        }
+        ring.samples.push_back(time);
+        ring.total += 1;
+    }
+
+    /// The times measured since the last call, which starts anew.
+    pub fn take_present_times(&self) -> PresentTimes {
+        let ring = std::mem::take(&mut *self.presents.lock().expect("present times lock poisoned"));
+        PresentTimes {
+            samples: ring.samples.into(),
+            total: ring.total,
+        }
     }
 
     /// The whole picture, for a reader that has nothing yet (a session
@@ -516,6 +586,93 @@ mod tests {
 
         assert_eq!(sf.version(), before, "not even marked dirty");
         assert!(sf.publish().is_none(), "no visible effect");
+    }
+
+    // Spec rdp-h264-zero-copy 9.1: the clock of the time to the presented
+    // picture starts with the oldest damage not yet taken.
+    #[test]
+    fn damage_carries_its_oldest_receipt_time_until_taken() {
+        let sf = SharedFrame::new(4, 2);
+        let early = Instant::now();
+        let late = early + Duration::from_millis(5);
+        let mut guard = sf.begin_write();
+        guard.update_rect(0, 0, 2, 1, &[1; 8], 8);
+        guard.note_received(late);
+        guard.update_rect(2, 0, 2, 1, &[2; 8], 8);
+        guard.note_received(early);
+        guard.note_received(late);
+        drop(guard);
+        sf.mark_dirty();
+
+        // A reader coming on screen leaves the pending damage and its time.
+        let _ = sf.take_full();
+        let (damage, received) = sf.take_damage_received().expect("damage");
+        assert_eq!((damage.x, damage.width), (0, 4));
+        assert_eq!(received, Some(early));
+
+        // Taken: later damage without a receipt time has none.
+        paint_rect(&sf, 0, 1, 3);
+        let (_, received) = sf.take_damage_received().expect("damage");
+        assert_eq!(received, None);
+    }
+
+    #[test]
+    fn a_receipt_time_without_damage_is_not_kept() {
+        let sf = SharedFrame::new(4, 2);
+        let mut guard = sf.begin_write();
+        guard.update_rect(0, 0, 0, 1, &[], 0);
+        guard.note_received(Instant::now());
+        drop(guard);
+        sf.mark_dirty();
+        assert_eq!(sf.take_damage_received(), None);
+
+        paint_rect(&sf, 0, 0, 1);
+        let (_, received) = sf.take_damage_received().expect("damage");
+        assert_eq!(received, None, "the earlier time did not linger");
+    }
+
+    #[test]
+    fn take_damage_drops_the_receipt_time_with_the_damage() {
+        let sf = SharedFrame::new(4, 2);
+        let mut guard = sf.begin_write();
+        guard.update_rect(0, 0, 2, 1, &[1; 8], 8);
+        guard.note_received(Instant::now());
+        drop(guard);
+        sf.mark_dirty();
+        assert!(sf.take_damage().is_some());
+
+        paint_rect(&sf, 0, 1, 2);
+        let (_, received) = sf.take_damage_received().expect("damage");
+        assert_eq!(received, None);
+    }
+
+    #[test]
+    fn present_times_keep_the_latest_samples_and_count_every_present() {
+        let sf = SharedFrame::new(1, 1);
+        let extra = 3;
+        for i in 0..PRESENT_SAMPLES + extra {
+            sf.record_present(Duration::from_micros(i as u64));
+        }
+        let times = sf.take_present_times();
+        assert_eq!(times.total, (PRESENT_SAMPLES + extra) as u64);
+        assert_eq!(times.samples.len(), PRESENT_SAMPLES);
+        assert_eq!(times.samples.first(), Some(&Duration::from_micros(3)));
+        assert_eq!(
+            times.samples.last(),
+            Some(&Duration::from_micros((PRESENT_SAMPLES + extra - 1) as u64))
+        );
+        assert_eq!(sf.take_present_times(), PresentTimes::default(), "drained");
+    }
+
+    #[test]
+    fn a_present_measures_from_the_receipt_time() {
+        let sf = SharedFrame::new(1, 1);
+        let gap = Duration::from_millis(5);
+        let received = Instant::now().checked_sub(gap).expect("clock past 5 ms");
+        sf.note_presented(received);
+        let times = sf.take_present_times();
+        assert_eq!(times.total, 1);
+        assert!(times.samples[0] >= gap, "{:?}", times.samples);
     }
 }
 

@@ -692,6 +692,52 @@ struct PolicyState {
     dropped_baseline: Option<u64>,
     /// Consecutive failure observations (Req 9.7).
     consecutive_failures: u32,
+    /// The picture path of the graphics frame in progress once it carried
+    /// H.264; counted when the frame completes.
+    h264_frame: Option<PicturePath>,
+    h264: H264Counts,
+}
+
+/// The H.264 work of one connection, for its summary line (spec
+/// rdp-h264-zero-copy, requirements 9.1 and 9.2).
+///
+/// A frame is a completed graphics frame (StartFrame to EndFrame) that
+/// carried at least one H.264 update, counted under the picture path in
+/// force. Upstream reports one update per region rectangle of a picture, so
+/// updates would overcount pictures; a frame normally carries one picture
+/// per surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct H264Counts {
+    no_copy: u64,
+    gpu_conversion: u64,
+    cpu_conversion: u64,
+    read_backs: u64,
+}
+
+impl H264Counts {
+    /// Frames with H.264 shown through `path`.
+    pub fn frames(&self, path: PicturePath) -> u64 {
+        match path {
+            PicturePath::NoCopy => self.no_copy,
+            PicturePath::GpuConversion => self.gpu_conversion,
+            PicturePath::CpuConversion => self.cpu_conversion,
+        }
+    }
+
+    pub fn add_frame(&mut self, path: PicturePath) {
+        let count = match path {
+            PicturePath::NoCopy => &mut self.no_copy,
+            PicturePath::GpuConversion => &mut self.gpu_conversion,
+            PicturePath::CpuConversion => &mut self.cpu_conversion,
+        };
+        *count += 1;
+    }
+
+    /// Pictures copied from the GPU back into main memory; none on today's
+    /// path.
+    pub fn read_backs(&self) -> u64 {
+        self.read_backs
+    }
 }
 
 impl Default for CodecErrorPolicy {
@@ -723,6 +769,8 @@ impl CodecErrorPolicy {
                 delivered_bitmaps_since_sample: 0,
                 dropped_baseline: None,
                 consecutive_failures: 0,
+                h264_frame: None,
+                h264: H264Counts::default(),
             }),
         }
     }
@@ -761,6 +809,18 @@ impl CodecErrorPolicy {
 
     pub fn observation(&self) -> GraphicsObservation {
         self.state.lock().unwrap().observation.clone()
+    }
+
+    /// The H.264 frames and read-backs of this connection so far.
+    pub fn h264_counts(&self) -> H264Counts {
+        self.state.lock().unwrap().h264
+    }
+
+    /// A picture was copied from the GPU back into main memory. Nothing
+    /// reads back on today's path; step 1's read-back calls this (task 3.5).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn note_read_back(&self) {
+        self.state.lock().unwrap().h264.read_backs += 1;
     }
 
     pub fn note_graphics_channel(&self, channel: &str) {
@@ -869,7 +929,11 @@ impl CodecErrorPolicy {
             named => self.note_observed_codec(&named.to_string()),
         }
         if self.codecs.accepts(observed) {
-            self.state.lock().unwrap().delivered_bitmaps_since_sample += 1;
+            let mut state = self.state.lock().unwrap();
+            state.delivered_bitmaps_since_sample += 1;
+            if matches!(observed, ObservedCodec::Avc(_)) {
+                state.h264_frame = state.observation.picture_path;
+            }
         } else {
             self.set_terminal(self.unsupported_codec_error(&observed));
         }
@@ -952,14 +1016,20 @@ impl CodecErrorPolicy {
         let (painted, copy) = state.paints.end_frame();
         state.completed_paint |= painted;
         state.copy_damage = state.copy_damage.max(copy);
+        if let Some(path) = state.h264_frame.take() {
+            state.h264.add_frame(path);
+        }
     }
 
     pub fn discard_incomplete_frame(&self) {
-        self.state.lock().unwrap().paints.end_frame();
+        let mut state = self.state.lock().unwrap();
+        state.paints.end_frame();
+        state.h264_frame = None;
     }
 
     pub fn close_graphics(&self) {
         let mut state = self.state.lock().unwrap();
+        state.h264_frame = None;
         state.paints = DesktopPaints::default();
         state.copy_damage = CopyDamage::None;
         state.completed_paint = false;
@@ -968,6 +1038,7 @@ impl CodecErrorPolicy {
     pub fn note_output_reset(&self, width: u32, height: u32) {
         let mut state = self.state.lock().unwrap();
         state.output_reset = true;
+        state.h264_frame = None;
         state.copy_damage = CopyDamage::None;
         state.paints = DesktopPaints {
             bounds: Some((width, height)),
@@ -2117,5 +2188,67 @@ mod tests {
             policy.evaluate_decode_outcome(None).is_some(),
             "a handler-reported terminal surfaces even without a counter sample"
         );
+    }
+
+    // Spec rdp-h264-zero-copy 9.1: the summary counts graphics frames with
+    // H.264 under the picture path in force, and read-backs.
+    #[test]
+    fn a_graphics_frame_with_h264_counts_once_under_the_path_in_force() {
+        use crate::rdp::h264::picture::{PictureChoice, PictureReason};
+        use crate::renderer::picture::PicturePath;
+        let policy = CodecErrorPolicy::for_codecs(CodecPolicy::new(GraphicsChoice::Avc420))
+            .with_picture(Some(PictureChoice {
+                path: PicturePath::CpuConversion,
+                reason: PictureReason::Canvas,
+            }));
+        // One frame: three region rectangles of one picture and a ClearCodec tile.
+        for codec in [
+            Codec1Type::Avc420,
+            Codec1Type::Avc420,
+            Codec1Type::ClearCodec,
+            Codec1Type::Avc420,
+        ] {
+            policy.note_bitmap_delivered(codec);
+        }
+        policy.note_frame_complete();
+        // A frame without H.264, and an empty frame.
+        policy.note_bitmap_delivered(Codec1Type::ClearCodec);
+        policy.note_frame_complete();
+        policy.note_frame_complete();
+        // A frame that never completes, then a reset in the middle of one.
+        policy.note_bitmap_delivered(Codec1Type::Avc420);
+        policy.discard_incomplete_frame();
+        policy.note_frame_complete();
+        policy.note_bitmap_delivered(Codec1Type::Avc420);
+        policy.note_output_reset(64, 64);
+        policy.note_frame_complete();
+
+        let counts = policy.h264_counts();
+        assert_eq!(counts.frames(PicturePath::CpuConversion), 1);
+        assert_eq!(counts.frames(PicturePath::GpuConversion), 0);
+        assert_eq!(counts.frames(PicturePath::NoCopy), 0);
+        assert_eq!(counts.read_backs(), 0, "today's path reads nothing back");
+
+        policy.note_read_back();
+        policy.note_read_back();
+        assert_eq!(policy.h264_counts().read_backs(), 2);
+    }
+
+    #[test]
+    fn frames_count_per_path_and_never_without_one() {
+        use crate::renderer::picture::PicturePath;
+        let mut counts = H264Counts::default();
+        counts.add_frame(PicturePath::NoCopy);
+        counts.add_frame(PicturePath::GpuConversion);
+        counts.add_frame(PicturePath::GpuConversion);
+        assert_eq!(counts.frames(PicturePath::NoCopy), 1);
+        assert_eq!(counts.frames(PicturePath::GpuConversion), 2);
+        assert_eq!(counts.frames(PicturePath::CpuConversion), 0);
+
+        // No picture path is in force without H.264: nothing to count under.
+        let policy = CodecErrorPolicy::for_codecs(CodecPolicy::new(GraphicsChoice::Avc420));
+        policy.note_bitmap_delivered(Codec1Type::Avc420);
+        policy.note_frame_complete();
+        assert_eq!(policy.h264_counts(), H264Counts::default());
     }
 }

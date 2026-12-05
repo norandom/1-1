@@ -10,7 +10,7 @@
 //! `on_failure`; the app then falls back to the canvas (task 6.1).
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -92,6 +92,64 @@ impl RenderShared {
             .get(session)
             .copied()
             .unwrap_or(0)
+    }
+}
+
+/// The receipt time of the oldest damage uploaded but not yet presented, for
+/// the time to the presented picture (spec rdp-h264-zero-copy, requirement
+/// 9.1). A failed draw keeps it for the next present.
+///
+/// Not timed, because the time would be the window's or the user's, not the
+/// picture's: damage pending when another session comes on screen (it
+/// arrives with the whole picture), damage waiting when a present times out
+/// because the window is not shown, and damage received while the window is
+/// minimized (no size, so nothing is drawn or taken until it is restored).
+#[derive(Debug, Default)]
+struct PresentClock {
+    state: ClockState,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ClockState {
+    /// Nothing uploaded waits for a present.
+    #[default]
+    Idle,
+    /// Uploaded damage waits; the oldest was received then.
+    Waiting(Instant),
+    /// The window had no size: the store kept the damage of that time, and
+    /// its first upload or the first present after it is not timed.
+    Hidden,
+}
+
+impl PresentClock {
+    /// Damage received at `received` is in the texture now.
+    fn uploaded(&mut self, received: Option<Instant>) {
+        self.state = match (self.state, received) {
+            (ClockState::Hidden, _) => ClockState::Idle,
+            (ClockState::Waiting(kept), Some(new)) => ClockState::Waiting(kept.min(new)),
+            (ClockState::Idle, Some(new)) => ClockState::Waiting(new),
+            (state, None) => state,
+        };
+    }
+
+    /// The waiting damage is not timed: another session came on screen, or a
+    /// present timed out because the window is not shown.
+    fn discard(&mut self) {
+        self.state = ClockState::Idle;
+    }
+
+    /// The window has no size (minimized): nothing waiting is timed, nor
+    /// the damage taken when it is restored.
+    fn hidden(&mut self) {
+        self.state = ClockState::Hidden;
+    }
+
+    /// A frame was presented: the receipt time it ends, if any.
+    fn presented(&mut self) -> Option<Instant> {
+        match std::mem::take(&mut self.state) {
+            ClockState::Waiting(received) => Some(received),
+            ClockState::Idle | ClockState::Hidden => None,
+        }
     }
 }
 
@@ -390,10 +448,12 @@ impl Renderer {
         let mut seen = 0;
         let mut failures = 0;
         let mut drawn_view: Option<View> = None;
+        let mut clock = PresentClock::default();
         loop {
             seen = wake.wait(seen, Duration::from_secs(1));
             let geometry = *target.geometry.lock().unwrap();
             if geometry.buffer_width == 0 {
+                clock.hidden();
                 continue;
             }
             let view = shared.view();
@@ -409,6 +469,7 @@ impl Renderer {
                 .and_then(|id| shared.in_force.get(id));
             if view.session != self.shown {
                 self.shown = view.session.clone();
+                clock.discard();
                 if let Some(store) = &store {
                     self.upload(&store.take_full());
                     // Pending damage is part of the full picture now.
@@ -416,9 +477,10 @@ impl Renderer {
                 }
                 changed = true;
             } else if let Some(store) = &store
-                && let Some(damage) = store.take_damage()
+                && let Some((damage, received)) = store.take_damage_received()
             {
                 self.upload(&damage);
+                clock.uploaded(received);
                 changed = true;
             }
             if !changed {
@@ -434,8 +496,11 @@ impl Renderer {
                         }
                         *left -= 1;
                     }
-                    if let (Some(session), Some(_)) = (view.session.as_deref(), &store) {
+                    if let (Some(session), Some(store)) = (view.session.as_deref(), &store) {
                         shared.count_present(session);
+                        if let Some(received) = clock.presented() {
+                            store.note_presented(received);
+                        }
                     }
                     drawn_view = Some(view);
                 }
@@ -447,6 +512,7 @@ impl Renderer {
                 Err(wgpu::SurfaceError::Timeout) => {
                     // The window is not shown; try again on the next change.
                     drawn_view = None;
+                    clock.discard();
                 }
                 Err(error) => {
                     failures += 1;
@@ -722,6 +788,56 @@ mod tests {
         assert_eq!(f32::from_le_bytes(bytes[0..4].try_into().unwrap()), 1.0);
         assert_eq!(f32::from_le_bytes(bytes[28..32].try_into().unwrap()), 8.0);
         assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 1);
+    }
+
+    // Spec rdp-h264-zero-copy 9.1: the clock stops at the present that
+    // shows the oldest uploaded damage.
+    #[test]
+    fn the_clock_keeps_the_oldest_upload_until_a_present() {
+        let mut clock = PresentClock::default();
+        let early = Instant::now();
+        let late = early + Duration::from_millis(1);
+        clock.uploaded(Some(late));
+        clock.uploaded(None);
+        // A failed draw presents nothing; the next upload joins the wait.
+        clock.uploaded(Some(early));
+        assert_eq!(clock.presented(), Some(early));
+        assert_eq!(clock.presented(), None, "one sample per wait");
+        clock.uploaded(None);
+        assert_eq!(clock.presented(), None, "damage without a receipt time");
+    }
+
+    // A minimized window has no size; the damage written meanwhile waited
+    // on the window, not on the picture.
+    #[test]
+    fn damage_received_while_the_window_was_hidden_is_not_timed() {
+        let mut clock = PresentClock::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        clock.uploaded(Some(at(0)));
+        clock.hidden();
+        clock.hidden();
+        // Restored: the damage written while hidden comes up untimed.
+        clock.uploaded(Some(at(1)));
+        assert_eq!(clock.presented(), None);
+        // The next upload is timed again.
+        clock.uploaded(Some(at(2)));
+        assert_eq!(clock.presented(), Some(at(2)));
+
+        // Restored without damage written meanwhile: the first present ends
+        // the hidden state.
+        clock.hidden();
+        assert_eq!(clock.presented(), None);
+        clock.uploaded(Some(at(3)));
+        assert_eq!(clock.presented(), Some(at(3)));
+    }
+
+    #[test]
+    fn a_switch_of_session_drops_the_wait() {
+        let mut clock = PresentClock::default();
+        clock.uploaded(Some(Instant::now()));
+        clock.discard();
+        assert_eq!(clock.presented(), None);
     }
 
     #[test]

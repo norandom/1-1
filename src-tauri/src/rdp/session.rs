@@ -801,10 +801,16 @@ impl SessionActor {
     /// Deliver composited damage to the session's frame sink: the native
     /// layer's frame store when it has one (spec rdp-native-renderer), the
     /// web canvas over IPC otherwise.
+    ///
+    /// `received` is when the PDU that produced the damage was read; the
+    /// native layer times its presented picture from it (spec
+    /// rdp-h264-zero-copy, requirement 9.1). `None` for damage the client
+    /// drew itself.
     fn present_image_update(
         &mut self,
         image: &ironrdp_session::image::DecodedImage,
         plan: frame_batch::BatchPlan,
+        received: Option<std::time::Instant>,
     ) -> Result<(), DisconnectReason> {
         use ironrdp_pdu::geometry::Rectangle as _;
         let surface = (image.width(), image.height());
@@ -825,6 +831,9 @@ impl SessionActor {
                     image.data_for_rect(&plan.rect),
                     image.stride(),
                 );
+            }
+            if let Some(at) = received {
+                guard.note_received(at);
             }
             drop(guard);
             shared.mark_dirty();
@@ -1288,6 +1297,11 @@ impl SessionActor {
             }
         };
         let graphics = observed.observation();
+        // Spec rdp-h264-zero-copy 9.1: the times drain per connection.
+        let screen = match &self.shared_frame {
+            Some(store) => summary::Screen::NativeLayer(store.take_present_times()),
+            None => summary::Screen::Canvas,
+        };
         let summary = summary::ConnectionSummary {
             session: &self.id,
             graphics: &graphics,
@@ -1297,6 +1311,8 @@ impl SessionActor {
             height: self.height,
             start: usage_at_start,
             end: summary::ProcessUsage::now(),
+            h264: observed.h264_counts(),
+            screen,
             ended: &format!("{reason:?}"),
         };
         log::info!("{}", summary.line());
@@ -1788,7 +1804,7 @@ impl SessionActor {
                     if let Some(plan) = plan
                         && !retaining_previous_image
                     {
-                        if let Err(reason) = self.present_image_update(&image, plan) {
+                        if let Err(reason) = self.present_image_update(&image, plan, Some(process_started)) {
                             return reason;
                         }
                         delivered_surface = Some(surface);
@@ -1960,7 +1976,7 @@ impl SessionActor {
                                             ActiveStageOutput::GraphicsUpdate(region) if !retaining_previous_image => {
                                                 let surface = (image.width(), image.height());
                                                 if let Some(plan) = frame_batch::plan_batch(&[region], surface, delivered_surface) {
-                                                    if let Err(reason) = self.present_image_update(&image, plan) {
+                                                    if let Err(reason) = self.present_image_update(&image, plan, None) {
                                                         return reason;
                                                     }
                                                     delivered_surface = Some(surface);

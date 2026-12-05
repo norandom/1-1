@@ -20,7 +20,7 @@ Review record: the independent task-graph review ran twice. The first pass gave 
   - Done when a session against an H.264 host shows the line, and the frontend tests cover each path with and without a reason.
   - _Boundary: Picture path, frontend_
   - _Requirements: 5.4, 6.1_
-- [ ] 1.3 (P) Count pictures and time them
+- [x] 1.3 (P) Count pictures and time them
   - The per-connection graphics summary logs H.264 pictures per path, read-backs, and the time from a received graphics update to its presented picture (median and 95th percentile) on the native layer, for today's path too.
   - Done when the summary line of an H.264 session on the native layer shows the counts and both times, and unit tests cover the percentile calculation.
   - _Boundary: summary, render thread timing_
@@ -246,3 +246,5 @@ Review record: the independent task-graph review ran twice. The first pass gave 
 - On Windows, `cargo clippy --all-targets -- -D warnings` fails on nine dead-code warnings in Linux-only code that predates this spec (`keyboard/detect.rs`, `keyboard/klid.rs`, `renderer/display_path.rs`, `renderer/native_layer.rs`). Until that is fixed, check changed files on Windows with `-A dead_code` added and rely on Linux CI for the strict run.
 - 1.2 (5 December 2026): `PicturePath` goes over the wire as `noCopy`, `gpuConversion`, `cpuConversion`; the observation carries `picturePath` and `picturePathReason` (set by `CodecErrorPolicy::with_picture`), and the HUD shows "Picture: …" after the Graphics line. Not yet seen against a real H.264 host: check the line in 1.5.
 - For 3.8: a session whose first attempt read the native path can be sent `UseCanvas` afterwards; the chosen picture path must follow that switch.
+- 1.3 (5 December 2026): the connection summary line carries "H.264 frames <per path>; read-backs N; received to presented median X ms, p95 Y ms over K of N presents" on the native layer. Frames are graphics frames that carried H.264 (upstream reports one update per region rectangle, so updates would overcount). The clock starts when the data is read off the network (`process_started`), so decode and conversion are inside it, and stops after `frame.present()`. Not timed: a session switch, a present that times out, a window minimized on Windows or macOS. The latest 16,384 samples are kept. `CodecErrorPolicy::note_read_back` is the increment point for 3.5.
+- For 1.5: the render-loop wiring and a real session's line have not run with a GPU window and a host; confirm the line first. On Linux a minimized window does not report a zero size, so watch for one long sample after a minimize. A session that switches to the canvas loses its samples.

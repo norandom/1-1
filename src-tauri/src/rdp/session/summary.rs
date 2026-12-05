@@ -1,7 +1,10 @@
 //! One log line per connection with what the codec measurements read (spec
 //! rdp-terminal-graphics, requirement 9.1, `measurements.md`): the graphics
 //! choice in force, the decoder, transport bytes, duration, the process's CPU
-//! time and resident memory, and the codecs the server used.
+//! time and resident memory, and the codecs the server used. Spec
+//! rdp-h264-zero-copy (requirements 9.1 and 9.2) adds the graphics frames
+//! with H.264 per picture path, the read-backs, and on the native layer the
+//! time from received data to the presented picture.
 //!
 //! CPU time and memory come from `/proc/self` on Linux and cover the whole
 //! `rdp-client` process (all sessions, not the WebKit web process). Other
@@ -10,7 +13,9 @@
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use crate::rdp::codec_policy::GraphicsObservation;
+use crate::rdp::codec_policy::{GraphicsObservation, H264Counts};
+use crate::renderer::picture::PicturePath;
+use crate::renderer::shared_frame::PresentTimes;
 use crate::store::connections::GraphicsChoice;
 
 /// The process's CPU time (user plus system) and resident memory.
@@ -75,7 +80,50 @@ pub(super) struct ConnectionSummary<'a> {
     pub height: u32,
     pub start: Option<ProcessUsage>,
     pub end: Option<ProcessUsage>,
+    pub h264: H264Counts,
+    pub screen: Screen,
     pub ended: &'a str,
+}
+
+/// Where the connection's pictures were shown at its end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Screen {
+    /// The web canvas: the time to the presented picture is not taken there.
+    Canvas,
+    /// The native layer, with the times its render thread measured; only a
+    /// session on screen is presented, so a hidden one has none.
+    NativeLayer(PresentTimes),
+}
+
+/// The median and 95th percentile of a set of times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Percentiles {
+    pub median: Duration,
+    pub p95: Duration,
+}
+
+/// The median and 95th percentile of `samples` (any order), `None` for none.
+///
+/// Nearest rank: the p-th percentile is the sample at rank ceil(p / 100 x n)
+/// of the n samples sorted ascending, ranks counted from 1. So the median of
+/// an even count is the lower of the two middle samples, and the 95th
+/// percentile of fewer than 20 samples is the largest. Every result is a
+/// measured sample, never an interpolation.
+pub(super) fn percentiles(samples: &[Duration]) -> Option<Percentiles> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let at = |percent: usize| sorted[(percent * sorted.len()).div_ceil(100) - 1];
+    Some(Percentiles {
+        median: at(50),
+        p95: at(95),
+    })
+}
+
+fn millis(time: Duration) -> f64 {
+    time.as_secs_f64() * 1000.0
 }
 
 fn choice_word(choice: Option<GraphicsChoice>) -> &'static str {
@@ -129,11 +177,42 @@ impl ConnectionSummary<'_> {
         }
         let _ = write!(
             line,
-            "; codecs [{}]; channels [{}]; ended {}",
+            "; codecs [{}]; channels [{}]",
             g.codecs.join(", "),
             g.channels.join(", "),
-            self.ended
         );
+        if g.picture_path.is_some() || self.h264 != H264Counts::default() {
+            let frames = [
+                PicturePath::NoCopy,
+                PicturePath::GpuConversion,
+                PicturePath::CpuConversion,
+            ]
+            .map(|path| format!("{path} {}", self.h264.frames(path)));
+            let _ = write!(
+                line,
+                "; H.264 frames {}; read-backs {}",
+                frames.join(", "),
+                self.h264.read_backs()
+            );
+        }
+        line.push_str("; received to presented ");
+        match &self.screen {
+            Screen::Canvas => line.push_str("n/a on the canvas"),
+            Screen::NativeLayer(times) => match percentiles(&times.samples) {
+                None => line.push_str("n/a, nothing presented"),
+                Some(p) => {
+                    let _ = write!(
+                        line,
+                        "median {:.1} ms, p95 {:.1} ms over {} of {} presents",
+                        millis(p.median),
+                        millis(p.p95),
+                        times.samples.len(),
+                        times.total
+                    );
+                }
+            },
+        }
+        let _ = write!(line, "; ended {}", self.ended);
         if let Some(reason) = &g.h264_not_offered {
             let _ = write!(line, "; H.264 not offered: {reason}");
         }
@@ -199,6 +278,8 @@ mod tests {
             height: 1080,
             start: Some(usage(1_000, 200_000, 210_000)),
             end: Some(usage(10_840, 294_298, 308_224)),
+            h264: H264Counts::default(),
+            screen: Screen::NativeLayer(PresentTimes::default()),
             ended: "UserDisconnect",
         };
         assert_eq!(
@@ -206,7 +287,114 @@ mod tests {
             "Session s1 graphics avc444 decoder VA-API (GStreamer vah264dec): \
              received 18234567 bytes, sent 412345 bytes over 63.2 s at 1920x1080; \
              process CPU 9.84 s, RSS 287.4 MiB (peak 301.0 MiB); \
-             codecs [avc444, clearcodec]; channels [egfx]; ended UserDisconnect"
+             codecs [avc444, clearcodec]; channels [egfx]; \
+             received to presented n/a, nothing presented; ended UserDisconnect"
+        );
+    }
+
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    // Spec rdp-h264-zero-copy 9.1 and 9.2: what the measurements read.
+    #[test]
+    fn an_h264_session_on_the_native_layer_shows_frames_per_path_read_backs_and_times() {
+        let graphics = GraphicsObservation {
+            channels: vec!["egfx".into()],
+            codecs: vec!["avc420".into()],
+            choice: Some(GraphicsChoice::Avc420),
+            decoder: Some("OpenH264".into()),
+            picture_path: Some(PicturePath::CpuConversion),
+            picture_path_reason: Some("the defaults of this platform".into()),
+            ..GraphicsObservation::default()
+        };
+        let mut h264 = H264Counts::default();
+        for _ in 0..3 {
+            h264.add_frame(PicturePath::CpuConversion);
+        }
+        let summary = ConnectionSummary {
+            session: "s3",
+            graphics: &graphics,
+            totals: Some((1_000, 100)),
+            elapsed: Duration::from_secs(10),
+            width: 1920,
+            height: 1080,
+            start: None,
+            end: None,
+            h264,
+            screen: Screen::NativeLayer(PresentTimes {
+                samples: (1..=20).rev().map(ms).collect(),
+                total: 25,
+            }),
+            ended: "UserDisconnect",
+        };
+        assert_eq!(
+            summary.line(),
+            "Session s3 graphics avc420 decoder OpenH264: received 1000 bytes, sent 100 bytes \
+             over 10.0 s at 1920x1080; process CPU n/a, RSS n/a; codecs [avc420]; \
+             channels [egfx]; H.264 frames no copy 0, conversion on the GPU 0, \
+             conversion on the CPU 3; read-backs 0; received to presented median 10.0 ms, \
+             p95 19.0 ms over 20 of 25 presents; ended UserDisconnect"
+        );
+    }
+
+    #[test]
+    fn no_samples_have_no_percentiles() {
+        assert_eq!(percentiles(&[]), None);
+    }
+
+    #[test]
+    fn one_sample_is_both_the_median_and_the_95th_percentile() {
+        assert_eq!(
+            percentiles(&[ms(7)]),
+            Some(Percentiles {
+                median: ms(7),
+                p95: ms(7)
+            })
+        );
+    }
+
+    #[test]
+    fn an_odd_count_has_the_middle_sample_as_its_median() {
+        // Unsorted on purpose: the function sorts.
+        assert_eq!(
+            percentiles(&[ms(9), ms(1), ms(5)]),
+            Some(Percentiles {
+                median: ms(5),
+                p95: ms(9)
+            })
+        );
+    }
+
+    #[test]
+    fn an_even_count_has_the_lower_middle_sample_as_its_median() {
+        assert_eq!(
+            percentiles(&[ms(4), ms(1), ms(3), ms(2)]),
+            Some(Percentiles {
+                median: ms(2),
+                p95: ms(4)
+            })
+        );
+    }
+
+    #[test]
+    fn the_95th_percentile_takes_the_nearest_rank_rounded_up() {
+        // 20 samples: rank 0.95 x 20 = 19 exactly.
+        let twenty: Vec<_> = (1..=20).map(ms).collect();
+        assert_eq!(percentiles(&twenty).map(|p| p.p95), Some(ms(19)));
+        // 21 samples: rank 19.95 rounds up to 20.
+        let twenty_one: Vec<_> = (1..=21).map(ms).collect();
+        assert_eq!(percentiles(&twenty_one).map(|p| p.p95), Some(ms(20)));
+        // 19 samples: rank 18.05 rounds up to 19, the largest.
+        let nineteen: Vec<_> = (1..=19).map(ms).collect();
+        assert_eq!(percentiles(&nineteen).map(|p| p.p95), Some(ms(19)));
+        let hundred: Vec<_> = (1..=100).rev().map(ms).collect();
+        assert_eq!(
+            percentiles(&hundred),
+            Some(Percentiles {
+                median: ms(50),
+                p95: ms(95)
+            })
         );
     }
 
@@ -229,13 +417,16 @@ mod tests {
             height: 600,
             start: None,
             end: Some(usage(0, 1, 1)),
+            h264: H264Counts::default(),
+            screen: Screen::Canvas,
             ended: "ConnectionLost",
         };
         assert_eq!(
             summary.line(),
             "Session s2 graphics automatic decoder none: received n/a, sent n/a \
              over 5.0 s at 800x600; process CPU n/a, RSS n/a; codecs [clearcodec]; \
-             channels [egfx]; ended ConnectionLost; H.264 not offered: decoder not installed"
+             channels [egfx]; received to presented n/a on the canvas; ended ConnectionLost; \
+             H.264 not offered: decoder not installed"
         );
     }
 }
