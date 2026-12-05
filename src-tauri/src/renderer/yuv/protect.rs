@@ -80,8 +80,7 @@ fn converted(
     queue.submit([encoder.finish()]);
     readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
     device.poll(wgpu::Maintain::Wait);
-    let pixels = readback.slice(..).get_mapped_range().to_vec();
-    pixels
+    readback.slice(..).get_mapped_range().to_vec()
 }
 
 /// The shader is told when U and V are interleaved (NV12); without that it
