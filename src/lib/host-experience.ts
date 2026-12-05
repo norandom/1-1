@@ -43,6 +43,20 @@ export const GRAPHICS_OPTIONS: readonly [HostProfile['graphics'], string][] = [
   ['remotefx', 'RemoteFX (no graphics pipeline)'],
 ];
 export const GRAPHICS_HELP = 'Automatic keeps text sharp with ClearCodec and is how 1-1 has always connected. The H.264 choices need Cisco\'s OpenH264 decoder, which you download in the app settings; without it 1-1 offers no H.264 and says so in the session details. RemoteFX turns the graphics pipeline off and is lossy. Reconnect to apply.';
+/** One row of the Graphics guide: scores from 1 to 3 and what the value suits. */
+export interface GraphicsGuideRow { value: HostProfile['graphics']; text: 1 | 2 | 3; motion: 1 | 2 | 3; bandwidth: 1 | 2 | 3; goodFor: string }
+/**
+ * A rough guide from what each codec does, not yet from measurements
+ * (spec rdp-terminal-graphics, task 12 records them). Bandwidth: 3 needs the
+ * least.
+ */
+export const GRAPHICS_GUIDE: readonly GraphicsGuideRow[] = [
+  { value: 'automatic', text: 3, motion: 2, bandwidth: 2, goodFor: 'Terminals and documents: text stays pixel exact.' },
+  { value: 'avc420', text: 1, motion: 3, bandwidth: 3, goodFor: 'Video and animation on slow links; colored text looks blurred.' },
+  { value: 'avc444', text: 2, motion: 3, bandwidth: 2, goodFor: 'Mixed text and motion: full color detail, text slightly soft.' },
+  { value: 'remotefx', text: 2, motion: 2, bandwidth: 1, goodFor: 'Fast local networks and servers without the graphics pipeline; lossy.' },
+];
+export const GRAPHICS_GUIDE_NOTE = 'A rough guide; the server has the last word on what it sends.';
 export const KEYS_OPTIONS: readonly [HostProfile['keyboardKeys'], string][] = [['automatic', 'Automatic'], ['physical', 'Physical keys']];
 export const KEYS_HELP = 'Automatic sends typed characters as characters, so they match your layout whatever the remote uses; shortcuts and named keys go as keys. Physical keys sends every key by its position, as older versions did; use it for servers that ignore character input.';
 export const KEYS_FORCED_HELP = 'This server takes no character input, so every key goes as a physical key.';

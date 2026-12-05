@@ -60,3 +60,17 @@ it('connected canvas uses the full viewport without a display-control row', () =
   expect(html).not.toContain('<select');
   expect(html).not.toContain('Display size');
 });
+
+it('rates every Graphics value in the codec guide behind a (?) next to the select', async () => {
+  const { GRAPHICS_GUIDE, GRAPHICS_OPTIONS } = await import('../host-experience');
+  expect(GRAPHICS_GUIDE.map((row) => row.value)).toEqual(GRAPHICS_OPTIONS.map(([value]) => value));
+  for (const row of GRAPHICS_GUIDE) {
+    for (const score of [row.text, row.motion, row.bandwidth]) expect([1, 2, 3]).toContain(score);
+    expect(row.goodFor.length).toBeGreaterThan(10);
+  }
+  // Text is what 1-1 is for: Automatic keeps the best text score.
+  expect(GRAPHICS_GUIDE.find((row) => row.value === 'automatic')?.text).toBe(3);
+  const html = renderToStaticMarkup(createElement(HostProfileFields, { profile: DEFAULT_HOST_PROFILE, fontSmoothing: false, onChange: () => {} }));
+  expect(html).toContain('aria-label="What each codec is good for"');
+  expect(html).toContain('for="host-graphics"');
+});
