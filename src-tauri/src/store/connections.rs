@@ -191,6 +191,25 @@ pub enum KeyboardKeys {
     Physical,
 }
 
+/// Which graphics codecs the host is offered (spec rdp-terminal-graphics,
+/// requirement 4). Applies at the next connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GraphicsChoice {
+    /// The graphics pipeline without H.264 (ClearCodec, planar, RemoteFX
+    /// Progressive): what 1-1 offered before the setting existed.
+    #[default]
+    Automatic,
+    /// The graphics pipeline with H.264 AVC420; needs the OpenH264 decoder.
+    Avc420,
+    /// The graphics pipeline with H.264 AVC444 and AVC420; needs the decoder.
+    Avc444,
+    /// No graphics pipeline; RemoteFX as a bitmap codec. One lowercase word
+    /// so the saved value and the `--graphics` word are the same.
+    #[serde(rename = "remotefx")]
+    RemoteFx,
+}
+
 /// How the connection is secured.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -235,6 +254,7 @@ pub struct HostProfile {
     /// Windows key.
     pub super_as_ctrl: bool,
     pub security: SecurityLayer,
+    pub graphics: GraphicsChoice,
     /// The desktop scale factor (100–500%) requested for the running session,
     /// measured by the window at connect and resize. Runtime only, never saved.
     #[serde(skip)]
@@ -266,6 +286,7 @@ impl Default for HostProfile {
             keyboard_keys: KeyboardKeys::Automatic,
             super_as_ctrl: true,
             security: SecurityLayer::Automatic,
+            graphics: GraphicsChoice::Automatic,
             desktop_scale: None,
         }
     }
@@ -576,6 +597,25 @@ mod tests {
         assert_eq!(legacy.security, SecurityLayer::Legacy);
         assert_eq!(serde_json::to_value(&legacy).unwrap()["security"], "legacy");
         assert!(serde_json::from_str::<HostProfile>(r#"{"security":"none"}"#).is_err());
+    }
+
+    #[test]
+    fn graphics_defaults_to_automatic_and_each_choice_round_trips() {
+        let old: HostProfile = serde_json::from_str(r#"{"idlePreview":true}"#).unwrap();
+        assert_eq!(old.graphics, GraphicsChoice::Automatic);
+        assert_eq!(serde_json::to_value(&old).unwrap()["graphics"], "automatic");
+        for (wire, choice) in [
+            ("automatic", GraphicsChoice::Automatic),
+            ("avc420", GraphicsChoice::Avc420),
+            ("avc444", GraphicsChoice::Avc444),
+            ("remotefx", GraphicsChoice::RemoteFx),
+        ] {
+            let profile: HostProfile =
+                serde_json::from_value(serde_json::json!({ "graphics": wire })).unwrap();
+            assert_eq!(profile.graphics, choice);
+            assert_eq!(serde_json::to_value(&profile).unwrap()["graphics"], wire);
+        }
+        assert!(serde_json::from_str::<HostProfile>(r#"{"graphics":"h264"}"#).is_err());
     }
 
     #[test]

@@ -38,6 +38,7 @@ const PROFILE: Record<keyof HostProfile, Kind> = {
   keyboardKeys: ['automatic', 'physical'],
   superAsCtrl: 'bool',
   security: ['automatic', 'legacy'],
+  graphics: ['automatic', 'avc420', 'avc444', 'remotefx'],
 };
 
 const kebab = (key: string) => key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);

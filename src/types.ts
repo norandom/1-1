@@ -79,6 +79,8 @@ export interface HostProfile {
   superAsCtrl: boolean;
   /** Automatic is TLS with NLA where offered; Legacy is RC4 for hosts that refuse both, without server authentication. */
   security: 'automatic' | 'legacy';
+  /** Codecs offered at connect: Automatic (no H.264), H.264 AVC420 or AVC444 (need OpenH264), or RemoteFX without the graphics pipeline. */
+  graphics: 'automatic' | 'avc420' | 'avc444' | 'remotefx';
 }
 
 // Task 6.6 (Req 10.1/10.19): `libraryId`/`folderId`/`mock` mirror the v2

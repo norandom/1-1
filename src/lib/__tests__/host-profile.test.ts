@@ -12,6 +12,11 @@ it('defaults graphics preferences and retains independent explicit choices', () 
   expect(normalizeHostProfile({ colorDepth: '16', bulkCompression: 'rdp61' }))
     .toMatchObject({ colorDepth: '16', bulkCompression: 'rdp61' });
 });
+it('reads a host saved without a graphics choice as Automatic and keeps an explicit one', () => {
+  expect(normalizeHostProfile().graphics).toBe('automatic');
+  expect(normalizeHostProfile({ idlePreview: true }).graphics).toBe('automatic');
+  expect(normalizeHostProfile({ graphics: 'remotefx' }).graphics).toBe('remotefx');
+});
 it('defaults missing fields and retains explicit false values', () => {
   expect(normalizeHostProfile()).toEqual(DEFAULT_HOST_PROFILE);
   expect(normalizeHostProfile({ fullWindowDrag: false, cursorBlinking: false }))

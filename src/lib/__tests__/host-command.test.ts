@@ -13,7 +13,7 @@ function host(overrides: Partial<ConnectionConfig> = {}): ConnectionConfig {
     hostProfile: {
       ...DEFAULT_HOST_PROFILE, scaling: 'custom', scalePercent: 150, savePassword: false,
       clipboardDirection: 'localToRemote', bulkCompression: 'rdp61', wallpaper: true, bottomBar: 'withToolbar',
-      keyboardLayout: 0x407, keyboardKeys: 'physical', superAsCtrl: false,
+      keyboardLayout: 0x407, keyboardKeys: 'physical', superAsCtrl: false, graphics: 'avc444',
     },
     ...overrides,
   };
@@ -54,6 +54,16 @@ describe('host command line', () => {
     expect(layout('qwerty')).toContain('Windows layout ID');
   });
 
+  it('writes and reads each graphics choice as --graphics', () => {
+    expect(hostCommand(host(), { windows: false })).toMatch(/--graphics avc444( |$)/);
+    for (const value of ['automatic', 'avc420', 'avc444', 'remotefx'] as const) {
+      const parsed = parseHostCommand(['import', '--name', 'B', '--host', 'b', '--graphics', value]);
+      expect(parsed.ok && parsed.value.input.hostProfile?.graphics).toBe(value);
+    }
+    const missing = parseHostCommand(['import', '--name', 'B', '--host', 'b']);
+    expect(missing.ok && missing.value.input.hostProfile?.graphics).toBe('automatic');
+  });
+
   it('names every host setting as its own flag', () => {
     const command = hostCommand(host(), { windows: false });
     for (const key of Object.keys(DEFAULT_HOST_PROFILE)) {
@@ -85,6 +95,7 @@ describe('host command line', () => {
       [['import', '--name', 'x'], /--host is required/],
       [['import', '--name', 'x', '--host', 'y', '--scaling', 'huge'], /--scaling takes one of/],
       [['import', '--name', 'x', '--host', 'y', '--wallpaper', 'maybe'], /true or false/],
+      [['import', '--name', 'x', '--host', 'y', '--graphics', 'h264'], /--graphics takes one of: automatic, avc420, avc444, remotefx/],
       [['import', '--name', 'x', '--host', 'y', '--port', '70000'], /1 to 65535/],
       [['import', '--name', 'x', '--host', 'y', '--display-width', '800'], /go together/],
       [['import', '--name', 'x', '--host', 'y', '--password', 'secret'], /Unknown option --password/],

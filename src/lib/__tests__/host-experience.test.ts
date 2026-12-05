@@ -17,6 +17,15 @@ it('exposes graphics requests with scope help and preserves them across visual p
   expect(html).toContain('Reconnect');
 });
 
+it('offers the graphics choice with help that says which values need the decoder', () => {
+  const html = renderToStaticMarkup(createElement(HostProfileFields, { profile: { ...DEFAULT_HOST_PROFILE, graphics: 'avc420' }, fontSmoothing: true, onChange: () => {} }));
+  for (const value of ['automatic', 'avc420', 'avc444', 'remotefx']) expect(html).toContain(`value="${value}"`);
+  expect(html).toMatch(/<option value="avc420" selected="">/);
+  expect(html).toContain('aria-describedby="graphics-help"');
+  for (const words of ['ClearCodec', 'OpenH264', 'app settings', 'lossy']) expect(html).toContain(words);
+  expect({ ...DEFAULT_HOST_PROFILE, graphics: 'remotefx' as const, ...experiencePreset('low').hostProfile }.graphics).toBe('remotefx');
+});
+
 it('presets keep display and network choices independent while retaining explicit visual requests', () => {
   const profile = { ...DEFAULT_HOST_PROFILE, displayMode: 'native' as const, resizeMode: 'fixed' as const, networkHint: 'satellite' as const };
   const low = experiencePreset('low');

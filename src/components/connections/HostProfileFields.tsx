@@ -1,6 +1,6 @@
 import type { HostProfile } from '../../types';
 import { IDLE_PREVIEW_HELP, IDLE_PREVIEW_LABEL } from '../../lib/idle-preview';
-import { TRANSFER_PACE_HELP, TRANSFER_PACE_OPTIONS, SCALE_PERCENT_OPTIONS, SCALING_HELP, SCALING_OPTIONS, CLIPBOARD_OPTIONS, CLIPBOARD_HELP, COLOR_DEPTH_HELP, COLOR_DEPTH_OPTIONS, COMPRESSION_HELP, COMPRESSION_OPTIONS, COMPOSITION_HELP, EXPERIENCE_HELP, NETWORK_HELP, NETWORK_OPTIONS, PRESETS, VISUAL_OPTIONS, experiencePreset, presetName, type ExperiencePreset } from '../../lib/host-experience';
+import { TRANSFER_PACE_HELP, TRANSFER_PACE_OPTIONS, SCALE_PERCENT_OPTIONS, SCALING_HELP, SCALING_OPTIONS, CLIPBOARD_OPTIONS, CLIPBOARD_HELP, COLOR_DEPTH_HELP, COLOR_DEPTH_OPTIONS, COMPRESSION_HELP, COMPRESSION_OPTIONS, GRAPHICS_HELP, GRAPHICS_OPTIONS, COMPOSITION_HELP, EXPERIENCE_HELP, NETWORK_HELP, NETWORK_OPTIONS, PRESETS, VISUAL_OPTIONS, experiencePreset, presetName, type ExperiencePreset } from '../../lib/host-experience';
 import { Switch } from '@/components/ui/switch';
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
@@ -42,6 +42,12 @@ export function HostProfileFields({ profile, fontSmoothing, onChange }: Props) {
     </fieldset>
     <fieldset className="grid gap-2">
       <legend className="mb-2 text-sm font-medium">Graphics</legend>
+      <label className="flex items-center justify-between gap-3 text-sm">Codec
+        <select className={selectClass} aria-describedby="graphics-help" value={profile.graphics} onChange={(e) => onChange({ ...profile, graphics: e.target.value as HostProfile['graphics'] }, fontSmoothing)}>
+          {GRAPHICS_OPTIONS.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+        </select>
+      </label>
+      <p id="graphics-help" className="text-xs text-muted-foreground">{GRAPHICS_HELP}</p>
       <label className="flex items-center justify-between gap-3 text-sm">Color depth
         <select className={selectClass} aria-describedby="color-depth-help" value={profile.colorDepth} onChange={(e) => onChange({ ...profile, colorDepth: e.target.value as HostProfile['colorDepth'] }, fontSmoothing)}>
           {COLOR_DEPTH_OPTIONS.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
