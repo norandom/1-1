@@ -21,14 +21,16 @@ const CLIPBOARD_CHANNEL_ID: u16 = 1006;
 async fn start_session(
     manager: &SessionManager,
     tag: &str,
+    processor: GraphicsProcessor,
 ) -> (String, TokioFramed<DuplexStream>, Arc<SharedFrame>) {
-    start_session_with_frame_sizes(manager, tag, Default::default()).await
+    start_session_with_frame_sizes(manager, tag, Default::default(), processor).await
 }
 
 async fn start_session_with_frame_sizes(
     manager: &SessionManager,
     tag: &str,
     frame_sizes: Arc<StdMutex<Vec<usize>>>,
+    processor: GraphicsProcessor,
 ) -> (String, TokioFramed<DuplexStream>, Arc<SharedFrame>) {
     let shared = SharedFrame::new(u32::from(W), u32::from(H));
     let (client, peer) = tokio::io::duplex(EGFX_DUPLEX_CAPACITY);
@@ -46,6 +48,7 @@ async fn start_session_with_frame_sizes(
                 &mut result.static_channels,
                 DRDYNVC_CHANNEL_ID,
                 &policy,
+                processor,
             );
             result
                 .static_channels
@@ -121,8 +124,13 @@ async fn remote_pointer_is_the_local_cursor_and_motion_costs_no_frame() {
 
     let manager = SessionManager::new();
     let frame_sizes = Arc::new(StdMutex::new(Vec::new()));
-    let (id, mut peer, shared) =
-        start_session_with_frame_sizes(&manager, "remote-pointer", Arc::clone(&frame_sizes)).await;
+    let (id, mut peer, shared) = start_session_with_frame_sizes(
+        &manager,
+        "remote-pointer",
+        Arc::clone(&frame_sizes),
+        GraphicsProcessor::Upstream,
+    )
+    .await;
     let command = manager.get_cmd_sender(&id).await.unwrap();
     let background = ironrdp_pdu::geometry::InclusiveRectangle {
         left: 42,
@@ -267,10 +275,11 @@ async fn expect_display(peer: &mut TokioFramed<DuplexStream>, action: DisplayAct
     );
 }
 
+for_each_graphics_processor! {
 #[tokio::test(start_paused = true)]
-async fn manual_redraw_egfx_reset_keeps_valid_pixels_until_a_completed_new_size_paint() {
+async fn manual_redraw_egfx_reset_keeps_valid_pixels_until_a_completed_new_size_paint(processor) {
     let manager = SessionManager::new();
-    let (id, mut peer, shared) = start_session(&manager, "egfx-redraw").await;
+    let (id, mut peer, shared) = start_session(&manager, "egfx-redraw", processor).await;
     let rgba = expected_rgba(W, H);
     for frame in egfx_server_frames(&rgba) {
         peer.write_all(&frame).await.unwrap();
@@ -556,11 +565,13 @@ async fn manual_redraw_egfx_reset_keeps_valid_pixels_until_a_completed_new_size_
     assert_eq!(shared.publish().unwrap().data.as_slice(), resized);
     manager.remove_session(&id).await.unwrap();
 }
+}
 
+for_each_graphics_processor! {
 #[tokio::test(start_paused = true)]
-async fn manual_pause_services_clipboard_resync_and_frame_ack_then_wakes_for_paste_once() {
+async fn manual_pause_services_clipboard_resync_and_frame_ack_then_wakes_for_paste_once(processor) {
     let manager = SessionManager::new();
-    let (id, mut peer, _) = start_session(&manager, "paused-channels").await;
+    let (id, mut peer, _) = start_session(&manager, "paused-channels", processor).await;
     let sender = manager.get_cmd_sender(&id).await.unwrap();
     manager.set_display_paused(&id, true).await.unwrap();
     expect_display(&mut peer, DisplayAction::Suppress).await;
@@ -628,7 +639,7 @@ async fn manual_pause_services_clipboard_resync_and_frame_ack_then_wakes_for_pas
 
     // The first session's pending Resync must not block pause or resume on a
     // second socket, or be consumed by that session's operations.
-    let (other, mut other_peer, _) = start_session(&manager, "independent-channels").await;
+    let (other, mut other_peer, _) = start_session(&manager, "independent-channels", processor).await;
     manager.set_display_paused(&other, true).await.unwrap();
     expect_display(&mut other_peer, DisplayAction::Suppress).await;
     manager.set_display_paused(&other, false).await.unwrap();
@@ -746,4 +757,5 @@ async fn manual_pause_services_clipboard_resync_and_frame_ack_then_wakes_for_pas
         );
     }
     manager.remove_session(&id).await.unwrap();
+}
 }

@@ -369,6 +369,9 @@ pub enum PictureReason {
     NoDecoderSurfaces,
     /// The platform's default for this codec.
     PlatformDefault(H264Codec),
+    /// This path was chosen, but 1-1 cannot take it yet: the pictures are
+    /// converted on the CPU.
+    NotBuilt(PicturePath),
 }
 
 impl fmt::Display for PictureReason {
@@ -378,6 +381,7 @@ impl fmt::Display for PictureReason {
             Self::Requested => write!(f, "chosen with {PICTURE_ENV}"),
             Self::NoDecoderSurfaces => f.write_str("the decoder hands over planes in main memory"),
             Self::PlatformDefault(codec) => write!(f, "the default for {codec} on this platform"),
+            Self::NotBuilt(chosen) => write!(f, "{chosen} is not built yet"),
         }
     }
 }
@@ -387,6 +391,22 @@ impl fmt::Display for PictureReason {
 pub struct PictureChoice {
     pub path: PicturePath,
     pub reason: PictureReason,
+}
+
+impl PictureChoice {
+    /// The path the pictures take while only conversion on the CPU is
+    /// built. The session's details and the summary's counts report this
+    /// path (requirement 6.1); the graphics channel is set up for the path
+    /// chosen (`egfx::GraphicsProcessor::for_picture`).
+    pub fn in_effect(self) -> Self {
+        match self.path {
+            PicturePath::CpuConversion => self,
+            chosen @ (PicturePath::GpuConversion | PicturePath::NoCopy) => Self {
+                path: PicturePath::CpuConversion,
+                reason: PictureReason::NotBuilt(chosen),
+            },
+        }
+    }
 }
 
 impl fmt::Display for PictureChoice {
@@ -707,5 +727,40 @@ mod tests {
         for (choice, line) in cases {
             assert_eq!(choice.to_string(), line);
         }
+    }
+
+    // Requirement 6.1 (task 2.3): until a GPU path is built, every choice
+    // takes conversion on the CPU in effect, and says what was chosen.
+    #[test]
+    fn in_effect_the_pictures_are_converted_on_the_cpu_whatever_was_chosen() {
+        let reasons = [
+            PictureReason::Canvas,
+            PictureReason::Requested,
+            PictureReason::NoDecoderSurfaces,
+            PictureReason::PlatformDefault(H264Codec::Avc420),
+        ];
+        for reason in reasons {
+            let cpu = choice(PicturePath::CpuConversion, reason);
+            assert_eq!(cpu.in_effect(), cpu, "{cpu}");
+            for chosen in [PicturePath::GpuConversion, PicturePath::NoCopy] {
+                assert_eq!(
+                    choice(chosen, reason).in_effect(),
+                    choice(PicturePath::CpuConversion, PictureReason::NotBuilt(chosen)),
+                    "{chosen} ({reason})"
+                );
+            }
+        }
+        assert_eq!(
+            choice(PicturePath::GpuConversion, PictureReason::Requested)
+                .in_effect()
+                .to_string(),
+            "conversion on the CPU (conversion on the GPU is not built yet)"
+        );
+        assert_eq!(
+            choice(PicturePath::NoCopy, PictureReason::Requested)
+                .in_effect()
+                .to_string(),
+            "conversion on the CPU (no copy is not built yet)"
+        );
     }
 }

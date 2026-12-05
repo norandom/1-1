@@ -20,6 +20,13 @@
 //! `FrameAcknowledge` PDU automatically after each `EndFrame`, which the
 //! DRDYNVC SVC routing returns to the server as a response frame.
 //!
+//! The exception (spec rdp-h264-zero-copy, task 2.3): when the H.264 picture
+//! path is not conversion on the CPU, the tap serves the graphics channel in
+//! front of the upstream client ([`GraphicsProcessor::Tap`]). `ActiveStage`
+//! finds its pipeline by type and then leaves it alone, so the session drains
+//! it with upstream's public `composite_graphics_pipeline`, as upstream
+//! documents for that placement ([`GraphicsDrain`]).
+//!
 //! Design note (shape resolution, not a fork): design.md's illustrative
 //! `attach(active_stage, handler)` resolves to a CONNECTOR-time attachment â€”
 //! the DRDYNVC static channel must be attached to the `ClientConnector`
@@ -36,12 +43,20 @@ use ironrdp_egfx::client::{
 };
 use ironrdp_egfx::decode::H264Decoder;
 use ironrdp_egfx::pdu::{CapabilitySet, GfxPdu};
+use ironrdp_pdu::Action;
+use ironrdp_pdu::geometry::InclusiveRectangle;
+use ironrdp_session::image::DecodedImage;
+use ironrdp_session::{ActiveStage, ActiveStageOutput, SessionResult};
 
 use crate::rdp::codec_policy::{AvcVariant, CodecErrorPolicy};
+use crate::rdp::h264::picture::PictureChoice;
+use crate::renderer::picture::PicturePath;
 
 #[cfg(test)]
 mod differential;
 mod tap;
+
+use tap::GfxTap;
 
 /// Per-session EGFX handler (design "EGFX Session Handler": one instance per
 /// SessionActor, created at connection time).
@@ -186,6 +201,208 @@ fn graphics_pipeline(
     GraphicsPipelineClient::new(Box::new(DriftGfxHandler::new(Arc::clone(policy))), decoder)
 }
 
+/// The processor that serves a connection's graphics channel (spec
+/// rdp-h264-zero-copy, design "GfxTap").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphicsProcessor {
+    /// The upstream client, which `ActiveStage` drains itself: today's path.
+    Upstream,
+    /// The tap in front of the upstream client; the session drains the
+    /// pipeline ([`GraphicsDrain`]).
+    Tap,
+}
+
+impl GraphicsProcessor {
+    /// The tap serves the channel exactly when the H.264 pictures are to
+    /// take a path other than conversion on the CPU. Without H.264 in force,
+    /// or on today's path, the upstream client serves it as before the tap
+    /// existed (requirement 2.4).
+    pub fn for_picture(picture: Option<PictureChoice>) -> Self {
+        match picture.map(|choice| choice.path) {
+            None | Some(PicturePath::CpuConversion) => Self::Upstream,
+            Some(PicturePath::GpuConversion | PicturePath::NoCopy) => Self::Tap,
+        }
+    }
+}
+
+/// What `ActiveStage` does for the upstream client after each processed
+/// PDU, done by the session while the tap serves the graphics channel
+/// (design "GfxTap", Integration).
+///
+/// The stage finds its pipeline by type (`get_dvc_mut::<GraphicsPipelineClient>`),
+/// so with the tap in its place it leaves the pipeline alone.
+/// [`GraphicsDrain::process`] then composites the tap's pipeline into the
+/// image with upstream's `composite_graphics_pipeline` and reports the result
+/// as the stage reports its own (pinned 0.13 `drain_graphics_pipeline` and
+/// `widen_to_full_refresh`): a `GraphicsUpdate` with the union of the changed
+/// regions, a `WindowSurfaceUpdates` with the RemoteApp windows' regions, and
+/// after a graphics reset the next graphics update widened to the whole
+/// image. While the upstream client serves the channel it finds no tap and
+/// changes nothing.
+///
+/// One per connection, kept as long as its stage, through a reactivation,
+/// as the stage keeps its own state. Not reproduced: the stage's
+/// `take_damage_regions` does not list the tap's regions, as upstream
+/// documents; 1-1 does not read it.
+#[derive(Debug, Default)]
+pub struct GraphicsDrain {
+    repaint: Repaint,
+}
+
+/// What the next graphics update must cover (upstream's
+/// `graphics_output_needs_full_refresh`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Repaint {
+    /// What changed.
+    #[default]
+    Changed,
+    /// The whole image: a graphics reset cleared it, and no graphics update
+    /// has been reported since.
+    Whole,
+}
+
+impl GraphicsDrain {
+    /// [`ActiveStage::process`] without a receive time, as the session
+    /// calls it, followed by what the stage does for the upstream client.
+    ///
+    /// # Errors
+    ///
+    /// The stage's error, or `composite_graphics_pipeline`'s, as the stage
+    /// returns it when it drains its own pipeline.
+    pub fn process(
+        &mut self,
+        stage: &mut ActiveStage,
+        image: &mut DecodedImage,
+        action: Action,
+        frame: &[u8],
+    ) -> SessionResult<Vec<ActiveStageOutput>> {
+        let mut outputs = stage.process(image, action, frame, None)?;
+        // As the stage: graphics data arrive on a dynamic channel, which
+        // X.224 frames carry, so the pipeline is drained after those only.
+        if action == Action::X224 {
+            self.drain(stage, image, &mut outputs)?;
+        }
+        self.widen_after_reset(image, &mut outputs);
+        Ok(outputs)
+    }
+
+    /// The stage's `drain_graphics_pipeline` for the tap's pipeline, while
+    /// the channel is open. The stage puts these outputs before those of
+    /// slow-path updates; they go last here, which is the same order,
+    /// because a frame that carries graphics data belongs to the dynamic
+    /// channels and has no slow-path updates.
+    fn drain(
+        &mut self,
+        stage: &mut ActiveStage,
+        image: &mut DecodedImage,
+        outputs: &mut Vec<ActiveStageOutput>,
+    ) -> SessionResult<()> {
+        let Some(composited) = stage
+            .get_dvc_mut::<GfxTap>()
+            .map(|mut tap| {
+                ironrdp_session::composite_graphics_pipeline(
+                    tap.processor_mut().pipeline_mut(),
+                    image,
+                )
+            })
+            .transpose()?
+        else {
+            return Ok(());
+        };
+        if composited.reset {
+            self.repaint = Repaint::Whole;
+        }
+        if let Some(region) = composited.region {
+            outputs.push(ActiveStageOutput::GraphicsUpdate(region));
+        }
+        if !composited.window_updates.is_empty() {
+            outputs.push(ActiveStageOutput::WindowSurfaceUpdates(
+                composited.window_updates,
+            ));
+        }
+        Ok(())
+    }
+
+    /// The stage's `widen_to_full_refresh`: after a graphics reset, the
+    /// first graphics update of a processed PDU, wherever it comes from,
+    /// covers the whole image.
+    fn widen_after_reset(&mut self, image: &DecodedImage, outputs: &mut [ActiveStageOutput]) {
+        if self.repaint == Repaint::Changed {
+            return;
+        }
+        if let Some(ActiveStageOutput::GraphicsUpdate(region)) = outputs
+            .iter_mut()
+            .find(|output| matches!(output, ActiveStageOutput::GraphicsUpdate(_)))
+        {
+            *region = InclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: image.width().saturating_sub(1),
+                bottom: image.height().saturating_sub(1),
+            };
+            self.repaint = Repaint::Changed;
+        }
+    }
+}
+
+/// The upstream count of graphics updates that could not be decoded on this
+/// connection, whichever processor serves the graphics channel; `None` while
+/// the channel is not open.
+pub fn dropped_updates(stage: &mut ActiveStage) -> Option<u64> {
+    if let Some(mut gfx) = stage.get_dvc_mut::<GraphicsPipelineClient>() {
+        return Some(gfx.processor_mut().dropped_updates());
+    }
+    stage
+        .get_dvc_mut::<GfxTap>()
+        .map(|mut tap| tap.processor_mut().pipeline_mut().dropped_updates())
+}
+
+/// Each test twice: with the upstream client serving the graphics channel
+/// and with the tap in front of it, drained by the session's code (spec
+/// rdp-h264-zero-copy, task 2.3). `fn name(processor) { body }` becomes the
+/// tests `name::upstream` and `name::tap`, each running `body` with its
+/// [`GraphicsProcessor`] as `processor`; the attributes before `fn` (the test
+/// attribute included) go to both.
+#[cfg(test)]
+macro_rules! for_each_graphics_processor {
+    ($(#[$attr:meta])* fn $name:ident($processor:ident) $body:block) => {
+        mod $name {
+            use super::*;
+
+            fn run($processor: $crate::rdp::egfx::GraphicsProcessor) $body
+
+            $(#[$attr])*
+            fn upstream() {
+                run($crate::rdp::egfx::GraphicsProcessor::Upstream)
+            }
+
+            $(#[$attr])*
+            fn tap() {
+                run($crate::rdp::egfx::GraphicsProcessor::Tap)
+            }
+        }
+    };
+    ($(#[$attr:meta])* async fn $name:ident($processor:ident) $body:block) => {
+        mod $name {
+            use super::*;
+
+            async fn run($processor: $crate::rdp::egfx::GraphicsProcessor) $body
+
+            $(#[$attr])*
+            async fn upstream() {
+                run($crate::rdp::egfx::GraphicsProcessor::Upstream).await
+            }
+
+            $(#[$attr])*
+            async fn tap() {
+                run($crate::rdp::egfx::GraphicsProcessor::Tap).await
+            }
+        }
+    };
+}
+#[cfg(test)]
+pub(crate) use for_each_graphics_processor;
+
 /// Build the shared DRDYNVC carrying graphics and display-control channels.
 /// (the design's `DrdynvcClient::with_dynamic_channel` attach shape).
 ///
@@ -193,13 +410,20 @@ fn graphics_pipeline(
 /// policy asks for it: for RemoteFX without the graphics pipeline
 /// (requirement 4.4) a server that opened the channel anyway would meet
 /// upstream's own V8 fallback advertisement instead of no pipeline.
+/// `processor` says whether the pipeline serves the channel itself or behind
+/// the tap.
 fn drdynvc_with_display_channels(
     policy: &Arc<CodecErrorPolicy>,
     decoder: Option<Box<dyn H264Decoder>>,
+    processor: GraphicsProcessor,
 ) -> DrdynvcClient {
     let mut drdynvc = DrdynvcClient::new();
     if policy.codecs().support_dyn_vc_gfx_protocol() {
-        drdynvc = drdynvc.with_dynamic_channel(graphics_pipeline(policy, decoder));
+        let pipeline = graphics_pipeline(policy, decoder);
+        drdynvc = match processor {
+            GraphicsProcessor::Upstream => drdynvc.with_dynamic_channel(pipeline),
+            GraphicsProcessor::Tap => drdynvc.with_dynamic_channel(GfxTap::new(pipeline)),
+        };
     }
     drdynvc.with_dynamic_channel(ironrdp_displaycontrol::client::DisplayControlClient::new(
         |_| Ok(Vec::new()),
@@ -216,13 +440,16 @@ fn drdynvc_with_display_channels(
 /// drains its compositor into the session image. `policy` is the session's
 /// shared codec-error policy (task 9.3): the handler constructed here
 /// reports into it, the session loop reads it. `decoder` is the
-/// connection's H.264 decoder, if its choice in force is H.264.
+/// connection's H.264 decoder, if its choice in force is H.264. `processor`
+/// is the processor that serves the graphics channel
+/// ([`GraphicsProcessor::for_picture`]).
 pub fn attach_to_connector(
     connector: &mut ironrdp_connector::ClientConnector,
     policy: &Arc<CodecErrorPolicy>,
     decoder: Option<Box<dyn H264Decoder>>,
+    processor: GraphicsProcessor,
 ) {
-    connector.attach_static_channel(drdynvc_with_display_channels(policy, decoder));
+    connector.attach_static_channel(drdynvc_with_display_channels(policy, decoder, processor));
 }
 
 /// Actor-test seam twin of [`attach_to_connector`] (task 9.2): bind the same
@@ -236,8 +463,15 @@ pub(crate) fn attach_to_stage_channels(
     static_channels: &mut ironrdp_svc::StaticChannelSet,
     drdynvc_channel_id: u16,
     policy: &Arc<CodecErrorPolicy>,
+    processor: GraphicsProcessor,
 ) {
-    attach_to_stage_channels_with_decoder(static_channels, drdynvc_channel_id, policy, None);
+    attach_to_stage_channels_with_decoder(
+        static_channels,
+        drdynvc_channel_id,
+        policy,
+        None,
+        processor,
+    );
 }
 
 /// [`attach_to_stage_channels`] with an H.264 decoder in the pipeline.
@@ -247,8 +481,10 @@ pub(crate) fn attach_to_stage_channels_with_decoder(
     drdynvc_channel_id: u16,
     policy: &Arc<CodecErrorPolicy>,
     decoder: Option<Box<dyn H264Decoder>>,
+    processor: GraphicsProcessor,
 ) {
-    let existing = static_channels.insert(drdynvc_with_display_channels(policy, decoder));
+    let existing =
+        static_channels.insert(drdynvc_with_display_channels(policy, decoder, processor));
     debug_assert!(
         existing.is_none(),
         "task 9.2: the EGFX wiring attaches the DRDYNVC channel exactly once"
@@ -277,6 +513,8 @@ mod tests {
     use ironrdp_session::ActiveStage;
     use ironrdp_session::image::DecodedImage;
 
+    use super::GraphicsProcessor;
+    use super::tap::GfxTap;
     use crate::rdp::codec_policy::{CodecErrorPolicy, CodecPolicy};
     use crate::rdp::frame_batch;
     use crate::rdp::frame_transport::{
@@ -503,34 +741,71 @@ mod tests {
         })
     }
 
-    /// Feed one server DRDYNVC PDU through the stage; collect outputs.
+    /// A wired stage and the session's drain beside it, as the session loop
+    /// holds them. It derefs to the stage so that the tests read as calls
+    /// on the stage.
+    struct Wired {
+        stage: ActiveStage,
+        drain: super::GraphicsDrain,
+    }
+
+    impl std::ops::Deref for Wired {
+        type Target = ActiveStage;
+
+        fn deref(&self) -> &ActiveStage {
+            &self.stage
+        }
+    }
+
+    impl std::ops::DerefMut for Wired {
+        fn deref_mut(&mut self) -> &mut ActiveStage {
+            &mut self.stage
+        }
+    }
+
+    impl Wired {
+        fn new(stage: ActiveStage) -> Self {
+            Self {
+                stage,
+                drain: super::GraphicsDrain::default(),
+            }
+        }
+    }
+
+    /// Feed one server DRDYNVC PDU through the stage and the drain, as the
+    /// session does; collect outputs.
     fn feed(
-        stage: &mut ActiveStage,
+        stage: &mut Wired,
         image: &mut DecodedImage,
         pdu: &DrdynvcServerPdu,
     ) -> Vec<ironrdp_session::ActiveStageOutput> {
         stage
-            .process(image, Action::X224, &dvc_frame(pdu), None)
+            .drain
+            .process(&mut stage.stage, image, Action::X224, &dvc_frame(pdu))
             .expect("scripted drdynvc frame processes")
     }
 
     /// Build the production-shaped wired stage (the actor's seam twin).
-    fn egfx_stage() -> (ActiveStage, DecodedImage) {
-        egfx_stage_with_policy(&Arc::new(CodecErrorPolicy::new()))
+    fn egfx_stage(processor: GraphicsProcessor) -> (Wired, DecodedImage) {
+        egfx_stage_with_policy(&Arc::new(CodecErrorPolicy::new()), processor)
     }
 
     /// Wired stage with an explicit shared codec-error policy the test can
     /// inspect (task 9.3).
-    fn egfx_stage_with_policy(policy: &Arc<CodecErrorPolicy>) -> (ActiveStage, DecodedImage) {
+    fn egfx_stage_with_policy(
+        policy: &Arc<CodecErrorPolicy>,
+        processor: GraphicsProcessor,
+    ) -> (Wired, DecodedImage) {
         let mut connection_result = crate::rdp::baseline::synthetic_connection_result(W, H);
         super::attach_to_stage_channels(
             &mut connection_result.static_channels,
             DRDYNVC_CHANNEL_ID,
             policy,
+            processor,
         );
         let stage = crate::rdp::client::active_stage_from_connection_result(connection_result);
         let image = DecodedImage::new(SessionPixelFormat::RgbA32, W, H);
-        (stage, image)
+        (Wired::new(stage), image)
     }
 
     /// Unwired control: the pre-task-9.2 stage (no DRDYNVC anywhere).
@@ -546,7 +821,7 @@ mod tests {
     /// the probe's proven sequence: Create, capabilities confirm, ResetGraphics,
     /// CreateSurface, MapSurfaceToOutput.
     fn open_graphics_channel(
-        stage: &mut ActiveStage,
+        stage: &mut Wired,
         image: &mut DecodedImage,
         compressor: &mut Compressor,
     ) {
@@ -559,7 +834,7 @@ mod tests {
 
     /// [`open_graphics_channel`] with the server confirming `confirm`.
     fn open_graphics_channel_confirming(
-        stage: &mut ActiveStage,
+        stage: &mut Wired,
         image: &mut DecodedImage,
         compressor: &mut Compressor,
         confirm: &ironrdp_egfx::pdu::CapabilitySet,
@@ -598,7 +873,7 @@ mod tests {
     /// Drive one complete EGFX frame (StartFrame/WireToSurface1/EndFrame) and
     /// return the accumulated GraphicsUpdate regions.
     fn feed_frame(
-        stage: &mut ActiveStage,
+        stage: &mut Wired,
         image: &mut DecodedImage,
         compressor: &mut Compressor,
         frame_id: u32,
@@ -687,6 +962,30 @@ mod tests {
         }
     }
 
+    /// The processor registered for the graphics channel, if any.
+    fn registered_graphics_processor(
+        drdynvc: &ironrdp_dvc::DrdynvcClient,
+    ) -> Option<GraphicsProcessor> {
+        match (
+            drdynvc.has_registered_dvc::<GraphicsPipelineClient>(),
+            drdynvc.has_registered_dvc::<GfxTap>(),
+        ) {
+            (false, false) => None,
+            (true, false) => Some(GraphicsProcessor::Upstream),
+            (false, true) => Some(GraphicsProcessor::Tap),
+            (true, true) => panic!("two processors registered for the graphics channel"),
+        }
+    }
+
+    /// The id of the open graphics channel, from whichever processor serves
+    /// it.
+    fn open_graphics_channel_id(drdynvc: &ironrdp_dvc::DrdynvcClient) -> Option<u32> {
+        drdynvc
+            .get_dvc::<GraphicsPipelineClient>()
+            .map(|gfx| gfx.channel_id())
+            .or_else(|| drdynvc.get_dvc::<GfxTap>().map(|tap| tap.channel_id()))
+    }
+
     fn full_inclusive_rect(w: u16, h: u16) -> InclusiveRectangle {
         InclusiveRectangle {
             left: 0,
@@ -700,8 +999,43 @@ mod tests {
     // (a) DVC registration â€” the task 9.1 review checkpoint
     // ------------------------------------------------------------------
 
+    // Spec rdp-h264-zero-copy, task 2.3 (requirement 2.4): the tap serves the
+    // graphics channel only for a picture path other than conversion on the
+    // CPU; every other connection keeps the upstream client.
     #[test]
-    fn attach_to_connector_registers_the_drdynvc_static_channel() {
+    fn the_tap_serves_the_graphics_channel_only_off_the_cpu_path() {
+        use crate::rdp::h264::picture::{H264Codec, PictureChoice, PictureReason};
+        use crate::renderer::picture::PicturePath;
+        assert_eq!(
+            GraphicsProcessor::for_picture(None),
+            GraphicsProcessor::Upstream,
+            "no H.264 in force"
+        );
+        let reasons = [
+            PictureReason::Canvas,
+            PictureReason::Requested,
+            PictureReason::NoDecoderSurfaces,
+            PictureReason::PlatformDefault(H264Codec::Avc444),
+            PictureReason::NotBuilt(PicturePath::GpuConversion),
+        ];
+        for reason in reasons {
+            for (path, processor) in [
+                (PicturePath::CpuConversion, GraphicsProcessor::Upstream),
+                (PicturePath::GpuConversion, GraphicsProcessor::Tap),
+                (PicturePath::NoCopy, GraphicsProcessor::Tap),
+            ] {
+                assert_eq!(
+                    GraphicsProcessor::for_picture(Some(PictureChoice { path, reason })),
+                    processor,
+                    "{path} ({reason})"
+                );
+            }
+        }
+    }
+
+    for_each_graphics_processor! {
+    #[test]
+    fn attach_to_connector_registers_the_drdynvc_static_channel(processor) {
         // The production seam (REQUIRED CHECKPOINT from the 9.1 review):
         // attempt_rdp_connection's connector carries the DRDYNVC static
         // channel after attach_to_connector, so the server's EGFX DVC
@@ -740,20 +1074,30 @@ mod tests {
                 .is_none(),
             "pre-attach control: no DRDYNVC channel on the connector"
         );
-        super::attach_to_connector(&mut connector, &Arc::new(CodecErrorPolicy::new()), None);
-        assert!(
-            connector
-                .static_channels
-                .get_by_type::<ironrdp_dvc::DrdynvcClient>()
-                .is_some(),
-            "attach_to_connector lands the DRDYNVC static channel"
+        crate::rdp::egfx::attach_to_connector(
+            &mut connector,
+            &Arc::new(CodecErrorPolicy::new()),
+            None,
+            processor,
+        );
+        let drdynvc = connector
+            .static_channels
+            .get_by_type::<ironrdp_dvc::DrdynvcClient>()
+            .and_then(|svc| svc.channel_processor_downcast_ref::<ironrdp_dvc::DrdynvcClient>())
+            .expect("attach_to_connector lands the DRDYNVC static channel");
+        assert_eq!(
+            registered_graphics_processor(drdynvc),
+            Some(processor),
+            "the graphics channel is served by the processor asked for"
         );
     }
+    }
 
+    for_each_graphics_processor! {
     #[test]
-    fn display_control_is_registered_and_waits_for_server_capabilities() {
+    fn display_control_is_registered_and_waits_for_server_capabilities(processor) {
         use ironrdp_displaycontrol::pdu::{DisplayControlCapabilities, DisplayControlPdu};
-        let (mut stage, mut image) = egfx_stage();
+        let (mut stage, mut image) = egfx_stage(processor);
         let mut pending = Some((800, 600));
         let (mut bare, _) = bare_stage();
         assert!(
@@ -794,9 +1138,11 @@ mod tests {
             crate::rdp::session::encode_pending_resize(&mut pending, None, &mut stage).is_none()
         );
     }
+    }
 
+    for_each_graphics_processor! {
     #[test]
-    fn egfx_dvc_creation_resolves_to_registered_graphics_pipeline() {
+    fn egfx_dvc_creation_resolves_to_registered_graphics_pipeline(processor) {
         // Unwired control (pre-9.2 shape): no DRDYNVC SVC, no graphics DVC.
         let (mut bare, _bare_image) = bare_stage();
         assert!(
@@ -806,8 +1152,9 @@ mod tests {
         );
 
         // Wired stage: the server's EGFX channel creation resolves to the
-        // registered GraphicsPipelineClient processor (typed accessor #1377).
-        let (mut stage, mut image) = egfx_stage();
+        // registered processor (typed accessor #1377): the upstream client,
+        // or the tap in front of it.
+        let (mut stage, mut image) = egfx_stage(processor);
         assert!(
             stage
                 .get_svc_processor::<ironrdp_dvc::DrdynvcClient>()
@@ -818,12 +1165,14 @@ mod tests {
             let drdynvc = stage
                 .get_svc_processor::<ironrdp_dvc::DrdynvcClient>()
                 .expect("drdynvc registered");
-            assert!(
-                drdynvc.has_registered_dvc::<GraphicsPipelineClient>(),
+            assert_eq!(
+                registered_graphics_processor(drdynvc),
+                Some(processor),
                 "the graphics pipeline DVC is pre-registered"
             );
-            assert!(
-                drdynvc.get_dvc::<GraphicsPipelineClient>().is_none(),
+            assert_eq!(
+                open_graphics_channel_id(drdynvc),
+                None,
                 "before the server creates the channel there is no active processor"
             );
         }
@@ -837,18 +1186,21 @@ mod tests {
         let drdynvc = stage
             .get_svc_processor::<ironrdp_dvc::DrdynvcClient>()
             .expect("drdynvc registered");
-        let gfx = drdynvc
-            .get_dvc::<GraphicsPipelineClient>()
-            .expect("server EGFX channel creation resolves to the registered processor");
-        assert_eq!(gfx.channel_id(), GFX_DVC_CHANNEL_ID);
+        assert_eq!(
+            open_graphics_channel_id(drdynvc),
+            Some(GFX_DVC_CHANNEL_ID),
+            "server EGFX channel creation resolves to the registered processor"
+        );
+    }
     }
 
+    for_each_graphics_processor! {
     #[test]
-    fn advertised_capabilities_are_the_codec_policy_set_without_avc() {
+    fn advertised_capabilities_are_the_codec_policy_set_without_avc(processor) {
         // The handler's advertisement IS the 9.1 codec policy â€” the exact
         // AVC-free set CodecPolicy pins (ClearCodec/Planar/Uncompressed/
         // RFX-Progressive selectable, no AVC variant).
-        let handler = super::DriftGfxHandler::new(Arc::new(CodecErrorPolicy::new()));
+        let handler = crate::rdp::egfx::DriftGfxHandler::new(Arc::new(CodecErrorPolicy::new()));
         assert_eq!(
             ironrdp_egfx::client::GraphicsPipelineHandler::capabilities(&handler),
             CodecPolicy::default().egfx_caps()
@@ -856,7 +1208,7 @@ mod tests {
 
         // Through the real client: channel creation on the wired stage
         // responds with the create response + caps advertise payload.
-        let (mut stage, mut image) = egfx_stage();
+        let (mut stage, mut image) = egfx_stage(processor);
         let create = DrdynvcServerPdu::Create(CreateRequestPdu::new(
             GFX_DVC_CHANNEL_ID,
             CHANNEL_NAME.to_owned(),
@@ -873,6 +1225,7 @@ mod tests {
             frames.iter().any(|f| f.len() > 16),
             "channel creation responded with the caps advertise payload"
         );
+    }
     }
 
     // Spec rdp-terminal-graphics requirement 3.1: the handler advertises the
@@ -899,20 +1252,22 @@ mod tests {
 
     // Requirement 4.4: with RemoteFX there is no graphics pipeline for a
     // server to open; Display Control stays.
+    for_each_graphics_processor! {
     #[test]
-    fn remotefx_registers_no_graphics_pipeline() {
+    fn remotefx_registers_no_graphics_pipeline(processor) {
         use crate::store::connections::GraphicsChoice;
         let policy = Arc::new(CodecErrorPolicy::for_codecs(CodecPolicy::new(
             GraphicsChoice::RemoteFx,
         )));
-        let (mut stage, _image) = egfx_stage_with_policy(&policy);
+        let (mut stage, _image) = egfx_stage_with_policy(&policy, processor);
         let drdynvc = stage
             .get_svc_processor::<ironrdp_dvc::DrdynvcClient>()
             .expect("drdynvc registered");
-        assert!(!drdynvc.has_registered_dvc::<GraphicsPipelineClient>());
+        assert_eq!(registered_graphics_processor(drdynvc), None);
         assert!(
             drdynvc.has_registered_dvc::<ironrdp_displaycontrol::client::DisplayControlClient>()
         );
+    }
     }
 
     /// One 64x64 RemoteFX tile whose coefficients are all zero (mid gray),
@@ -967,10 +1322,11 @@ mod tests {
     // Requirement 8.1: a RemoteFX update (codec 0x3) inside the graphics
     // pipeline is decoded by upstream and reaches the session image; the
     // codec policy counts it as a decoded frame, not an unsupported codec.
+    for_each_graphics_processor! {
     #[test]
-    fn remotefx_inside_the_graphics_pipeline_reaches_the_image() {
+    fn remotefx_inside_the_graphics_pipeline_reaches_the_image(processor) {
         let policy = Arc::new(CodecErrorPolicy::new());
-        let (mut stage, mut image) = egfx_stage_with_policy(&policy);
+        let (mut stage, mut image) = egfx_stage_with_policy(&policy, processor);
         let mut compressor = Compressor::new();
         open_graphics_channel(&mut stage, &mut image, &mut compressor);
 
@@ -1000,6 +1356,7 @@ mod tests {
             pixels.iter().all(|p| *p == gray),
             "the whole tile is one gray"
         );
+    }
     }
 
     // ------------------------------------------------------------------
@@ -1071,7 +1428,8 @@ mod tests {
     /// `attempt_rdp_connection_with_share` builds it.
     fn stage_in_force(
         in_force: GraphicsInForce,
-    ) -> (ActiveStage, DecodedImage, Arc<CodecErrorPolicy>) {
+        processor: GraphicsProcessor,
+    ) -> (Wired, DecodedImage, Arc<CodecErrorPolicy>) {
         let policy = policy_of(&in_force);
         let mut connection_result = crate::rdp::baseline::synthetic_connection_result(W, H);
         super::attach_to_stage_channels_with_decoder(
@@ -1079,23 +1437,32 @@ mod tests {
             DRDYNVC_CHANNEL_ID,
             &policy,
             in_force.decoder,
+            processor,
         );
         let stage = crate::rdp::client::active_stage_from_connection_result(connection_result);
         (
-            stage,
+            Wired::new(stage),
             DecodedImage::new(SessionPixelFormat::RgbA32, W, H),
             policy,
         )
     }
 
-    /// What the pipeline of `in_force` advertises when its channel opens.
-    fn advertised(in_force: GraphicsInForce) -> Vec<ironrdp_egfx::pdu::CapabilitySet> {
+    /// What the processor `processor` with the pipeline of `in_force`
+    /// advertises when its channel opens.
+    fn advertised(
+        in_force: GraphicsInForce,
+        processor: GraphicsProcessor,
+    ) -> Vec<ironrdp_egfx::pdu::CapabilitySet> {
         use ironrdp_core::ReadCursor;
         use ironrdp_dvc::DvcProcessor;
         let policy = policy_of(&in_force);
         let mut pipeline = super::graphics_pipeline(&policy, in_force.decoder);
+        let messages = match processor {
+            GraphicsProcessor::Upstream => pipeline.start(GFX_DVC_CHANNEL_ID),
+            GraphicsProcessor::Tap => GfxTap::new(pipeline).start(GFX_DVC_CHANNEL_ID),
+        };
         let mut sets = Vec::new();
-        for message in pipeline.start(GFX_DVC_CHANNEL_ID).expect("start") {
+        for message in messages.expect("start") {
             let mut buf = WriteBuf::new();
             encode_buf(message.as_ref(), &mut buf).expect("advertise encodes");
             let mut cursor = ReadCursor::new(buf.filled());
@@ -1111,13 +1478,17 @@ mod tests {
     // Requirement 4.3: with a ready decoder the pipeline advertises the H.264
     // sets of the host's value; without one, exactly Automatic's sets (not
     // upstream's V8-only fallback).
+    for_each_graphics_processor! {
     #[test]
-    fn a_ready_decoder_advertises_h264_and_a_missing_one_advertises_automatic() {
-        let avc444 = advertised(graphics_in_force(
-            GraphicsChoice::Avc444,
-            || ready(GrayPlanesDecoder),
-            PictureConditions::canvas(),
-        ));
+    fn a_ready_decoder_advertises_h264_and_a_missing_one_advertises_automatic(processor) {
+        let avc444 = advertised(
+            graphics_in_force(
+                GraphicsChoice::Avc444,
+                || ready(GrayPlanesDecoder),
+                PictureConditions::canvas(),
+            ),
+            processor,
+        );
         assert_eq!(avc444, CodecPolicy::new(GraphicsChoice::Avc444).egfx_caps());
         assert!(
             avc444.contains(&ironrdp_egfx::pdu::CapabilitySet::V10_7 {
@@ -1126,11 +1497,14 @@ mod tests {
             "10.7 without AVC_DISABLED offers AVC444: {avc444:?}"
         );
 
-        let avc420 = advertised(graphics_in_force(
-            GraphicsChoice::Avc420,
-            || ready(PictureDecoder),
-            PictureConditions::canvas(),
-        ));
+        let avc420 = advertised(
+            graphics_in_force(
+                GraphicsChoice::Avc420,
+                || ready(PictureDecoder),
+                PictureConditions::canvas(),
+            ),
+            processor,
+        );
         assert_eq!(avc420, CodecPolicy::new(GraphicsChoice::Avc420).egfx_caps());
 
         for reason in [
@@ -1142,28 +1516,32 @@ mod tests {
             for host in [GraphicsChoice::Avc420, GraphicsChoice::Avc444] {
                 let reason = reason.clone();
                 assert_eq!(
-                    advertised(graphics_in_force(
-                        host,
-                        || Err(reason),
-                        PictureConditions::canvas()
-                    )),
+                    advertised(
+                        graphics_in_force(host, || Err(reason), PictureConditions::canvas()),
+                        processor,
+                    ),
                     CodecPolicy::new(GraphicsChoice::Automatic).egfx_caps(),
                     "{host:?}"
                 );
             }
         }
     }
+    }
 
     // Requirements 4.7 and 5.1: AVC420 frames decoded by the connection's
     // decoder reach the session image, and the details name the codec and
     // the decoder.
+    for_each_graphics_processor! {
     #[test]
-    fn avc420_frames_decoded_by_the_connections_decoder_reach_the_image() {
-        let (mut stage, mut image, policy) = stage_in_force(graphics_in_force(
-            GraphicsChoice::Avc420,
-            || ready(PictureDecoder),
-            PictureConditions::canvas(),
-        ));
+    fn avc420_frames_decoded_by_the_connections_decoder_reach_the_image(processor) {
+        let (mut stage, mut image, policy) = stage_in_force(
+            graphics_in_force(
+                GraphicsChoice::Avc420,
+                || ready(PictureDecoder),
+                PictureConditions::canvas(),
+            ),
+            processor,
+        );
         let mut compressor = Compressor::new();
         open_graphics_channel_confirming(
             &mut stage,
@@ -1197,16 +1575,21 @@ mod tests {
         assert_eq!(observation.decoder.as_deref(), Some("Test decoder"));
         assert_eq!(observation.h264_not_offered, None);
     }
+    }
 
     // AVC444 needs a decoder returning planes: its frames reach the image too.
+    for_each_graphics_processor! {
     #[test]
-    fn avc444_frames_decoded_from_planes_reach_the_image() {
+    fn avc444_frames_decoded_from_planes_reach_the_image(processor) {
         use ironrdp_egfx::pdu::{Avc420BitmapStream, Avc444BitmapStream, Encoding};
-        let (mut stage, mut image, policy) = stage_in_force(graphics_in_force(
-            GraphicsChoice::Avc444,
-            || ready(GrayPlanesDecoder),
-            PictureConditions::canvas(),
-        ));
+        let (mut stage, mut image, policy) = stage_in_force(
+            graphics_in_force(
+                GraphicsChoice::Avc444,
+                || ready(GrayPlanesDecoder),
+                PictureConditions::canvas(),
+            ),
+            processor,
+        );
         let mut compressor = Compressor::new();
         open_graphics_channel_confirming(
             &mut stage,
@@ -1251,6 +1634,7 @@ mod tests {
             "the gray picture: {:?}",
             pixels[0]
         );
+    }
     }
 
     #[test]
@@ -1304,9 +1688,10 @@ mod tests {
     // (b) ClearCodec fixture -> handler drain -> SharedFrame + packets
     // ------------------------------------------------------------------
 
+    for_each_graphics_processor! {
     #[test]
-    fn clearcodec_frames_reach_shared_frame_and_packets_with_matching_pixels() {
-        let (mut stage, mut image) = egfx_stage();
+    fn clearcodec_frames_reach_shared_frame_and_packets_with_matching_pixels(processor) {
+        let (mut stage, mut image) = egfx_stage(processor);
         let mut compressor = Compressor::new();
         open_graphics_channel(&mut stage, &mut image, &mut compressor);
 
@@ -1379,14 +1764,16 @@ mod tests {
         assert_eq!(regions3.len(), 1);
         assert_eq!(image.data(), expected2.as_slice());
     }
+    }
 
     // ------------------------------------------------------------------
     // (c) Allowed alternate codecs
     // ------------------------------------------------------------------
 
+    for_each_graphics_processor! {
     #[test]
-    fn planar_frames_decode_to_matching_pixels_rle_and_non_rle() {
-        let (mut stage, mut image) = egfx_stage();
+    fn planar_frames_decode_to_matching_pixels_rle_and_non_rle(processor) {
+        let (mut stage, mut image) = egfx_stage(processor);
         let mut compressor = Compressor::new();
         open_graphics_channel(&mut stage, &mut image, &mut compressor);
 
@@ -1404,10 +1791,12 @@ mod tests {
         assert_eq!(regions2.len(), 1);
         assert_eq!(image.data(), expected2.as_slice());
     }
+    }
 
+    for_each_graphics_processor! {
     #[test]
-    fn uncompressed_frames_decode_to_matching_pixels() {
-        let (mut stage, mut image) = egfx_stage();
+    fn uncompressed_frames_decode_to_matching_pixels(processor) {
+        let (mut stage, mut image) = egfx_stage(processor);
         let mut compressor = Compressor::new();
         open_graphics_channel(&mut stage, &mut image, &mut compressor);
 
@@ -1417,14 +1806,16 @@ mod tests {
         assert_eq!(regions, vec![full_inclusive_rect(W, H)]);
         assert_eq!(image.data(), expected.as_slice());
     }
+    }
 
     // ------------------------------------------------------------------
     // (d) Surface reset / resize
     // ------------------------------------------------------------------
 
+    for_each_graphics_processor! {
     #[test]
-    fn reset_graphics_resizes_image_and_full_refreshes_shared_frame() {
-        let (mut stage, mut image) = egfx_stage();
+    fn reset_graphics_resizes_image_and_full_refreshes_shared_frame(processor) {
+        let (mut stage, mut image) = egfx_stage(processor);
         let mut compressor = Compressor::new();
         open_graphics_channel(&mut stage, &mut image, &mut compressor);
 
@@ -1488,6 +1879,7 @@ mod tests {
         assert_eq!(parsed.rects, vec![(0, 0, 96, 64)]);
         assert_eq!(parsed.pixels, expected2);
     }
+    }
 
     // ------------------------------------------------------------------
     // (d-batch) Task 9.4: one drained batch's regions merge into ONE
@@ -1526,6 +1918,7 @@ mod tests {
         out
     }
 
+    for_each_graphics_processor! {
     /// DISJOINT dirty regions inside ONE drained update batch: a single
     /// kind-2 packet carries the merged bounding rectangle, and its
     /// payload holds the complete pixels of that rect â€” including the
@@ -1539,8 +1932,8 @@ mod tests {
     /// the session drain makes (`frame_batch::plan_batch` +
     /// `encode_image_update_packet` with the single merged rect).
     #[test]
-    fn batched_disjoint_regions_emit_one_bounding_kind2_packet_with_complete_pixels() {
-        let (mut stage, mut image) = egfx_stage();
+    fn batched_disjoint_regions_emit_one_bounding_kind2_packet_with_complete_pixels(processor) {
+        let (mut stage, mut image) = egfx_stage(processor);
         let mut compressor = Compressor::new();
         open_graphics_channel(&mut stage, &mut image, &mut compressor);
 
@@ -1639,13 +2032,15 @@ mod tests {
         let snapshot = sf.publish().expect("dirty after sync");
         assert_eq!(snapshot.data, composite);
     }
+    }
 
+    for_each_graphics_processor! {
     /// OVERLAPPING dirty regions inside one drained batch: the union is
     /// correct and the payload carries each pixel's FINAL composited
     /// value exactly once â€” no double-apply artifacts.
     #[test]
-    fn batched_overlapping_regions_union_once_with_final_pixels() {
-        let (mut stage, mut image) = egfx_stage();
+    fn batched_overlapping_regions_union_once_with_final_pixels(processor) {
+        let (mut stage, mut image) = egfx_stage(processor);
         let mut compressor = Compressor::new();
         open_graphics_channel(&mut stage, &mut image, &mut compressor);
 
@@ -1733,15 +2128,17 @@ mod tests {
         let snapshot = sf.publish().expect("dirty after sync");
         assert_eq!(snapshot.data, composite);
     }
+    }
 
     // ------------------------------------------------------------------
     // (e) GPU feed â€” SharedFrame publish() is exactly what GpuRenderer
     //     uploads to the wgpu texture (renderer/gpu.rs render()).
     // ------------------------------------------------------------------
 
+    for_each_graphics_processor! {
     #[test]
-    fn composited_output_publishes_to_shared_frame_snapshot_for_gpu_feed() {
-        let (mut stage, mut image) = egfx_stage();
+    fn composited_output_publishes_to_shared_frame_snapshot_for_gpu_feed(processor) {
+        let (mut stage, mut image) = egfx_stage(processor);
         let mut compressor = Compressor::new();
         open_graphics_channel(&mut stage, &mut image, &mut compressor);
 
@@ -1762,6 +2159,7 @@ mod tests {
             "the GPU texture upload source matches the decoded ClearCodec pixels"
         );
     }
+    }
 
     // ------------------------------------------------------------------
     // (f) Kinds: EGFX-sourced packets are exclusively kind 1/2 (no H.264
@@ -1769,9 +2167,10 @@ mod tests {
     //     pins the EGFX route's emission set.
     // ------------------------------------------------------------------
 
+    for_each_graphics_processor! {
     #[test]
-    fn egfx_route_emits_only_bitmap_packet_kinds() {
-        let (mut stage, mut image) = egfx_stage();
+    fn egfx_route_emits_only_bitmap_packet_kinds(processor) {
+        let (mut stage, mut image) = egfx_stage(processor);
         let mut compressor = Compressor::new();
         open_graphics_channel(&mut stage, &mut image, &mut compressor);
 
@@ -1791,6 +2190,7 @@ mod tests {
         );
         assert_ne!(kind, 3, "no H.264 transport packet may be produced");
     }
+    }
 
     // ------------------------------------------------------------------
     // (g) Task 9.3 (Req 9.6/9.7): terminal codec/decode error policy at
@@ -1802,21 +2202,19 @@ mod tests {
     /// The upstream `dropped_updates` counter of the wired graphics
     /// pipeline, sampled exactly like the session loop samples it.
     fn dropped_updates(stage: &mut ActiveStage) -> u64 {
-        stage
-            .get_dvc_mut::<GraphicsPipelineClient>()
-            .map(|mut gfx| gfx.processor_mut().dropped_updates())
-            .unwrap_or(0)
+        crate::rdp::egfx::dropped_updates(stage).expect("the graphics channel is open")
     }
 
+    for_each_graphics_processor! {
     /// Req 9.6: an AVC444 wire update arriving on the EGFX route is
     /// forwarded by upstream WITHOUT decoding (no H.264 decoder configured
     /// â€” the spike's client.rs L1098â€“1107 path) and Drift's policy turns
     /// it into a terminal actionable error: zero decode drops, terminal
     /// set, naming the variant.
     #[test]
-    fn avc444_arrival_is_forwarded_pre_decode_and_terminal() {
+    fn avc444_arrival_is_forwarded_pre_decode_and_terminal(processor) {
         let policy = Arc::new(CodecErrorPolicy::new());
-        let (mut stage, mut image) = egfx_stage_with_policy(&policy);
+        let (mut stage, mut image) = egfx_stage_with_policy(&policy, processor);
         let mut compressor = Compressor::new();
         open_graphics_channel(&mut stage, &mut image, &mut compressor);
 
@@ -1837,15 +2235,17 @@ mod tests {
             "says what the codec is: {terminal}"
         );
     }
+    }
 
+    for_each_graphics_processor! {
     /// Req 9.7 (spike observables): an undecodable supported-codec update
     /// counts exactly one upstream decode drop and does NOT trip the
     /// terminal by itself â€” the three-strike rule lives in the policy the
     /// session loop drives.
     #[test]
-    fn malformed_supported_codec_update_counts_one_drop_not_terminal() {
+    fn malformed_supported_codec_update_counts_one_drop_not_terminal(processor) {
         let policy = Arc::new(CodecErrorPolicy::new());
-        let (mut stage, mut image) = egfx_stage_with_policy(&policy);
+        let (mut stage, mut image) = egfx_stage_with_policy(&policy, processor);
         let mut compressor = Compressor::new();
         open_graphics_channel(&mut stage, &mut image, &mut compressor);
 
@@ -1878,7 +2278,9 @@ mod tests {
             "one failed frame is not terminal (Req 9.7: three consecutive)"
         );
     }
+    }
 
+    for_each_graphics_processor! {
     /// Research.md "Req 9.7 hook surfaces" recorded gap, PINNED (not
     /// worked around): a well-formed AVC420 arrival without an H.264
     /// decoder is silently skipped by pinned ironrdp-egfx 0.5.0
@@ -1890,9 +2292,9 @@ mod tests {
     /// bytes, which the task forbids. This test documents the residual so
     /// a future crate bump that adds the hook flips it RED.
     #[test]
-    fn wellformed_avc420_silent_skip_is_the_pinned_upstream_gap() {
+    fn wellformed_avc420_silent_skip_is_the_pinned_upstream_gap(processor) {
         let policy = Arc::new(CodecErrorPolicy::new());
-        let (mut stage, mut image) = egfx_stage_with_policy(&policy);
+        let (mut stage, mut image) = egfx_stage_with_policy(&policy, processor);
         let mut compressor = Compressor::new();
         open_graphics_channel(&mut stage, &mut image, &mut compressor);
 
@@ -1910,5 +2312,6 @@ mod tests {
             "pinned-gap pin: 0.5.0 produces no handler callback for AVC420 â€” \
              negotiation-time AVC_DISABLED (task 9.1) is its defense"
         );
+    }
     }
 }

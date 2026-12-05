@@ -25,10 +25,6 @@ use ironrdp_pdu::{PduError, PduErrorKind, PduResult, decode_err};
 
 /// Capacity of the decompressed-message buffer kept between messages; the
 /// upstream client keeps the same.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the session installs the tap (task 2.3)")
-)]
 const KEPT_MESSAGE_CAPACITY: usize = 16 * 1024;
 
 /// The graphics channel's processor, in front of the upstream client.
@@ -45,10 +41,6 @@ const KEPT_MESSAGE_CAPACITY: usize = 16 * 1024;
 /// [`zgfx::wrap_uncompressed`] splits a run longer than one segment into a
 /// multipart payload. Every PDU is forwarded at this stage, so a message is a
 /// single run.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the session installs the tap (task 2.3)")
-)]
 pub struct GfxTap {
     inner: GraphicsPipelineClient,
     decompressor: zgfx::Decompressor,
@@ -56,10 +48,6 @@ pub struct GfxTap {
     message: Vec<u8>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the session installs the tap (task 2.3)")
-)]
 impl GfxTap {
     /// A tap in front of `inner`, which keeps its handler and decoder.
     pub fn new(inner: GraphicsPipelineClient) -> Self {
@@ -130,10 +118,6 @@ impl fmt::Debug for GfxTap {
 /// every PDU of a payload before it handles any, so the walk covers the whole
 /// message before anything is forwarded; a message split into several runs
 /// is then still accepted or rejected as a whole.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the session installs the tap (task 2.3)")
-)]
 fn pdu_spans(message: &[u8]) -> DecodeResult<Vec<Range<usize>>> {
     let mut cursor = ReadCursor::new(message);
     let mut spans = Vec::new();

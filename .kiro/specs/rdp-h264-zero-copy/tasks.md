@@ -48,7 +48,7 @@ Review record: the independent task-graph review ran twice. The first pass gave 
   - Done when recorded and synthetic graphics streams (single and multipart messages, capability exchange, frame acknowledgements) give byte-equal replies and equal handler calls through the tap and through the upstream client alone.
   - _Boundary: GfxTap_
   - _Requirements: 8.1_
-- [ ] 2.3 Drain the pipeline from the session
+- [x] 2.3 Drain the pipeline from the session
   - With the tap installed (only when the picture path is not "conversion on the CPU"), the session composites the upstream pipeline into its image after each processed PDU, follows a graphics reset, forwards window updates, and presents the returned regions as it does for regions reported by the stage.
   - Done when the existing graphics tests of the session and of `egfx.rs` pass in both configurations and a differential test gives byte-equal images and equal presented regions for streams without H.264, with and without the tap.
   - _Boundary: integration (GfxTap, session)_
@@ -255,3 +255,8 @@ Review record: the independent task-graph review ran twice. The first pass gave 
 - Cost of the tap per graphics message, beyond the design's "one more copy": the tap's decompression, a short-lived copy of each update's bitmap made by the PDU walk (upstream has no header-only type, and `GfxPdu::decode` finds a PDU's end by reading its body), the newly allocated wrapped payload, and the inner decompressor's copies. It applies to every update of a host set to H.264 once 2.3 installs the tap; the measurement of 3.9 must show it, and the upstream proposal (group 5) should ask for a cheaper way.
 - For 2.4: once a message is forwarded in several runs, the replies of earlier runs must be dropped when a later run fails, as upstream drops every reply of a payload whose later PDU fails. `Differential::new` changes with `GfxTap::new`.
 - Known difference of the tap from upstream alone, on non-conforming input only: a single uncompressed segment above 256 MiB is accepted by upstream alone and refused through the tap.
+- 2.3 (5 December 2026): `egfx::GraphicsProcessor::for_picture` installs the tap only for "conversion on the GPU" or "no copy"; `egfx::GraphicsDrain` does after each processed PDU what `ActiveStage` does for its own pipeline (region, window updates, the whole-image repaint after a reset). The details and the frame counts show the path in effect (`PictureChoice::in_effect`, reason `NotBuilt`), which stays "conversion on the CPU" until 3.7 changes `in_effect`. The existing graphics tests run under both processors through `for_each_graphics_processor!`; `session/tap_differential.rs` compares two connections after every PDU.
+- The drain copies logic that is private in `ironrdp-session` 0.13 (`drain_graphics_pipeline`, `widen_to_full_refresh`): re-check on a version change. It does not cover graphics over a UDP tunnel, which 1-1 does not use.
+- For 3.8: the hook for leaving the GPU on a switch to the canvas is the `SessionCommand::UseCanvas` branch of `run_framed_session_loop`, before `self.use_canvas(Some(&image))`; the drain has the stage and the image there.
+- `session/tap_differential.rs` is pulled in with `include!`, so `cargo fmt` does not see it: run `rustfmt --edition 2024` on it by hand after editing. Test bodies inside `for_each_graphics_processor!` are not reformatted either.
+- Not seen on a real host: an H.264 session with `ONE_ONE_H264_PICTURE=convert` served by the tap, with reconnect, resize and RemoteApp windows.

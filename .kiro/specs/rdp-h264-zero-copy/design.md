@@ -48,6 +48,7 @@
 - A change of `SharedFrame`'s update contract or of how the render thread chooses the session to present.
 - A new reader of the session's CPU picture (it must pay back the held region first).
 - A new graphics command upstream that reads or writes surfaces.
+- Graphics carried over a UDP tunnel (`ActiveStage::process_dvc_tunnel`, Soft-Sync): the session's drain covers only the TCP path, which is the only one 1-1 uses today.
 
 ## Architecture
 

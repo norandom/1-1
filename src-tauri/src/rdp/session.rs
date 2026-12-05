@@ -1474,6 +1474,10 @@ impl SessionActor {
         use ironrdp_tokio::FramedWrite;
         let mut image =
             DecodedImage::new(PixelFormat::RgbA32, self.width as u16, self.height as u16);
+        // Drains the graphics pipeline into `image` when the tap serves the
+        // graphics channel (spec rdp-h264-zero-copy, task 2.3); lives as
+        // long as `active_stage`.
+        let mut graphics_drain = crate::rdp::egfx::GraphicsDrain::default();
 
         // Task 9.4 (design L316): surface dims already delivered to the UI
         // on this connection. `None` until the first frame — the initial
@@ -1588,7 +1592,7 @@ impl SessionActor {
                     // `received_at: None` preserves the pre-0.13 behavior: the
                     // timestamp only feeds upstream's new bandwidth auto-detect.
                     let process_started = std::time::Instant::now();
-                    let processed = desktop_updates::process(&mut active_stage, &mut image, action, &payload, activation_factory.io_channel_id());
+                    let processed = desktop_updates::process(&mut active_stage, &mut graphics_drain, &mut image, action, &payload, activation_factory.io_channel_id());
                     self.share_perf.received(process_started.elapsed());
                     self.share_perf.report(&self.id, &mut active_stage);
                     let (outputs, desktop) = match processed {
@@ -1623,9 +1627,7 @@ impl SessionActor {
                         IdlePreviewState::Live | IdlePreviewState::Preview | IdlePreviewState::Suppressed);
                     let graphics = codec_policy.take_graphics_activity();
                     if let Some(terminal) = codec_policy.evaluate_decode_outcome(
-                        active_stage
-                            .get_dvc_mut::<ironrdp_egfx::client::GraphicsPipelineClient>()
-                            .map(|mut gfx| gfx.processor_mut().dropped_updates()),
+                        crate::rdp::egfx::dropped_updates(&mut active_stage),
                     ) {
                         log::warn!(
                             "Session {} terminal codec/decode error: {}",
@@ -7523,8 +7525,12 @@ mod tests {
         mod manual_pause_traffic {
             include!("session/manual_pause_traffic.rs");
         }
+        mod tap_differential {
+            include!("session/tap_differential.rs");
+        }
         use super::*;
         use crate::rdp::client::ConnectionOutcome;
+        use crate::rdp::egfx::{GraphicsProcessor, for_each_graphics_processor};
         use ironrdp_core::{WriteBuf, encode_buf};
         use ironrdp_dvc::pdu::{CreateRequestPdu, DataPdu, DrdynvcDataPdu, DrdynvcServerPdu};
         use ironrdp_egfx::CHANNEL_NAME;
@@ -7786,6 +7792,7 @@ mod tests {
                         &mut result.static_channels,
                         DRDYNVC_CHANNEL_ID,
                         &policy,
+                        GraphicsProcessor::Upstream,
                     );
                     ConnectionOutcome::RealSessionLocal {
                         connection_result: Box::new(result),
@@ -7931,8 +7938,10 @@ mod tests {
             tag: &str,
             server_frames: Vec<Vec<u8>>,
             shared_frame: Arc<SharedFrame>,
+            processor: GraphicsProcessor,
         ) -> EgfxTestSession {
-            create_egfx_session_with_ack(manager, tag, server_frames, shared_frame, true).await
+            create_egfx_session_with_ack(manager, tag, server_frames, shared_frame, true, processor)
+                .await
         }
 
         /// The same script on the native path: frames go to the store only
@@ -7942,6 +7951,7 @@ mod tests {
             tag: &str,
             server_frames: Vec<Vec<u8>>,
             shared_frame: Arc<SharedFrame>,
+            processor: GraphicsProcessor,
         ) -> EgfxTestSession {
             create_egfx_session_on(
                 manager,
@@ -7951,6 +7961,7 @@ mod tests {
                 true,
                 true,
                 automatic(),
+                processor,
             )
             .await
         }
@@ -7971,6 +7982,7 @@ mod tests {
             server_frames: Vec<Vec<u8>>,
             shared_frame: Arc<SharedFrame>,
             auto_ack: bool,
+            processor: GraphicsProcessor,
         ) -> EgfxTestSession {
             create_egfx_session_on(
                 manager,
@@ -7980,13 +7992,15 @@ mod tests {
                 auto_ack,
                 false,
                 automatic(),
+                processor,
             )
             .await
         }
 
         /// `graphics` is what `attempt_rdp_connection_with_share` decided for
         /// the connection: its policy and decoder go into the scripted
-        /// connection's graphics pipeline.
+        /// connection's graphics pipeline, which `processor` serves.
+        #[allow(clippy::too_many_arguments)]
         async fn create_egfx_session_on(
             manager: &SessionManager,
             tag: &str,
@@ -7995,6 +8009,7 @@ mod tests {
             auto_ack: bool,
             native: bool,
             graphics: crate::rdp::h264::connection::GraphicsInForce,
+            processor: GraphicsProcessor,
         ) -> EgfxTestSession {
             let (events, events_rx) = RecordedEvents::new();
             let frame_sizes = Arc::new(StdMutex::new(Vec::new()));
@@ -8051,16 +8066,18 @@ mod tests {
                             // actor loop samples — mirroring
                             // `attempt_rdp_connection`'s connector-side
                             // creation and hand-off.
+                            use crate::rdp::h264::picture::PictureChoice;
                             let codec_policy = Arc::new(
                                 CodecErrorPolicy::for_codecs(graphics.codecs)
                                     .with_h264(graphics.h264.as_ref())
-                                    .with_picture(graphics.picture),
+                                    .with_picture(graphics.picture.map(PictureChoice::in_effect)),
                             );
                             crate::rdp::egfx::attach_to_stage_channels_with_decoder(
                                 &mut connection_result.static_channels,
                                 DRDYNVC_CHANNEL_ID,
                                 &codec_policy,
                                 graphics.decoder,
+                                processor,
                             );
                             ConnectionOutcome::RealSessionLocal {
                                 connection_result: Box::new(connection_result),
@@ -8137,7 +8154,7 @@ mod tests {
             }
         }
 
-        async fn verify_withheld_delivery(stall: bool) {
+        async fn verify_withheld_delivery(stall: bool, processor: GraphicsProcessor) {
             let manager = SessionManager::new();
             let base = expected_rgba(W, H);
             let mut expected = base.clone();
@@ -8164,6 +8181,7 @@ mod tests {
                 frames,
                 SharedFrame::new(u32::from(W), u32::from(H)),
                 false,
+                processor,
             )
             .await;
             wait_for_packets(&egfx, |n| n == 1).await;
@@ -8239,13 +8257,17 @@ mod tests {
             disconnect_and_wait(&egfx).await;
         }
 
+        for_each_graphics_processor! {
         #[tokio::test(start_paused = true)]
-        async fn egfx_delayed_ui_ack_preserves_latest_pixels() {
-            verify_withheld_delivery(false).await;
+        async fn egfx_delayed_ui_ack_preserves_latest_pixels(processor) {
+            verify_withheld_delivery(false, processor).await;
         }
+        }
+        for_each_graphics_processor! {
         #[tokio::test(start_paused = true)]
-        async fn egfx_dropped_ui_ack_stalls_and_full_refresh_recovers_latest_pixels() {
-            verify_withheld_delivery(true).await;
+        async fn egfx_dropped_ui_ack_stalls_and_full_refresh_recovers_latest_pixels(processor) {
+            verify_withheld_delivery(true, processor).await;
+        }
         }
 
         /// One parsed frame packet: kind byte, surface dims, dirty rects
@@ -8296,10 +8318,11 @@ mod tests {
             .await;
         }
 
+        for_each_graphics_processor! {
         /// The EGFX DVC route renders ClearCodec frames through the existing
         /// packet + SharedFrame paths with matching pixels (Req 9.2, 4.1).
         #[tokio::test(start_paused = true)]
-        async fn egfx_clearcodec_frame_reaches_packets_and_gpu_feed() {
+        async fn egfx_clearcodec_frame_reaches_packets_and_gpu_feed(processor) {
             let manager = SessionManager::new();
             let expected = expected_rgba(W, H);
             let egfx = create_egfx_session(
@@ -8307,6 +8330,7 @@ mod tests {
                 "egfx-clear",
                 egfx_server_frames(&expected),
                 SharedFrame::new(u32::from(W), u32::from(H)),
+                processor,
             )
             .await;
 
@@ -8341,6 +8365,7 @@ mod tests {
                 "egfx-clear-native",
                 egfx_server_frames(&expected),
                 SharedFrame::new(u32::from(W), u32::from(H)),
+                processor,
             )
             .await;
             wait_for_store(&native, 1).await;
@@ -8356,6 +8381,7 @@ mod tests {
                 "no IPC frames on the native path"
             );
             disconnect_and_wait(&native).await;
+        }
         }
 
         /// Stands in for Cisco's decoder: every picture is the fixture.
@@ -8394,8 +8420,9 @@ mod tests {
         // Spec rdp-terminal-graphics task 8 (requirements 4.7, 5.1): with
         // the decoder a host set to H.264 gets, AVC420 frames reach the
         // canvas, and the session details name the codec and the decoder.
+        for_each_graphics_processor! {
         #[tokio::test(start_paused = true)]
-        async fn egfx_avc420_frame_reaches_packets_and_the_details_name_the_decoder() {
+        async fn egfx_avc420_frame_reaches_packets_and_the_details_name_the_decoder(processor) {
             use crate::rdp::h264::connection::{ReadyDecoder, graphics_in_force};
             use crate::store::connections::GraphicsChoice;
             let manager = SessionManager::new();
@@ -8427,6 +8454,7 @@ mod tests {
                 true,
                 false,
                 graphics,
+                processor,
             )
             .await;
 
@@ -8444,11 +8472,13 @@ mod tests {
             assert_eq!(graphics.h264_not_offered, None);
             disconnect_and_wait(&egfx).await;
         }
+        }
 
         // Requirement 4.3: a host set to H.264 without a decoder connects as
         // Automatic, and the session details say why H.264 is not offered.
+        for_each_graphics_processor! {
         #[tokio::test(start_paused = true)]
-        async fn an_h264_host_without_a_decoder_connects_and_says_why() {
+        async fn an_h264_host_without_a_decoder_connects_and_says_why(processor) {
             use crate::rdp::h264::connection::{NotOffered, graphics_in_force};
             use crate::store::connections::GraphicsChoice;
             let manager = SessionManager::new();
@@ -8465,6 +8495,7 @@ mod tests {
                 true,
                 false,
                 graphics,
+                processor,
             )
             .await;
 
@@ -8478,6 +8509,7 @@ mod tests {
                 Some(crate::rdp::h264::connection::NOT_INSTALLED)
             );
             disconnect_and_wait(&egfx).await;
+        }
         }
 
         // Spec rdp-terminal-graphics task 9 (requirements 4.4, 4.7): a host
@@ -8533,6 +8565,8 @@ mod tests {
                     || unreachable!("RemoteFX asks for no decoder"),
                     crate::rdp::h264::picture::PictureConditions::canvas(),
                 ),
+                // RemoteFX registers no graphics channel processor at all.
+                GraphicsProcessor::Upstream,
             )
             .await;
 
@@ -8558,11 +8592,12 @@ mod tests {
             disconnect_and_wait(&egfx).await;
         }
 
+        for_each_graphics_processor! {
         /// Requirement 1.3: when the native layer fails, a running session
         /// switches to the canvas and sends its whole current picture once,
         /// without reconnecting.
         #[tokio::test(start_paused = true)]
-        async fn a_native_session_switches_to_the_canvas_with_one_full_frame() {
+        async fn a_native_session_switches_to_the_canvas_with_one_full_frame(processor) {
             let manager = SessionManager::new();
             let expected = expected_rgba(W, H);
             let native = create_egfx_native_session(
@@ -8570,6 +8605,7 @@ mod tests {
                 "egfx-switch",
                 egfx_server_frames(&expected),
                 SharedFrame::new(u32::from(W), u32::from(H)),
+                processor,
             )
             .await;
             wait_for_store(&native, 1).await;
@@ -8605,11 +8641,13 @@ mod tests {
             assert_eq!(native.packets.lock().unwrap().len(), 1);
             disconnect_and_wait(&native).await;
         }
+        }
 
+        for_each_graphics_processor! {
         /// Requirement 1.3 for the whole app: a runtime failure moves every
         /// running session to the canvas, each with its own full picture.
         #[tokio::test(start_paused = true)]
-        async fn a_runtime_fallback_moves_every_session_to_the_canvas() {
+        async fn a_runtime_fallback_moves_every_session_to_the_canvas(processor) {
             let manager = SessionManager::new();
             let expected = expected_rgba(W, H);
             let mut sessions = Vec::new();
@@ -8619,6 +8657,7 @@ mod tests {
                     tag,
                     egfx_server_frames(&expected),
                     SharedFrame::new(u32::from(W), u32::from(H)),
+                    processor,
                 )
                 .await;
                 wait_for_store(&native, 1).await;
@@ -8638,11 +8677,13 @@ mod tests {
                 disconnect_and_wait(native).await;
             }
         }
+        }
 
+        for_each_graphics_processor! {
         /// A server graphics reset (resize) resizes the decoded image, the
         /// SharedFrame follows, and the next frame repaints in full (Req 4.1).
         #[tokio::test(start_paused = true)]
-        async fn egfx_reset_graphics_resizes_shared_frame_and_repaints() {
+        async fn egfx_reset_graphics_resizes_shared_frame_and_repaints(processor) {
             let manager = SessionManager::new();
             let expected = expected_rgba(W, H);
             let expected2 = expected_rgba_after_resize(96, 64);
@@ -8687,6 +8728,7 @@ mod tests {
                 "egfx-reset",
                 server_frames.clone(),
                 SharedFrame::new(u32::from(W), u32::from(H)),
+                processor,
             )
             .await;
 
@@ -8745,6 +8787,7 @@ mod tests {
                 "egfx-reset-native",
                 server_frames,
                 SharedFrame::new(u32::from(W), u32::from(H)),
+                processor,
             )
             .await;
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
@@ -8767,7 +8810,9 @@ mod tests {
             assert!(native.packets.lock().unwrap().is_empty());
             disconnect_and_wait(&native).await;
         }
+        }
 
+        for_each_graphics_processor! {
         /// Task 9.4 (design L316; Reqs 4.1/4.4/9.8): the initial delivery
         /// after surface creation is a full kind-1 frame; each subsequent
         /// drained batch emits ONE kind-2 packet scoped to THAT batch's
@@ -8775,7 +8820,7 @@ mod tests {
         /// SharedFrame ends holding the complete composited image —
         /// disjoint updates accumulate without losing pixels.
         #[tokio::test(start_paused = true)]
-        async fn egfx_partial_batches_keep_their_own_bounding_rects() {
+        async fn egfx_partial_batches_keep_their_own_bounding_rects(processor) {
             let manager = SessionManager::new();
             let base = expected_rgba(W, H);
             let color_a: [u8; 3] = [9, 130, 240];
@@ -8801,6 +8846,7 @@ mod tests {
                 "egfx-batch",
                 server_frames.clone(),
                 SharedFrame::new(u32::from(W), u32::from(H)),
+                processor,
             )
             .await;
 
@@ -8841,6 +8887,7 @@ mod tests {
                 "egfx-batch-native",
                 server_frames,
                 SharedFrame::new(u32::from(W), u32::from(H)),
+                processor,
             )
             .await;
             wait_for_store(&native, 3).await;
@@ -8852,6 +8899,7 @@ mod tests {
             assert_eq!(snapshot.data, composite);
             assert!(native.packets.lock().unwrap().is_empty());
             disconnect_and_wait(&native).await;
+        }
         }
 
         // ------------------------------------------------------------------
@@ -8980,12 +9028,13 @@ mod tests {
             );
         }
 
+        for_each_graphics_processor! {
         /// Req 9.6: an AVC444 wire update arriving on the EGFX route ends
         /// the session with an actionable codec error — no decode attempt
         /// (upstream forwards it pre-decode), no retry/reconnect, and a
         /// subsequent Connect gesture is admitted again (task 7.1).
         #[tokio::test(start_paused = true)]
-        async fn egfx_avc444_update_terminates_session_without_retry() {
+        async fn egfx_avc444_update_terminates_session_without_retry(processor) {
             let manager = SessionManager::new();
             let mut compressor = Compressor::new();
             let mut extra = Vec::new();
@@ -8995,6 +9044,7 @@ mod tests {
                 "egfx-avc-terminal",
                 opened_channel_frames(1, extra),
                 SharedFrame::new(u32::from(W), u32::from(H)),
+                processor,
             )
             .await;
 
@@ -9075,11 +9125,13 @@ mod tests {
                 "terminal entries restart in place (Req 11.9)"
             );
         }
+        }
 
+        for_each_graphics_processor! {
         /// Req 9.7: three CONSECUTIVE failed frames terminate the session
         /// with a decode error — no retry, single dial.
         #[tokio::test(start_paused = true)]
-        async fn egfx_three_consecutive_decode_failures_terminate() {
+        async fn egfx_three_consecutive_decode_failures_terminate(processor) {
             let manager = SessionManager::new();
             let mut compressor = Compressor::new();
             let mut extra = Vec::new();
@@ -9095,6 +9147,7 @@ mod tests {
                 "egfx-decode-terminal",
                 opened_channel_frames(1, extra),
                 SharedFrame::new(u32::from(W), u32::from(H)),
+                processor,
             )
             .await;
 
@@ -9109,14 +9162,16 @@ mod tests {
             );
             assert_no_retry(&egfx);
         }
+        }
 
+        for_each_graphics_processor! {
         /// Req 9.7 exact counter semantics: fail, fail, SUCCESS, fail, fail
         /// stays alive (the success reset the counter); only three
         /// CONSECUTIVE failures terminate. Liveness is observed through the
         /// successful frames' packets — a premature terminal would stop
         /// the later packets.
         #[tokio::test(start_paused = true)]
-        async fn egfx_successful_decode_resets_failure_counter() {
+        async fn egfx_successful_decode_resets_failure_counter(processor) {
             let manager = SessionManager::new();
             let mut compressor = Compressor::new();
             let good_wire = || clearcodec_wire(&expected_rgba(W, H), W, H);
@@ -9144,6 +9199,7 @@ mod tests {
                 "egfx-decode-reset",
                 opened_channel_frames(1, extra),
                 SharedFrame::new(u32::from(W), u32::from(H)),
+                processor,
             )
             .await;
 
@@ -9174,12 +9230,14 @@ mod tests {
             );
             assert_no_retry(&egfx);
         }
+        }
 
+        for_each_graphics_processor! {
         /// Req 2.3 guard: with the terminal policy wired, an ordinary
         /// transport drop (server EOF) still runs the reconnect loop —
         /// codec terminals and transport loss stay distinct.
         #[tokio::test(start_paused = true)]
-        async fn egfx_transport_drop_still_reconnects() {
+        async fn egfx_transport_drop_still_reconnects(processor) {
             let manager = SessionManager::new();
             let mut server_frames = opened_channel_frames(1, Vec::new());
 
@@ -9215,6 +9273,7 @@ mod tests {
                                 &mut connection_result.static_channels,
                                 DRDYNVC_CHANNEL_ID,
                                 &codec_policy,
+                                processor,
                             );
                             ConnectionOutcome::RealSessionLocal {
                                 connection_result: Box::new(connection_result),
@@ -9300,6 +9359,7 @@ mod tests {
                 .send(SessionCommand::Disconnect)
                 .await
                 .expect("disconnect accepted");
+        }
         }
     }
 }

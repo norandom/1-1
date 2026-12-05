@@ -96,6 +96,7 @@ fn manual_redraw_counts_decoded_bitmaps_and_excludes_cursor_marker_and_dropped_u
     connection.enable_server_pointer = true;
     connection.pointer_software_rendering = true;
     let mut stage = crate::rdp::client::active_stage_from_connection_result(connection);
+    let mut drain = crate::rdp::egfx::GraphicsDrain::default();
     let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
     let pointer = encode_vec(&PointerAttribute {
         xor_bpp: 24,
@@ -135,6 +136,7 @@ fn manual_redraw_counts_decoded_bitmaps_and_excludes_cursor_marker_and_dropped_u
     };
     let (out, desktop) = desktop_updates::process(
         &mut stage,
+        &mut drain,
         &mut image,
         ironrdp_pdu::Action::FastPath,
         &wire(&bundle),
@@ -161,6 +163,7 @@ fn manual_redraw_counts_decoded_bitmaps_and_excludes_cursor_marker_and_dropped_u
     assert!(
         desktop_updates::process(
             &mut stage,
+            &mut drain,
             &mut image,
             ironrdp_pdu::Action::FastPath,
             &wire(&bundle),
@@ -202,6 +205,7 @@ fn manual_redraw_counts_decoded_bitmaps_and_excludes_cursor_marker_and_dropped_u
     assert!(
         desktop_updates::process(
             &mut stage,
+            &mut drain,
             &mut image,
             ironrdp_pdu::Action::X224,
             &update,
@@ -216,6 +220,7 @@ fn manual_redraw_counts_decoded_bitmaps_and_excludes_cursor_marker_and_dropped_u
     let pointer = mcs(share(ShareDataPduType::Pointer, &slow_pointer));
     let (out, desktop) = desktop_updates::process(
         &mut stage,
+        &mut drain,
         &mut image,
         ironrdp_pdu::Action::X224,
         &pointer,

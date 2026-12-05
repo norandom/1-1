@@ -14,6 +14,7 @@ use ironrdp_session::{
 };
 
 use crate::rdp::codec_policy::FastPathCodec;
+use crate::rdp::egfx::GraphicsDrain;
 
 /// A new output begins as transparent zero. Check completed copies for actual
 /// pixels. A software cursor preserves destination alpha, except its invert
@@ -228,6 +229,7 @@ fn first_on_channel(channel_id: u16, bytes: usize) {
 
 fn process_x224(
     stage: &mut ActiveStage,
+    drain: &mut GraphicsDrain,
     image: &mut DecodedImage,
     payload: &[u8],
     io_channel_id: u16,
@@ -245,7 +247,7 @@ fn process_x224(
         .ok()
         .filter(|ctx| ctx.channel_id == io_channel_id)
     else {
-        return Ok((stage.process(image, Action::X224, payload, None)?, desktop));
+        return Ok((drain.process(stage, image, Action::X224, payload)?, desktop));
     };
     // MS-RDPBCGR TS_SHAREDATAHEADER. The uncompressed pduType2 at offset 14
     // distinguishes an Update from a software Pointer even under bulk compression.
@@ -271,7 +273,7 @@ fn process_x224(
     if part_len(remaining).is_none_or(|len| len == remaining.len())
         || remaining.get(2..4) == Some(&[0, 0])
     {
-        let outputs = stage.process(image, Action::X224, payload, None)?;
+        let outputs = drain.process(stage, image, Action::X224, payload)?;
         observe(remaining, &outputs, &mut desktop);
         return Ok((outputs, desktop));
     }
@@ -287,7 +289,7 @@ fn process_x224(
             user_data: part.into(),
         })))
         .map_err(SessionError::encode)?;
-        let part_outputs = stage.process(image, Action::X224, &frame, None)?;
+        let part_outputs = drain.process(stage, image, Action::X224, &frame)?;
         observe(part, &part_outputs, &mut desktop);
         outputs.extend(part_outputs);
         remaining = rest;
@@ -295,8 +297,11 @@ fn process_x224(
     Ok((outputs, desktop))
 }
 
+/// Processes one server PDU through `stage`, and through `drain` for the
+/// graphics pipeline when the tap serves the graphics channel.
 pub(super) fn process(
     stage: &mut ActiveStage,
+    drain: &mut GraphicsDrain,
     image: &mut DecodedImage,
     action: Action,
     payload: &[u8],
@@ -304,14 +309,14 @@ pub(super) fn process(
 ) -> SessionResult<(Vec<ActiveStageOutput>, DesktopUpdate)> {
     let mut desktop = DesktopUpdate::default();
     if action != Action::FastPath {
-        return process_x224(stage, image, payload, io_channel_id);
+        return process_x224(stage, drain, image, payload, io_channel_id);
     }
     let mut cursor = ReadCursor::new(payload);
     let header = decode_cursor::<FastPathHeader>(&mut cursor).map_err(SessionError::decode)?;
     let first = cursor.remaining();
     let parsed = decode_cursor::<FastPathUpdatePdu>(&mut cursor);
     if cursor.is_empty() || parsed.is_err() {
-        let outputs = stage.process(image, action, payload, None)?;
+        let outputs = drain.process(stage, image, action, payload)?;
         if let Ok(update) = parsed {
             desktop.observe_fast_path(&update, &outputs);
         }
@@ -333,7 +338,7 @@ pub(super) fn process(
         let mut frame =
             encode_vec(&FastPathHeader::new(header.flags, len)).map_err(SessionError::encode)?;
         frame.extend_from_slice(&start[..len]);
-        let part = stage.process(image, action, &frame, None)?;
+        let part = drain.process(stage, image, action, &frame)?;
         if let Ok(update) = parsed {
             desktop.observe_fast_path(&update, &part);
             outputs.extend(part);
@@ -488,6 +493,7 @@ mod tests {
         let mut stage = crate::rdp::client::active_stage_from_connection_result(
             crate::rdp::baseline::synthetic_connection_result(W, H),
         );
+        let mut drain = GraphicsDrain::default();
         let mut image = DecodedImage::new(PixelFormat::RgbA32, W, H);
         let frame = surface_frame(3, W, H, &remotefx_gray_tile_message(W, H));
         // The first fragment ends inside the RemoteFX data, past the header.
@@ -504,6 +510,7 @@ mod tests {
         ] {
             let (outputs, desktop) = process(
                 &mut stage,
+                &mut drain,
                 &mut image,
                 Action::FastPath,
                 &wire(&update(fragmentation, UpdateCode::SurfaceCommands, data)),

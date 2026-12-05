@@ -1,0 +1,780 @@
+// Spec rdp-h264-zero-copy, task 2.3 (requirements 1.5 and 8.1; design
+// "GfxTap", Validation and Risk): what the session does with graphics is the
+// same whether the upstream client serves the graphics channel and
+// `ActiveStage` drains it, or the tap serves it and the session drains it
+// (`egfx::GraphicsDrain`).
+//
+// The same server PDUs go to two connections, each processed as the session
+// loop processes them (`desktop_updates::process`). After every PDU,
+// everything the loop acts on must be equal: the outputs in order (the
+// replies with their bytes, the graphics regions, the window updates with
+// their pixels), what the PDU drew, the graphics activity and details the
+// handler reported, upstream's drop count, the image, and the plan handed to
+// presentation. The actor tests at the end compare what reaches the canvas
+// and the native layer's store.
+
+use super::super::real_session_reactivation::bitmap_wire_frames;
+use super::*;
+use crate::rdp::codec_policy::{CopyDamage, FastPathCodec, GraphicsObservation, H264Counts};
+use crate::rdp::egfx::GraphicsDrain;
+use crate::rdp::h264::connection::{GraphicsInForce, ReadyDecoder, graphics_in_force};
+use crate::rdp::h264::picture::{PictureChoice, PictureConditions, PictureOverride};
+use crate::renderer::picture::PicturePath;
+use crate::store::connections::GraphicsChoice;
+use ironrdp_egfx::pdu::{
+    CacheToSurfacePdu, Color, DeleteSurfacePdu, MapSurfaceToWindowPdu, Point, SolidFillPdu,
+    SurfaceToCachePdu, SurfaceToSurfacePdu,
+};
+use ironrdp_graphics::image_processing::PixelFormat as ImageFormat;
+use ironrdp_pdu::Action;
+use ironrdp_pdu::geometry::InclusiveRectangle;
+use ironrdp_session::image::DecodedImage;
+use ironrdp_session::{ActiveStage, ActiveStageOutput};
+
+/// Pixel bytes: compared in full, shown by length and checksum.
+#[derive(PartialEq)]
+struct Pixels(Vec<u8>);
+
+impl std::fmt::Debug for Pixels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let checksum = self.0.iter().fold(0x811c_9dc5_u32, |hash, byte| {
+            (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193)
+        });
+        write!(f, "{} bytes, FNV-1a {checksum:#010x}", self.0.len())
+    }
+}
+
+/// What the graphics handler reported for one PDU (`take_graphics_activity`).
+#[derive(Debug, PartialEq)]
+struct Activity {
+    bitmap_delivered: bool,
+    copy_damage: &'static str,
+    completed_paint: bool,
+    output_reset: bool,
+}
+
+/// Everything the session loop acts on after one PDU.
+#[derive(Debug, PartialEq)]
+struct Step {
+    /// Each output in order, as the loop matches on it.
+    outputs: Vec<String>,
+    /// The graphics regions among them, in order.
+    regions: Vec<InclusiveRectangle>,
+    painted: bool,
+    pointer_seen: bool,
+    bytes: usize,
+    codecs: Vec<FastPathCodec>,
+    activity: Activity,
+    observation: GraphicsObservation,
+    h264: H264Counts,
+    dropped: Option<u64>,
+    size: (u16, u16),
+    image: Pixels,
+    /// The plan the loop hands to presentation (`present_image_update`).
+    plan: Option<frame_batch::BatchPlan>,
+}
+
+impl Step {
+    fn window_updates(&self) -> usize {
+        self.outputs
+            .iter()
+            .filter(|output| output.starts_with("WindowSurfaceUpdates"))
+            .count()
+    }
+}
+
+/// One connection as the session loop holds it.
+struct Connection {
+    stage: ActiveStage,
+    drain: GraphicsDrain,
+    image: DecodedImage,
+    policy: Arc<CodecErrorPolicy>,
+    io_channel_id: u16,
+    /// The loop's `self.width`/`self.height`.
+    size: (u16, u16),
+    /// The loop's `delivered_surface`.
+    delivered: Option<(u16, u16)>,
+}
+
+impl Connection {
+    /// A connection whose graphics are `graphics`, served by `processor`, as
+    /// `attempt_rdp_connection_with_share` sets it up.
+    fn new(graphics: GraphicsInForce, processor: GraphicsProcessor) -> Self {
+        let policy = Arc::new(
+            CodecErrorPolicy::for_codecs(graphics.codecs)
+                .with_h264(graphics.h264.as_ref())
+                .with_picture(graphics.picture.map(PictureChoice::in_effect)),
+        );
+        let mut result = crate::rdp::baseline::synthetic_connection_result(W, H);
+        let io_channel_id = result.activation_factory.io_channel_id();
+        crate::rdp::egfx::attach_to_stage_channels_with_decoder(
+            &mut result.static_channels,
+            DRDYNVC_CHANNEL_ID,
+            &policy,
+            graphics.decoder,
+            processor,
+        );
+        let mut stage = crate::rdp::client::active_stage_from_connection_result(result);
+        let upstream_registered = stage
+            .get_svc_processor::<ironrdp_dvc::DrdynvcClient>()
+            .expect("drdynvc registered")
+            .has_registered_dvc::<ironrdp_egfx::client::GraphicsPipelineClient>();
+        assert_eq!(
+            upstream_registered,
+            processor == GraphicsProcessor::Upstream,
+            "the stage finds the upstream client only when it serves the channel"
+        );
+        Self {
+            stage,
+            drain: GraphicsDrain::default(),
+            image: DecodedImage::new(ImageFormat::RgbA32, W, H),
+            policy,
+            io_channel_id,
+            size: (W, H),
+            delivered: None,
+        }
+    }
+
+    fn process(&mut self, action: Action, frame: &[u8]) -> Step {
+        let (outputs, desktop) = desktop_updates::process(
+            &mut self.stage,
+            &mut self.drain,
+            &mut self.image,
+            action,
+            frame,
+            self.io_channel_id,
+        )
+        .expect("the server PDU processes");
+        let activity = self.policy.take_graphics_activity();
+        let regions: Vec<_> = outputs
+            .iter()
+            .filter_map(|output| match output {
+                ActiveStageOutput::GraphicsUpdate(region) => Some(region.clone()),
+                _ => None,
+            })
+            .collect();
+        // As the loop: a reset or a new size presents the whole surface again.
+        let surface = (self.image.width(), self.image.height());
+        if activity.output_reset || surface != self.size {
+            self.delivered = None;
+        }
+        self.size = surface;
+        let plan = frame_batch::plan_batch(&regions, surface, self.delivered);
+        if plan.is_some() {
+            self.delivered = Some(surface);
+        }
+        Step {
+            outputs: outputs.iter().map(|output| format!("{output:?}")).collect(),
+            regions,
+            painted: desktop.painted,
+            pointer_seen: desktop.pointer_seen,
+            bytes: desktop.bytes,
+            codecs: desktop.codecs,
+            activity: Activity {
+                bitmap_delivered: activity.bitmap_delivered,
+                copy_damage: match activity.copy_damage {
+                    CopyDamage::None => "none",
+                    CopyDamage::WithBlankMap => "with blank map",
+                    CopyDamage::Direct => "direct",
+                },
+                completed_paint: activity.completed_paint,
+                output_reset: activity.output_reset,
+            },
+            observation: self.policy.observation(),
+            h264: self.policy.h264_counts(),
+            dropped: crate::rdp::egfx::dropped_updates(&mut self.stage),
+            size: surface,
+            image: Pixels(self.image.data().to_vec()),
+            plan,
+        }
+    }
+}
+
+/// The same connection twice: served by the upstream client, and by the tap.
+struct Pair {
+    upstream: Connection,
+    tap: Connection,
+    /// The server's ZGFX compressor; it compresses where that is smaller.
+    compressor: Compressor,
+}
+
+impl Pair {
+    fn new(graphics: impl Fn() -> GraphicsInForce) -> Self {
+        Self {
+            upstream: Connection::new(graphics(), GraphicsProcessor::Upstream),
+            tap: Connection::new(graphics(), GraphicsProcessor::Tap),
+            compressor: Compressor::new(),
+        }
+    }
+
+    /// Both connections process `frame`; asserts that the session acts the
+    /// same on both and returns what it acts on.
+    #[track_caller]
+    fn send(&mut self, action: Action, frame: &[u8]) -> Step {
+        let upstream = self.upstream.process(action, frame);
+        let tap = self.tap.process(action, frame);
+        assert_eq!(
+            upstream, tap,
+            "the tap's connection differs from upstream's"
+        );
+        upstream
+    }
+
+    /// One graphics message carrying `pdus`.
+    #[track_caller]
+    fn gfx(&mut self, pdus: &[GfxPdu]) -> Step {
+        let mut buf = WriteBuf::new();
+        for pdu in pdus {
+            encode_buf(pdu, &mut buf).expect("GfxPdu encodes");
+        }
+        let wrapped =
+            compress_and_wrap_egfx(buf.filled(), &mut self.compressor, CompressionMode::Auto)
+                .expect("zgfx wrap");
+        let frame = dvc_frame(&DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(
+            GFX_DVC_CHANNEL_ID,
+            wrapped,
+        ))));
+        self.send(Action::X224, &frame)
+    }
+
+    /// One graphics frame of `commands` in one message.
+    #[track_caller]
+    fn frame(&mut self, frame_id: u32, commands: Vec<GfxPdu>) -> Step {
+        self.gfx(&framed(frame_id, commands))
+    }
+
+    /// The server opens the graphics channel and confirms `confirm`.
+    #[track_caller]
+    fn open(&mut self, confirm: &ironrdp_egfx::pdu::CapabilitySet) {
+        let created = self.send(
+            Action::X224,
+            &dvc_frame(&DrdynvcServerPdu::Create(CreateRequestPdu::new(
+                GFX_DVC_CHANNEL_ID,
+                CHANNEL_NAME.to_owned(),
+            ))),
+        );
+        assert!(
+            created
+                .outputs
+                .iter()
+                .any(|o| o.starts_with("ResponseFrame")),
+            "the channel answers its creation: {:?}",
+            created.outputs
+        );
+        self.gfx(&[GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu(
+            RawCapabilitySet::from(confirm),
+        ))]);
+    }
+
+    /// A fast-path bitmap at the origin, as a host without the graphics
+    /// pipeline or a server pointer sends it.
+    #[track_caller]
+    fn fast_path_bitmap(&mut self, width: u16, height: u16) -> Step {
+        let rect = crate::rdp::baseline::full_frame_rect(width, height);
+        let rows = vec![0xf8; usize::from(width) * usize::from(height) * 2];
+        let mut last = None;
+        for frame in bitmap_wire_frames(rect, &rows) {
+            last = Some(self.send(Action::FastPath, &frame));
+        }
+        last.expect("one bitmap frame at least")
+    }
+}
+
+/// StartFrame, `commands`, EndFrame.
+fn framed(frame_id: u32, commands: Vec<GfxPdu>) -> Vec<GfxPdu> {
+    let mut pdus = vec![GfxPdu::StartFrame(StartFramePdu {
+        timestamp: Timestamp {
+            milliseconds: 0,
+            seconds: 0,
+            minutes: 0,
+            hours: 0,
+        },
+        frame_id,
+    })];
+    pdus.extend(commands);
+    pdus.push(GfxPdu::EndFrame(EndFramePdu { frame_id }));
+    pdus
+}
+
+fn reset(width: u16, height: u16) -> GfxPdu {
+    GfxPdu::ResetGraphics(ResetGraphicsPdu {
+        width: u32::from(width),
+        height: u32::from(height),
+        monitors: Vec::new(),
+    })
+}
+
+fn create_surface(surface_id: u16, width: u16, height: u16) -> GfxPdu {
+    GfxPdu::CreateSurface(CreateSurfacePdu {
+        surface_id,
+        width,
+        height,
+        pixel_format: PixelFormat::XRgb,
+    })
+}
+
+fn map_to_output(surface_id: u16) -> GfxPdu {
+    GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
+        surface_id,
+        output_origin_x: 0,
+        output_origin_y: 0,
+    })
+}
+
+fn rect(left: u16, top: u16, width: u16, height: u16) -> ExclusiveRectangle {
+    ExclusiveRectangle {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+/// A planar (RDP6) update of `rgba` at `destination` on surface 1.
+fn planar_wire(rgba: &[u8], destination: ExclusiveRectangle) -> GfxPdu {
+    use ironrdp_graphics::rdp6::{BitmapStreamEncoder, RgbChannels};
+    let (width, height) = (
+        destination.right - destination.left,
+        destination.bottom - destination.top,
+    );
+    let (pixels, _) = rgba.as_chunks::<4>();
+    let rgb: Vec<u8> = pixels.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let mut encoded = vec![0u8; rgb.len() * 4 + 64];
+    let len = BitmapStreamEncoder::new(usize::from(width), usize::from(height))
+        .encode_bitmap::<RgbChannels>(&rgb, &mut encoded, true)
+        .expect("planar encode");
+    encoded.truncate(len);
+    GfxPdu::WireToSurface1(WireToSurface1Pdu {
+        surface_id: 1,
+        codec_id: Codec1Type::Planar,
+        pixel_format: PixelFormat::XRgb,
+        destination_rectangle: destination,
+        bitmap_data: encoded,
+    })
+}
+
+/// An uncompressed update of `rgba` at `destination` on `surface_id`.
+fn uncompressed_wire(surface_id: u16, rgba: &[u8], destination: ExclusiveRectangle) -> GfxPdu {
+    GfxPdu::WireToSurface1(WireToSurface1Pdu {
+        surface_id,
+        codec_id: Codec1Type::Uncompressed,
+        pixel_format: PixelFormat::XRgb,
+        destination_rectangle: destination,
+        bitmap_data: clearcodec_bgra(rgba),
+    })
+}
+
+fn solid_fill(surface_id: u16, rectangles: Vec<ExclusiveRectangle>) -> GfxPdu {
+    GfxPdu::SolidFill(SolidFillPdu {
+        surface_id,
+        fill_pixel: Color {
+            b: 30,
+            g: 160,
+            r: 220,
+            xa: 0,
+        },
+        rectangles,
+    })
+}
+
+fn without_avc() -> ironrdp_egfx::pdu::CapabilitySet {
+    ironrdp_egfx::pdu::CapabilitySet::V10_7 {
+        flags: ironrdp_egfx::pdu::CapabilitiesV107Flags::AVC_DISABLED
+            | ironrdp_egfx::pdu::CapabilitiesV107Flags::SMALL_CACHE,
+    }
+}
+
+fn whole(width: u16, height: u16) -> InclusiveRectangle {
+    InclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: width - 1,
+        bottom: height - 1,
+    }
+}
+
+// Surface creation and mapping, ClearCodec, planar and uncompressed frames,
+// solid fill, surface-to-surface and cache commands, a surface mapped to a
+// RemoteApp window, a dropped update, resets to other sizes with and without
+// a paint in the same message, fast-path bitmaps after a reset, and a reset
+// before the channel closes.
+#[test]
+fn streams_without_h264_act_the_same_with_and_without_the_tap() {
+    let mut pair = Pair::new(|| {
+        graphics_in_force(
+            GraphicsChoice::Automatic,
+            || unreachable!("Automatic asks for no decoder"),
+            PictureConditions::canvas(),
+        )
+    });
+    pair.open(&without_avc());
+    let setup = pair.gfx(&[reset(W, H), create_surface(1, W, H), map_to_output(1)]);
+    assert!(setup.activity.output_reset);
+
+    // The first paint after the reset covers the whole output.
+    let base = expected_rgba(W, H);
+    let first = pair.frame(
+        1,
+        vec![GfxPdu::WireToSurface1(clearcodec_wire(&base, W, H))],
+    );
+    assert_eq!(first.regions, vec![whole(W, H)]);
+    assert_eq!(first.image, Pixels(base.clone()));
+    assert!(first.plan.as_ref().is_some_and(|plan| plan.full_refresh));
+    assert!(
+        first.outputs.iter().any(|o| o.starts_with("ResponseFrame")),
+        "the frame is acknowledged"
+    );
+
+    // Planar and uncompressed in one frame: one union region.
+    let second = pair.frame(
+        2,
+        vec![
+            planar_wire(&solid_rgba(16, 16, [9, 130, 240]), rect(8, 8, 16, 16)),
+            uncompressed_wire(1, &solid_rgba(8, 8, [240, 9, 130]), rect(40, 40, 8, 8)),
+        ],
+    );
+    assert_eq!(
+        second.regions,
+        vec![InclusiveRectangle {
+            left: 8,
+            top: 8,
+            right: 47,
+            bottom: 47
+        }]
+    );
+    assert!(second.plan.as_ref().is_some_and(|plan| !plan.full_refresh));
+
+    // Solid fill, a copy within the surface, a cache store and a cache use.
+    let third = pair.frame(
+        3,
+        vec![
+            solid_fill(1, vec![rect(0, 0, 4, 4), rect(60, 60, 4, 4)]),
+            GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+                source_surface_id: 1,
+                destination_surface_id: 1,
+                source_rectangle: rect(8, 8, 16, 16),
+                destination_points: vec![Point { x: 30, y: 2 }],
+            }),
+            GfxPdu::SurfaceToCache(SurfaceToCachePdu {
+                surface_id: 1,
+                cache_key: 0x0102_0304_0506_0708,
+                cache_slot: 3,
+                source_rectangle: rect(40, 40, 8, 8),
+            }),
+            GfxPdu::CacheToSurface(CacheToSurfacePdu {
+                cache_slot: 3,
+                surface_id: 1,
+                destination_points: vec![Point { x: 2, y: 50 }],
+            }),
+        ],
+    );
+    assert!(!third.regions.is_empty(), "the commands change the output");
+    assert_ne!(third.image, second.image);
+
+    // A surface mapped to a RemoteApp window: its updates are window updates,
+    // not part of the image.
+    pair.gfx(&[
+        create_surface(2, 32, 32),
+        GfxPdu::MapSurfaceToWindow(MapSurfaceToWindowPdu {
+            surface_id: 2,
+            window_id: 42,
+            mapped_width: 32,
+            mapped_height: 32,
+        }),
+    ]);
+    let window = pair.frame(
+        4,
+        vec![uncompressed_wire(
+            2,
+            &solid_rgba(32, 32, [1, 2, 3]),
+            rect(0, 0, 32, 32),
+        )],
+    );
+    assert_eq!(window.window_updates(), 1, "{:?}", window.outputs);
+    assert_eq!(window.image, third.image);
+    pair.gfx(&[GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 2 })]);
+
+    // An update that does not decode is dropped and counted.
+    let bad = pair.frame(
+        5,
+        vec![GfxPdu::WireToSurface1(WireToSurface1Pdu {
+            surface_id: 1,
+            codec_id: Codec1Type::ClearCodec,
+            pixel_format: PixelFormat::XRgb,
+            destination_rectangle: full_rect(W, H),
+            bitmap_data: vec![0xAB; 8],
+        })],
+    );
+    assert_eq!(bad.dropped, Some(1));
+
+    // A reset alone: the image takes the new size and nothing is painted yet.
+    let resized = pair.gfx(&[reset(96, 80)]);
+    assert_eq!(resized.size, (96, 80));
+    assert!(resized.activity.output_reset);
+    // The next graphics update, here a fast-path bitmap, covers the whole
+    // output, and the one after it only itself.
+    let widened = pair.fast_path_bitmap(64, 64);
+    assert_eq!(widened.regions, vec![whole(96, 80)]);
+    assert!(widened.plan.as_ref().is_some_and(|plan| plan.full_refresh));
+    let narrow = pair.fast_path_bitmap(64, 64);
+    assert_eq!(narrow.regions, vec![whole(64, 64)]);
+
+    // The new surface, then a reset and a paint in one message.
+    pair.gfx(&[create_surface(1, 96, 80), map_to_output(1)]);
+    pair.frame(
+        6,
+        vec![GfxPdu::WireToSurface1(sub_rect_clearcodec_wire(
+            [7, 7, 7],
+            4,
+            4,
+            8,
+            8,
+        ))],
+    );
+    let later = expected_rgba_after_resize(80, 64);
+    let mut message = vec![reset(80, 64), create_surface(1, 80, 64), map_to_output(1)];
+    message.extend(framed(
+        7,
+        vec![GfxPdu::WireToSurface1(clearcodec_wire(&later, 80, 64))],
+    ));
+    let repainted = pair.gfx(&message);
+    assert_eq!(repainted.size, (80, 64));
+    assert_eq!(repainted.regions, vec![whole(80, 64)]);
+    assert_eq!(repainted.image, Pixels(later));
+    let partial = pair.frame(
+        8,
+        vec![GfxPdu::WireToSurface1(sub_rect_clearcodec_wire(
+            [200, 100, 50],
+            10,
+            20,
+            16,
+            8,
+        ))],
+    );
+    assert_eq!(
+        partial.regions,
+        vec![InclusiveRectangle {
+            left: 10,
+            top: 20,
+            right: 25,
+            bottom: 27
+        }]
+    );
+
+    // A reset just before the server closes the channel: the next update
+    // still covers the whole output.
+    pair.gfx(&[reset(W, H)]);
+    let closed = pair.send(
+        Action::X224,
+        &dvc_frame(&DrdynvcServerPdu::Close(ironrdp_dvc::pdu::ClosePdu::new(
+            GFX_DVC_CHANNEL_ID,
+        ))),
+    );
+    assert_eq!(closed.dropped, None, "the channel is closed");
+    let after_close = pair.fast_path_bitmap(32, 32);
+    assert_eq!(after_close.regions, vec![whole(W, H)]);
+}
+
+// One AVC420 stream decoded by a fake decoder that the upstream client owns
+// in both connections. The host asked for conversion on the GPU, so the
+// production rule would install the tap; the details and the frame counts
+// name the path in effect.
+#[test]
+fn an_avc420_stream_acts_the_same_with_and_without_the_tap() {
+    let mut pair = Pair::new(|| {
+        graphics_in_force(
+            GraphicsChoice::Avc420,
+            || {
+                Ok(ReadyDecoder {
+                    name: "Test decoder".into(),
+                    decoder: Box::new(FixtureDecoder),
+                })
+            },
+            PictureConditions {
+                display: crate::renderer::display_path::Path::Native,
+                requested: PictureOverride::Convert,
+                ..PictureConditions::canvas()
+            },
+        )
+    });
+    pair.open(&ironrdp_egfx::pdu::CapabilitySet::V8_1 {
+        flags: ironrdp_egfx::pdu::CapabilitiesV81Flags::AVC420_ENABLED
+            | ironrdp_egfx::pdu::CapabilitiesV81Flags::SMALL_CACHE,
+    });
+    pair.gfx(&[reset(W, H), create_surface(1, W, H), map_to_output(1)]);
+    let stream = ironrdp_egfx::pdu::encode_avc420_bitmap_stream(
+        &[ironrdp_egfx::pdu::Avc420Region::full_frame(W, H, 22)],
+        &[0, 0, 0, 1, 0x65],
+    );
+    let avc = GfxPdu::WireToSurface1(WireToSurface1Pdu {
+        surface_id: 1,
+        codec_id: Codec1Type::Avc420,
+        pixel_format: PixelFormat::XRgb,
+        destination_rectangle: full_rect(W, H),
+        bitmap_data: stream,
+    });
+    let first = pair.frame(1, vec![avc.clone()]);
+    assert_eq!(first.image, Pixels(expected_rgba(W, H)));
+    assert_eq!(first.regions, vec![whole(W, H)]);
+    assert_eq!(first.dropped, Some(0));
+    assert_eq!(first.observation.codecs, ["avc420"]);
+    assert_eq!(
+        first.observation.picture_path,
+        Some(PicturePath::CpuConversion)
+    );
+    assert_eq!(
+        first.observation.picture_path_reason.as_deref(),
+        Some("conversion on the GPU is not built yet")
+    );
+    assert_eq!(first.h264.frames(PicturePath::CpuConversion), 1);
+    assert_eq!(first.h264.frames(PicturePath::GpuConversion), 0);
+
+    let second = pair.frame(
+        2,
+        vec![
+            GfxPdu::WireToSurface1(sub_rect_clearcodec_wire([5, 6, 7], 0, 0, 16, 16)),
+            avc,
+        ],
+    );
+    assert_eq!(second.h264.frames(PicturePath::CpuConversion), 2);
+}
+
+/// What a session whose graphics channel `processor` serves shows of
+/// `frames`: every canvas packet, or the native store's last picture (its
+/// width and height as little-endian `u32`, then its pixels).
+async fn shown(frames: Vec<Vec<u8>>, native: bool, processor: GraphicsProcessor) -> Vec<Vec<u8>> {
+    let manager = SessionManager::new();
+    let session = create_egfx_session_on(
+        &manager,
+        "tap-differential",
+        frames,
+        SharedFrame::new(u32::from(W), u32::from(H)),
+        true,
+        native,
+        automatic(),
+        processor,
+    )
+    .await;
+    if native {
+        wait_for_store(&session, 1).await;
+    } else {
+        wait_for_packets(&session, |n| n >= 1).await;
+    }
+    // The script is paced at a millisecond per PDU; let all of it arrive.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let shown = if native {
+        let snapshot = session.shared_frame.publish().expect("a picture");
+        let mut picture = vec![];
+        picture.extend(snapshot.width.to_le_bytes());
+        picture.extend(snapshot.height.to_le_bytes());
+        picture.extend(snapshot.data.iter());
+        vec![picture]
+    } else {
+        session.packets.lock().unwrap().clone()
+    };
+    disconnect_and_wait(&session).await;
+    shown
+}
+
+// The canvas gets the same packets, and the native layer the same picture,
+// whichever processor serves the graphics channel: a full frame, two partial
+// frames, then a reset to another size and a frame at that size.
+#[tokio::test(start_paused = true)]
+async fn the_canvas_and_the_native_layer_show_the_same_with_and_without_the_tap() {
+    let mut frames = egfx_server_frames(&expected_rgba(W, H));
+    let mut compressor = Compressor::new();
+    frames.extend(egfx_frame_frames(
+        2,
+        sub_rect_clearcodec_wire([9, 130, 240], 16, 16, 32, 32),
+        &mut compressor,
+    ));
+    frames.extend(egfx_frame_frames(
+        3,
+        sub_rect_clearcodec_wire([240, 9, 130], 44, 6, 16, 16),
+        &mut compressor,
+    ));
+    for pdu in [reset(96, 64), create_surface(1, 96, 64), map_to_output(1)] {
+        frames.push(gfx_data(&pdu, &mut compressor));
+    }
+    frames.extend(egfx_frame_frames(
+        4,
+        clearcodec_wire(&expected_rgba_after_resize(96, 64), 96, 64),
+        &mut compressor,
+    ));
+    for native in [false, true] {
+        let upstream = shown(frames.clone(), native, GraphicsProcessor::Upstream).await;
+        let tap = shown(frames.clone(), native, GraphicsProcessor::Tap).await;
+        let last = upstream.last().expect("something is shown");
+        let width = if native {
+            u32::from_le_bytes([last[0], last[1], last[2], last[3]])
+        } else {
+            u32::from(u16::from_le_bytes([last[1], last[2]]))
+        };
+        assert_eq!(width, 96, "the script reached the reset (native: {native})");
+        assert_eq!(
+            upstream
+                .iter()
+                .map(|p| Pixels(p.clone()))
+                .collect::<Vec<_>>(),
+            tap.iter().map(|p| Pixels(p.clone())).collect::<Vec<_>>(),
+            "native: {native}"
+        );
+    }
+}
+
+// The production rule end to end: a host asking for conversion on the GPU is
+// served by the tap, its pictures reach the native layer, and the details
+// say that the CPU converts them and why.
+#[tokio::test(start_paused = true)]
+async fn a_host_asking_for_the_gpu_is_served_by_the_tap_and_the_details_name_the_cpu() {
+    let manager = SessionManager::new();
+    let graphics = graphics_in_force(
+        GraphicsChoice::Avc420,
+        || {
+            Ok(ReadyDecoder {
+                name: "Cisco OpenH264 2.7.0".into(),
+                decoder: Box::new(FixtureDecoder),
+            })
+        },
+        PictureConditions {
+            display: crate::renderer::display_path::Path::Native,
+            requested: PictureOverride::Convert,
+            ..PictureConditions::canvas()
+        },
+    );
+    let processor = GraphicsProcessor::for_picture(graphics.picture);
+    assert_eq!(processor, GraphicsProcessor::Tap);
+    let wire = WireToSurface1Pdu {
+        surface_id: 1,
+        codec_id: Codec1Type::Avc420,
+        pixel_format: PixelFormat::XRgb,
+        destination_rectangle: full_rect(W, H),
+        bitmap_data: ironrdp_egfx::pdu::encode_avc420_bitmap_stream(
+            &[ironrdp_egfx::pdu::Avc420Region::full_frame(W, H, 22)],
+            &[0, 0, 0, 1, 0x65],
+        ),
+    };
+    let native = create_egfx_session_on(
+        &manager,
+        "tap-avc420",
+        egfx_server_frames_drawing(wire),
+        SharedFrame::new(u32::from(W), u32::from(H)),
+        true,
+        true,
+        graphics,
+        processor,
+    )
+    .await;
+    wait_for_store(&native, 1).await;
+    let snapshot = native.shared_frame.publish().expect("the picture");
+    assert_eq!(snapshot.data, expected_rgba(W, H));
+    let details = graphics_with_codecs(&manager, &native).await;
+    assert_eq!(details.codecs, ["avc420"]);
+    assert_eq!(details.decoder.as_deref(), Some("Cisco OpenH264 2.7.0"));
+    assert_eq!(details.picture_path, Some(PicturePath::CpuConversion));
+    assert_eq!(
+        details.picture_path_reason.as_deref(),
+        Some("conversion on the GPU is not built yet")
+    );
+    disconnect_and_wait(&native).await;
+}

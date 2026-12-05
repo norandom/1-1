@@ -11,7 +11,7 @@ use crate::rdp::clipboard::SessionClipboardBackend;
 use crate::rdp::h264::connection::{
     FindDecoder, GraphicsInForce, H264Details, NotOffered, graphics_in_force,
 };
-use crate::rdp::h264::picture::PictureConditions;
+use crate::rdp::h264::picture::{PictureChoice, PictureConditions};
 use crate::rdp::network_metrics::{MeasuredStream, NetworkCounters};
 use crate::rdp::peer_identity::{self, ConnectionTarget};
 use crate::store::connections::ConnectionConfig;
@@ -561,6 +561,10 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     }
     if let Some(picture) = picture {
         log::info!("H.264 picture path for this connection: {picture}");
+        let in_effect = picture.in_effect();
+        if in_effect != picture {
+            log::info!("H.264 pictures take {in_effect}");
+        }
     }
     log::info!("Advertising {codecs}");
 
@@ -580,18 +584,25 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     // returned handle carries it to the session loop, which samples the
     // upstream decode-failure counter.
     // The session details carry the decoder in use or why H.264 is not
-    // offered.
+    // offered, and the picture path in effect (spec rdp-h264-zero-copy,
+    // requirement 6.1).
     let codec_policy = std::sync::Arc::new(
         crate::rdp::codec_policy::CodecErrorPolicy::for_codecs(codecs)
             .with_h264(h264.as_ref())
-            .with_picture(picture),
+            .with_picture(picture.map(PictureChoice::in_effect)),
     );
     // Task 9.2 (Req 9.2/9.4): register the graphics pipeline DVC on the
     // DRDYNVC static channel — the EGFX adapter, with the connection's H.264
     // decoder if any. Without this, a real server's EGFX channel creation
     // meets an unregistered processor even though 9.1 advertises
-    // `support_dyn_vc_gfx_protocol`.
-    crate::rdp::egfx::attach_to_connector(&mut connector, &codec_policy, decoder);
+    // `support_dyn_vc_gfx_protocol`. The tap serves the channel when the
+    // chosen picture path asks for it (spec rdp-h264-zero-copy, task 2.3).
+    crate::rdp::egfx::attach_to_connector(
+        &mut connector,
+        &codec_policy,
+        decoder,
+        crate::rdp::egfx::GraphicsProcessor::for_picture(picture),
+    );
 
     let network_counters = std::sync::Arc::new(NetworkCounters::default());
     if config.host_profile.security == crate::store::connections::SecurityLayer::Legacy {
