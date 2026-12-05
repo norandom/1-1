@@ -151,15 +151,22 @@ pub(crate) type ConnectFn = Arc<
 pub(crate) type ShareSource =
     Arc<dyn Fn(&str) -> Vec<crate::store::share_grants::ShareGrant> + Send + Sync>;
 
+/// The display path that shows sessions now. Read on every attempt, so a
+/// reconnect after the native layer fell back sees the canvas.
+pub(crate) type DisplaySource = Arc<dyn Fn() -> crate::renderer::display_path::Path + Send + Sync>;
+
 /// Production connector with the host's shared folder, if one is granted,
-/// and the H.264 decoder `h264` finds for a host set to H.264.
+/// the H.264 decoder `h264` finds for a host set to H.264, and the display
+/// path `display` reports for the H.264 picture path.
 pub(crate) fn real_connect_with_shares(
     shares: ShareSource,
     h264: crate::rdp::h264::connection::DecoderSource,
+    display: DisplaySource,
 ) -> ConnectFn {
     Arc::new(move |config, password, width, height| {
         let share = shares(&config.id);
         let h264 = Arc::clone(&h264);
+        let display = display();
         Box::pin(async move {
             crate::rdp::client::attempt_rdp_connection_with_share(
                 &config,
@@ -168,6 +175,7 @@ pub(crate) fn real_connect_with_shares(
                 height,
                 share,
                 &*h264,
+                display,
             )
             .await
         })
@@ -237,12 +245,18 @@ mod share_source_tests {
         .unwrap();
         let reads = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&reads);
+        let displays = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shown = Arc::clone(&displays);
         let connect = real_connect_with_shares(
             Arc::new(move |id| {
                 seen.lock().unwrap().push(id.to_owned());
                 Vec::new()
             }),
             Arc::new(|| panic!("an Automatic host never asks for a decoder")),
+            Arc::new(move || {
+                shown.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::renderer::display_path::Path::Canvas
+            }),
         );
         for _ in 0..2 {
             let outcome = connect(config.clone(), None, 800, 600).await;
@@ -252,6 +266,11 @@ mod share_source_tests {
             *reads.lock().unwrap(),
             ["host-7", "host-7"],
             "one read per attempt"
+        );
+        assert_eq!(
+            displays.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the display path is read on every attempt"
         );
     }
 
@@ -283,6 +302,7 @@ mod share_source_tests {
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Err(crate::rdp::h264::connection::NotOffered::NotInstalled)
             }),
+            Arc::new(|| crate::renderer::display_path::Path::Native),
         );
         for _ in 0..2 {
             let outcome = connect(config.clone(), None, 800, 600).await;
@@ -3119,6 +3139,7 @@ impl SessionManager {
         shared_frame: Option<Arc<SharedFrame>>,
         shares: ShareSource,
         h264: crate::rdp::h264::connection::DecoderSource,
+        display: DisplaySource,
     ) -> Result<String, String> {
         self.create_session_with_transport(
             config,
@@ -3127,7 +3148,7 @@ impl SessionManager {
             SessionEventSink::app(app_handle),
             auto_reconnect,
             shared_frame,
-            real_connect_with_shares(shares, h264),
+            real_connect_with_shares(shares, h264, display),
         )
         .await
     }
@@ -7923,6 +7944,7 @@ mod tests {
             crate::rdp::h264::connection::graphics_in_force(
                 crate::store::connections::GraphicsChoice::Automatic,
                 || unreachable!("Automatic asks for no decoder"),
+                crate::rdp::h264::picture::PictureConditions::canvas(),
             )
         }
 
@@ -8370,12 +8392,16 @@ mod tests {
                     &[0, 0, 0, 1, 0x65],
                 ),
             };
-            let graphics = graphics_in_force(GraphicsChoice::Avc420, || {
-                Ok(ReadyDecoder {
-                    name: "Cisco OpenH264 2.7.0".into(),
-                    decoder: Box::new(FixtureDecoder),
-                })
-            });
+            let graphics = graphics_in_force(
+                GraphicsChoice::Avc420,
+                || {
+                    Ok(ReadyDecoder {
+                        name: "Cisco OpenH264 2.7.0".into(),
+                        decoder: Box::new(FixtureDecoder),
+                    })
+                },
+                crate::rdp::h264::picture::PictureConditions::canvas(),
+            );
             let egfx = create_egfx_session_on(
                 &manager,
                 "egfx-avc420",
@@ -8409,8 +8435,11 @@ mod tests {
             use crate::rdp::h264::connection::{NotOffered, graphics_in_force};
             use crate::store::connections::GraphicsChoice;
             let manager = SessionManager::new();
-            let graphics =
-                graphics_in_force(GraphicsChoice::Avc444, || Err(NotOffered::NotInstalled));
+            let graphics = graphics_in_force(
+                GraphicsChoice::Avc444,
+                || Err(NotOffered::NotInstalled),
+                crate::rdp::h264::picture::PictureConditions::canvas(),
+            );
             let egfx = create_egfx_session_on(
                 &manager,
                 "egfx-no-decoder",
@@ -8482,9 +8511,11 @@ mod tests {
                 SharedFrame::new(u32::from(W), u32::from(H)),
                 true,
                 false,
-                graphics_in_force(GraphicsChoice::RemoteFx, || {
-                    unreachable!("RemoteFX asks for no decoder")
-                }),
+                graphics_in_force(
+                    GraphicsChoice::RemoteFx,
+                    || unreachable!("RemoteFX asks for no decoder"),
+                    crate::rdp::h264::picture::PictureConditions::canvas(),
+                ),
             )
             .await;
 

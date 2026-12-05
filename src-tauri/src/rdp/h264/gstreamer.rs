@@ -307,6 +307,7 @@ mod tests {
     use crate::rdp::h264::connection::{
         GraphicsInForce, H264Details, NotOffered, graphics_in_force, hardware_or_cisco,
     };
+    use crate::rdp::h264::picture::PictureConditions;
     use crate::store::connections::GraphicsChoice;
 
     /// A picture of `width`×`height` in GStreamer's default layout, every
@@ -421,19 +422,23 @@ mod tests {
     /// status was asked for (it hashes the file).
     fn choose(vaapi: Result<(), Unavailable>, cisco_installed: bool) -> (GraphicsInForce, bool) {
         let mut asked = false;
-        let in_force = graphics_in_force(GraphicsChoice::Avc444, || {
-            hardware_or_cisco(
-                || vaapi.map(|()| ready(DECODER_NAME)),
-                || {
-                    asked = true;
-                    if cisco_installed {
-                        Ok(ready(CISCO))
-                    } else {
-                        Err(NotOffered::NotInstalled)
-                    }
-                },
-            )
-        });
+        let in_force = graphics_in_force(
+            GraphicsChoice::Avc444,
+            || {
+                hardware_or_cisco(
+                    || vaapi.map(|()| ready(DECODER_NAME)),
+                    || {
+                        asked = true;
+                        if cisco_installed {
+                            Ok(ready(CISCO))
+                        } else {
+                            Err(NotOffered::NotInstalled)
+                        }
+                    },
+                )
+            },
+            PictureConditions::canvas(),
+        );
         (in_force, asked)
     }
 
@@ -499,18 +504,24 @@ mod tests {
             "{unavailable}"
         );
 
-        let with_cisco = graphics_in_force(GraphicsChoice::Avc420, || {
-            hardware_or_cisco(|| vaapi().map(|_| ready(DECODER_NAME)), || Ok(ready(CISCO)))
-        });
+        let with_cisco = graphics_in_force(
+            GraphicsChoice::Avc420,
+            || hardware_or_cisco(|| vaapi().map(|_| ready(DECODER_NAME)), || Ok(ready(CISCO))),
+            PictureConditions::canvas(),
+        );
         assert_eq!(with_cisco.codecs, CodecPolicy::new(GraphicsChoice::Avc420));
         assert_eq!(with_cisco.h264, Some(H264Details::Decoder(CISCO.into())));
 
-        let without = graphics_in_force(GraphicsChoice::Avc420, || {
-            hardware_or_cisco(
-                || vaapi().map(|_| ready(DECODER_NAME)),
-                || Err(NotOffered::NotInstalled),
-            )
-        });
+        let without = graphics_in_force(
+            GraphicsChoice::Avc420,
+            || {
+                hardware_or_cisco(
+                    || vaapi().map(|_| ready(DECODER_NAME)),
+                    || Err(NotOffered::NotInstalled),
+                )
+            },
+            PictureConditions::canvas(),
+        );
         assert_eq!(without.codecs, CodecPolicy::new(GraphicsChoice::Automatic));
         assert!(without.decoder.is_none());
     }

@@ -1005,6 +1005,7 @@ mod tests {
     use crate::rdp::h264::connection::{
         GraphicsInForce, NotOffered, ReadyDecoder, graphics_in_force,
     };
+    use crate::rdp::h264::picture::PictureConditions;
     use crate::store::connections::GraphicsChoice;
     use ironrdp_egfx::decode::{
         DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame,
@@ -1108,9 +1109,11 @@ mod tests {
     // upstream's V8-only fallback).
     #[test]
     fn a_ready_decoder_advertises_h264_and_a_missing_one_advertises_automatic() {
-        let avc444 = advertised(graphics_in_force(GraphicsChoice::Avc444, || {
-            ready(GrayPlanesDecoder)
-        }));
+        let avc444 = advertised(graphics_in_force(
+            GraphicsChoice::Avc444,
+            || ready(GrayPlanesDecoder),
+            PictureConditions::canvas(),
+        ));
         assert_eq!(avc444, CodecPolicy::new(GraphicsChoice::Avc444).egfx_caps());
         assert!(
             avc444.contains(&ironrdp_egfx::pdu::CapabilitySet::V10_7 {
@@ -1119,9 +1122,11 @@ mod tests {
             "10.7 without AVC_DISABLED offers AVC444: {avc444:?}"
         );
 
-        let avc420 = advertised(graphics_in_force(GraphicsChoice::Avc420, || {
-            ready(PictureDecoder)
-        }));
+        let avc420 = advertised(graphics_in_force(
+            GraphicsChoice::Avc420,
+            || ready(PictureDecoder),
+            PictureConditions::canvas(),
+        ));
         assert_eq!(avc420, CodecPolicy::new(GraphicsChoice::Avc420).egfx_caps());
 
         for reason in [
@@ -1133,7 +1138,11 @@ mod tests {
             for host in [GraphicsChoice::Avc420, GraphicsChoice::Avc444] {
                 let reason = reason.clone();
                 assert_eq!(
-                    advertised(graphics_in_force(host, || Err(reason))),
+                    advertised(graphics_in_force(
+                        host,
+                        || Err(reason),
+                        PictureConditions::canvas()
+                    )),
                     CodecPolicy::new(GraphicsChoice::Automatic).egfx_caps(),
                     "{host:?}"
                 );
@@ -1146,10 +1155,11 @@ mod tests {
     // the decoder.
     #[test]
     fn avc420_frames_decoded_by_the_connections_decoder_reach_the_image() {
-        let (mut stage, mut image, policy) =
-            stage_in_force(graphics_in_force(GraphicsChoice::Avc420, || {
-                ready(PictureDecoder)
-            }));
+        let (mut stage, mut image, policy) = stage_in_force(graphics_in_force(
+            GraphicsChoice::Avc420,
+            || ready(PictureDecoder),
+            PictureConditions::canvas(),
+        ));
         let mut compressor = Compressor::new();
         open_graphics_channel_confirming(
             &mut stage,
@@ -1188,10 +1198,11 @@ mod tests {
     #[test]
     fn avc444_frames_decoded_from_planes_reach_the_image() {
         use ironrdp_egfx::pdu::{Avc420BitmapStream, Avc444BitmapStream, Encoding};
-        let (mut stage, mut image, policy) =
-            stage_in_force(graphics_in_force(GraphicsChoice::Avc444, || {
-                ready(GrayPlanesDecoder)
-            }));
+        let (mut stage, mut image, policy) = stage_in_force(graphics_in_force(
+            GraphicsChoice::Avc444,
+            || ready(GrayPlanesDecoder),
+            PictureConditions::canvas(),
+        ));
         let mut compressor = Compressor::new();
         open_graphics_channel_confirming(
             &mut stage,

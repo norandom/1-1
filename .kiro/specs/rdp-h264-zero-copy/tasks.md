@@ -2,14 +2,14 @@
 
 Group 1 adds what every later stage is measured with and records today's numbers. Group 2 puts the tap in front of the upstream client without changing what the user sees. Groups 3 and 4 are step 1 (conversion on the GPU) for AVC420 and AVC444. Group 5 drafts the upstream proposal. Group 6 upgrades wgpu, group 7 adds the shared contracts of step 2, and groups 8 to 10 are step 2 on Windows, macOS and Linux. After group 7 each of these three fills only its own modules and can run beside the others; `Cargo.toml` and the lock file are the one shared place, so manifest changes are committed one at a time. Each leaf is one to three hours. Today's path keeps working after every task, and no default changes before its measurement.
 
-Work goes to master directly, one commit per task. Rust code follows steering `tech.md`, "Rust style". Implementation runs in Opus subagents: **xhigh** for 2.3, 2.4, 2.5, 3.4, 3.5, 3.7, 3.8, 4.1, 6.2, 7.1, 7.2, 7.3, 8.2, 8.3, 9.2, 9.3, 10.1 and 10.2 (the upstream seam, GPU and `unsafe` interop, concurrency between the session and the render thread); **high** for the others. Tasks marked "on the machine" need the maintainer's hardware and hosts and are not done by an agent alone.
+Work goes to master directly, one commit per task. Rust code follows steering `tech.md`, "Rust style". Implementation runs in subagents, one per task: **Sonnet** for the simple ones (1.2, 1.4, 3.1, 6.1); **Opus xhigh** for 2.3, 2.4, 2.5, 3.4, 3.5, 3.7, 3.8, 4.1, 6.2, 7.1, 7.2, 7.3, 8.2, 8.3, 9.2, 9.3, 10.1 and 10.2 (the upstream seam, GPU and `unsafe` interop, concurrency between the session and the render thread); **Opus high** for the others. Tasks marked "on the machine" need the maintainer's hardware and hosts and are not done by an agent alone.
 
 Decisions of the maintainer on 5 December 2026, recorded in the design: the tap is built now and proposed upstream too; a hardware decoder that fails while running leads to one automatic reconnect; wgpu is upgraded after step 1; defaults are per platform, step and codec.
 
 Review record: the independent task-graph review ran twice. The first pass gave twelve fixes, all applied. The second found one blocking gap (no value of the variable could switch step 2 on before it is a default) and five remarks; all are applied here, on the maintainer's word, without a third pass.
 
 - [ ] 1. Baseline and plumbing
-- [ ] 1.1 Choose the picture path
+- [x] 1.1 Choose the picture path
   - The three paths (no copy, conversion on the GPU, conversion on the CPU) and their reasons as enums; a pure choice function from the display path in force, the H.264 codec in force, the decoder's output kind, the platform's defaults per step and codec, and `ONE_ONE_H264_PICTURE`: `cpu` is today's path, `convert` is step 1 without step 2, `nocopy` is step 2 and then step 1 whatever the defaults say; unset, the defaults decide. All defaults are "conversion on the CPU".
   - The choice is made after the codec policy, never changes what is advertised, and travels with the connection's graphics-in-force value.
   - Done when unit tests cover every combination of facts and override, a test shows the advertised capabilities are equal with every value of the variable, and a connection to an H.264 host logs the chosen path and reason once.
@@ -239,3 +239,10 @@ Review record: the independent task-graph review ran twice. The first pass gave 
   - As 8.4 on the reference machine (Hyprland and KDE), Intel; other vendors noted as not checked unless available.
   - Done when `measurements.md` and `validation.md` hold the results and the Linux defaults match them.
   - _Requirements: 9.2, 9.3, 9.4, 10.1, 10.2, 10.3_
+
+## Implementation Notes
+
+- 1.1 (5 December 2026): the choice lives in `rdp/h264/picture.rs` (`choose_picture_path`, `PictureConditions`, `PictureChoice`) and travels on `GraphicsInForce.picture`; it is `None` without H.264 in force. The display path is read on every connection attempt through a `DisplaySource` closure.
+- On Windows, `cargo clippy --all-targets -- -D warnings` fails on nine dead-code warnings in Linux-only code that predates this spec (`keyboard/detect.rs`, `keyboard/klid.rs`, `renderer/display_path.rs`, `renderer/native_layer.rs`). Until that is fixed, check changed files on Windows with `-A dead_code` added and rely on Linux CI for the strict run.
+- For 1.2: `PicturePath` serializes as `"NoCopy"`, `"GpuConversion"`, `"CpuConversion"`; settle the wire form when `src/types.ts` mirrors it (`display_path::Path` uses lowercase).
+- For 3.8: a session whose first attempt read the native path can be sent `UseCanvas` afterwards; the chosen picture path must follow that switch.

@@ -225,6 +225,10 @@ pub async fn connect(
         });
     let registered_frame = native_frame.clone();
     let h264 = h264_source(app.clone());
+    let display = {
+        let display_path = Arc::clone(&display_path);
+        Arc::new(move || display_path.path())
+    };
     let session_id = session_mgr
         .create_session(
             config,
@@ -235,6 +239,7 @@ pub async fn connect(
             native_frame,
             share_source(Arc::clone(&share_grants)),
             h264,
+            display,
         )
         .await?;
     // The layer may have failed while this session was being created, after

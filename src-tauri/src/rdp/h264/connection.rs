@@ -16,6 +16,9 @@ use ironrdp_egfx::decode::{DecoderResult, H264Decoder};
 
 use crate::rdp::codec_policy::CodecPolicy;
 use crate::rdp::h264::cisco::Status;
+use crate::rdp::h264::picture::{
+    H264Codec, PictureChoice, PictureConditions, PictureOutput, choose_picture_path,
+};
 use crate::store::connections::GraphicsChoice;
 
 /// A decoder created for one connection, with the name the session details
@@ -89,21 +92,44 @@ pub struct GraphicsInForce {
     pub decoder: Option<Box<dyn H264Decoder>>,
     /// `None` for a host not set to H.264.
     pub h264: Option<H264Details>,
+    /// The path of the H.264 pictures (spec rdp-h264-zero-copy, requirement
+    /// 4); `None` while no H.264 is in force.
+    pub picture: Option<PictureChoice>,
 }
 
 /// The choice in force for a host whose Graphics setting is `host`.
 /// `find_decoder` runs only for an H.264 value, so Automatic and RemoteFX
-/// never touch the library.
+/// never touch the library. The picture path is chosen from `conditions`
+/// after the codecs are decided and never changes them (requirement 4.4 of
+/// rdp-h264-zero-copy).
 pub fn graphics_in_force(
     host: GraphicsChoice,
     find_decoder: impl FnOnce() -> Result<ReadyDecoder, NotOffered>,
+    conditions: PictureConditions,
 ) -> GraphicsInForce {
+    let (codecs, decoder, h264) = codecs_in_force(host, find_decoder);
+    // Every decoder of today hands over planes in main memory.
+    let picture = H264Codec::in_force(codecs)
+        .map(|codec| choose_picture_path(&conditions.facts(codec, PictureOutput::Planes)));
+    GraphicsInForce {
+        codecs,
+        decoder,
+        h264,
+        picture,
+    }
+}
+
+/// What is advertised, the decoder handed over and the details, for `host`.
+fn codecs_in_force(
+    host: GraphicsChoice,
+    find_decoder: impl FnOnce() -> Result<ReadyDecoder, NotOffered>,
+) -> (
+    CodecPolicy,
+    Option<Box<dyn H264Decoder>>,
+    Option<H264Details>,
+) {
     if !matches!(host, GraphicsChoice::Avc420 | GraphicsChoice::Avc444) {
-        return GraphicsInForce {
-            codecs: CodecPolicy::new(host),
-            decoder: None,
-            h264: None,
-        };
+        return (CodecPolicy::new(host), None, None);
     }
     match find_decoder() {
         Ok(ReadyDecoder { name, decoder }) => {
@@ -114,17 +140,17 @@ pub fn graphics_in_force(
             } else {
                 host
             };
-            GraphicsInForce {
-                codecs: CodecPolicy::new(choice),
-                decoder: Some(decoder),
-                h264: Some(H264Details::Decoder(name)),
-            }
+            (
+                CodecPolicy::new(choice),
+                Some(decoder),
+                Some(H264Details::Decoder(name)),
+            )
         }
-        Err(reason) => GraphicsInForce {
-            codecs: CodecPolicy::new(GraphicsChoice::Automatic),
-            decoder: None,
-            h264: Some(H264Details::NotOffered(reason)),
-        },
+        Err(reason) => (
+            CodecPolicy::new(GraphicsChoice::Automatic),
+            None,
+            Some(H264Details::NotOffered(reason)),
+        ),
     }
 }
 
@@ -203,6 +229,8 @@ pub(super) mod tests {
 
     use super::*;
     use crate::rdp::h264::cisco::{HOST, RELEASE};
+    use crate::rdp::h264::picture::{PictureOverride, PictureReason};
+    use crate::renderer::picture::PicturePath;
 
     /// A decoder that decodes nothing; `yuv` says whether it returns planes.
     struct FakeDecoder {
@@ -255,18 +283,176 @@ pub(super) mod tests {
 
     /// The decision for `host` with `library`, and the paths loaded.
     fn decide(host: GraphicsChoice, library: Library) -> (GraphicsInForce, Vec<PathBuf>) {
+        decide_with(host, library, PictureConditions::canvas())
+    }
+
+    fn decide_with(
+        host: GraphicsChoice,
+        library: Library,
+        conditions: PictureConditions,
+    ) -> (GraphicsInForce, Vec<PathBuf>) {
         let loaded = RefCell::new(Vec::new());
-        let in_force = graphics_in_force(host, || {
-            cisco_decoder(status(library), |path| {
-                loaded.borrow_mut().push(path.to_owned());
-                match library {
-                    Library::LoadFails => Err(DecoderError::msg("failed to load OpenH264 library")),
-                    Library::LoadsWithoutYuv => Ok(Box::new(FakeDecoder { yuv: false })),
-                    _ => Ok(Box::new(FakeDecoder { yuv: true })),
-                }
-            })
-        });
+        let in_force = graphics_in_force(
+            host,
+            || {
+                cisco_decoder(status(library), |path| {
+                    loaded.borrow_mut().push(path.to_owned());
+                    match library {
+                        Library::LoadFails => {
+                            Err(DecoderError::msg("failed to load OpenH264 library"))
+                        }
+                        Library::LoadsWithoutYuv => Ok(Box::new(FakeDecoder { yuv: false })),
+                        _ => Ok(Box::new(FakeDecoder { yuv: true })),
+                    }
+                })
+            },
+            conditions,
+        );
         (in_force, loaded.into_inner())
+    }
+
+    const LIBRARIES: [Library; 6] = [
+        Library::Loads,
+        Library::LoadFails,
+        Library::LoadsWithoutYuv,
+        Library::NotInstalled,
+        Library::Mismatch,
+        Library::Unavailable,
+    ];
+
+    const HOSTS: [GraphicsChoice; 4] = [
+        GraphicsChoice::Automatic,
+        GraphicsChoice::RemoteFx,
+        GraphicsChoice::Avc420,
+        GraphicsChoice::Avc444,
+    ];
+
+    fn native(requested: PictureOverride) -> PictureConditions {
+        PictureConditions {
+            display: crate::renderer::display_path::Path::Native,
+            requested,
+            ..PictureConditions::canvas()
+        }
+    }
+
+    // rdp-h264-zero-copy requirement 4.4: whatever `ONE_ONE_H264_PICTURE`
+    // says, and on either display path, a connection advertises the same
+    // capabilities and hands over the same decoder.
+    #[test]
+    fn the_picture_variable_never_changes_what_is_advertised() {
+        use crate::renderer::display_path::Path;
+        let values = [
+            None,
+            Some("cpu"),
+            Some("convert"),
+            Some("nocopy"),
+            Some("anything"),
+        ];
+        for host in HOSTS {
+            for library in LIBRARIES {
+                let (baseline, _) = decide(host, library);
+                for value in values {
+                    for display in [Path::Native, Path::Canvas] {
+                        let conditions = PictureConditions {
+                            display,
+                            requested: PictureOverride::parse(value),
+                            ..PictureConditions::canvas()
+                        };
+                        let (in_force, _) = decide_with(host, library, conditions);
+                        let case = format!("{host:?} {library:?} {value:?} {display:?}");
+                        assert_eq!(in_force.codecs, baseline.codecs, "{case}");
+                        assert_eq!(
+                            in_force.codecs.egfx_caps(),
+                            baseline.codecs.egfx_caps(),
+                            "{case}"
+                        );
+                        assert_eq!(
+                            in_force.codecs.fastpath_bitmap().codecs,
+                            baseline.codecs.fastpath_bitmap().codecs,
+                            "{case}"
+                        );
+                        assert_eq!(
+                            in_force.decoder.is_some(),
+                            baseline.decoder.is_some(),
+                            "{case}"
+                        );
+                        assert_eq!(in_force.h264, baseline.h264, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    // rdp-h264-zero-copy requirement 4: a picture path exactly when H.264 is
+    // in force, chosen for the codec the policy settled on.
+    #[test]
+    fn the_picture_path_follows_the_codec_in_force() {
+        let cpu_by_default = |codec| {
+            Some(PictureChoice {
+                path: PicturePath::CpuConversion,
+                reason: PictureReason::PlatformDefault(codec),
+            })
+        };
+        let native_auto = native(PictureOverride::Defaults);
+        // (host, library) -> picture path on the native layer, unset variable
+        let table = [
+            (
+                GraphicsChoice::Avc420,
+                Library::Loads,
+                cpu_by_default(H264Codec::Avc420),
+            ),
+            (
+                GraphicsChoice::Avc444,
+                Library::Loads,
+                cpu_by_default(H264Codec::Avc444),
+            ),
+            // The policy falls back to AVC420; the path follows it.
+            (
+                GraphicsChoice::Avc444,
+                Library::LoadsWithoutYuv,
+                cpu_by_default(H264Codec::Avc420),
+            ),
+            (GraphicsChoice::Avc420, Library::NotInstalled, None),
+            (GraphicsChoice::Avc444, Library::LoadFails, None),
+            (GraphicsChoice::Automatic, Library::Loads, None),
+            (GraphicsChoice::RemoteFx, Library::Loads, None),
+        ];
+        for (host, library, picture) in table {
+            let (in_force, _) = decide_with(host, library, native_auto);
+            assert_eq!(in_force.picture, picture, "{host:?} {library:?}");
+        }
+
+        // Every decoder of today hands over planes: `nocopy` goes on to
+        // conversion on the GPU, and the canvas keeps today's path.
+        let picture = |conditions| {
+            decide_with(GraphicsChoice::Avc420, Library::Loads, conditions)
+                .0
+                .picture
+        };
+        assert_eq!(
+            picture(native(PictureOverride::NoCopy)),
+            Some(PictureChoice {
+                path: PicturePath::GpuConversion,
+                reason: PictureReason::NoDecoderSurfaces,
+            })
+        );
+        assert_eq!(
+            picture(native(PictureOverride::Convert)),
+            Some(PictureChoice {
+                path: PicturePath::GpuConversion,
+                reason: PictureReason::Requested,
+            })
+        );
+        assert_eq!(
+            picture(PictureConditions {
+                requested: PictureOverride::Convert,
+                ..PictureConditions::canvas()
+            }),
+            Some(PictureChoice {
+                path: PicturePath::CpuConversion,
+                reason: PictureReason::Canvas,
+            })
+        );
     }
 
     // Requirement 4.3: the choice in force per host value and decoder state.
@@ -283,15 +469,7 @@ pub(super) mod tests {
                 "failed to load OpenH264 library".into(),
             ))
         };
-        let libraries = [
-            Library::Loads,
-            Library::LoadFails,
-            Library::LoadsWithoutYuv,
-            Library::NotInstalled,
-            Library::Mismatch,
-            Library::Unavailable,
-        ];
-        for library in libraries {
+        for library in LIBRARIES {
             for host in [Automatic, RemoteFx] {
                 let (in_force, loaded) = decide(host, library);
                 assert_eq!(
@@ -416,9 +594,11 @@ pub(super) mod tests {
         let cisco = crate::rdp::h264::cisco::CiscoOpenH264::for_app(data.path());
         cisco.install(&compressed).expect("the pinned release");
 
-        let in_force = graphics_in_force(GraphicsChoice::Avc444, || {
-            cisco_decoder(cisco.status(), load_openh264)
-        });
+        let in_force = graphics_in_force(
+            GraphicsChoice::Avc444,
+            || cisco_decoder(cisco.status(), load_openh264),
+            PictureConditions::canvas(),
+        );
         assert_eq!(in_force.codecs, CodecPolicy::new(GraphicsChoice::Avc444));
         assert_eq!(
             in_force.h264,

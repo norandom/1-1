@@ -1,0 +1,566 @@
+//! The path of a connection's H.264 pictures (spec rdp-h264-zero-copy,
+//! requirement 4; design "Picture path").
+//!
+//! The choice is a pure function of facts known when the connection's
+//! graphics are decided, so every combination is tested without a GPU or a
+//! host. It is made after the codec policy and only reads it: no path ever
+//! changes what is advertised (requirement 4.4).
+
+use std::fmt;
+
+use crate::rdp::codec_policy::CodecPolicy;
+use crate::renderer::display_path::{self, Platform};
+use crate::renderer::picture::PicturePath;
+use crate::store::connections::GraphicsChoice;
+
+/// The environment variable that overrides the platform's defaults, so the
+/// paths can be measured against each other on one machine (requirement
+/// 4.3).
+pub const PICTURE_ENV: &str = "ONE_ONE_H264_PICTURE";
+
+/// `ONE_ONE_H264_PICTURE`: unset lets the platform's defaults decide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureOverride {
+    /// Unset: the platform's defaults decide.
+    Defaults,
+    /// `cpu`: today's path.
+    Cpu,
+    /// `convert`: step 1 without step 2.
+    Convert,
+    /// `nocopy`: step 2, then step 1, whatever the defaults say.
+    NoCopy,
+}
+
+impl PictureOverride {
+    /// Parses the variable; an unknown value is ignored with a warning.
+    pub fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            None | Some("") => Self::Defaults,
+            Some("cpu") => Self::Cpu,
+            Some("convert") => Self::Convert,
+            Some("nocopy") => Self::NoCopy,
+            Some(other) => {
+                log::warn!(
+                    "{PICTURE_ENV}={other} is not cpu, convert or nocopy; the defaults decide"
+                );
+                Self::Defaults
+            }
+        }
+    }
+
+    /// The variable as the process sees it now.
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var(PICTURE_ENV).ok().as_deref())
+    }
+}
+
+/// The H.264 codec in force on a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum H264Codec {
+    Avc420,
+    Avc444,
+}
+
+impl H264Codec {
+    /// The H.264 codec `codecs` advertises; `None` without H.264, where no
+    /// picture path is chosen.
+    pub fn in_force(codecs: CodecPolicy) -> Option<Self> {
+        match codecs.choice() {
+            GraphicsChoice::Avc420 => Some(Self::Avc420),
+            GraphicsChoice::Avc444 => Some(Self::Avc444),
+            GraphicsChoice::Automatic | GraphicsChoice::RemoteFx => None,
+        }
+    }
+}
+
+impl fmt::Display for H264Codec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Avc420 => "AVC420",
+            Self::Avc444 => "AVC444",
+        })
+    }
+}
+
+/// What a decoder hands over (design "PictureDecoder").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureOutput {
+    /// Planes in main memory: the software decoder, or a hardware decoder
+    /// with read-back.
+    Planes,
+    /// Surfaces of a hardware decoder, on the GPU.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the hardware decoders of step 2 yield surfaces")
+    )]
+    Surfaces,
+}
+
+/// Whether measurement made a step the default for a codec on a platform
+/// (requirements 9.3, 9.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Adoption {
+    /// Measured: less CPU time per session and no longer time to the shown
+    /// picture.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "a step becomes a default only after measurement")
+    )]
+    Adopted,
+    /// Not measured, or not better: today's path stays the default.
+    NotAdopted,
+}
+
+/// The defaults of both steps for one codec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepDefaults {
+    /// Step 2.
+    pub no_copy: Adoption,
+    /// Step 1.
+    pub conversion: Adoption,
+}
+
+/// A platform's defaults per step and per codec. AVC420 can become a
+/// default before AVC444 is measured (maintainer, 5 December 2026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureDefaults {
+    pub avc420: StepDefaults,
+    pub avc444: StepDefaults,
+}
+
+impl PictureDefaults {
+    /// Neither step adopted for either codec.
+    const TODAY: Self = Self {
+        avc420: StepDefaults {
+            no_copy: Adoption::NotAdopted,
+            conversion: Adoption::NotAdopted,
+        },
+        avc444: StepDefaults {
+            no_copy: Adoption::NotAdopted,
+            conversion: Adoption::NotAdopted,
+        },
+    };
+
+    /// The defaults on `platform`. Each line changes only with a
+    /// measurement on that platform recorded in `measurements.md`
+    /// (requirements 7.3, 9.3, 9.4).
+    pub const fn of(platform: Platform) -> Self {
+        match platform {
+            Platform::Windows => Self::TODAY,
+            Platform::MacOs => Self::TODAY,
+            Platform::Linux => Self::TODAY,
+            Platform::Other => Self::TODAY,
+        }
+    }
+
+    fn for_codec(self, codec: H264Codec) -> StepDefaults {
+        match codec {
+            H264Codec::Avc420 => self.avc420,
+            H264Codec::Avc444 => self.avc444,
+        }
+    }
+}
+
+/// Everything the picture path is chosen from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureFacts {
+    /// The display path in force for the session.
+    pub display: display_path::Path,
+    pub codec: H264Codec,
+    /// What the connection's decoder hands over.
+    pub output: PictureOutput,
+    pub defaults: PictureDefaults,
+    pub requested: PictureOverride,
+}
+
+/// The facts of a connection that do not depend on its graphics: known
+/// before the codec policy is decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureConditions {
+    pub display: display_path::Path,
+    pub requested: PictureOverride,
+    pub defaults: PictureDefaults,
+}
+
+impl PictureConditions {
+    /// The conditions of a connection shown by `display` on this platform,
+    /// with `ONE_ONE_H264_PICTURE` as it is now.
+    pub fn for_connection(display: display_path::Path) -> Self {
+        Self {
+            display,
+            requested: PictureOverride::from_env(),
+            defaults: PictureDefaults::of(Platform::current()),
+        }
+    }
+
+    /// The canvas with this platform's defaults and no override.
+    #[cfg(test)]
+    pub fn canvas() -> Self {
+        Self {
+            display: display_path::Path::Canvas,
+            requested: PictureOverride::Defaults,
+            defaults: PictureDefaults::of(Platform::current()),
+        }
+    }
+
+    pub fn facts(self, codec: H264Codec, output: PictureOutput) -> PictureFacts {
+        PictureFacts {
+            display: self.display,
+            codec,
+            output,
+            defaults: self.defaults,
+            requested: self.requested,
+        }
+    }
+}
+
+/// Why a path was chosen; the text fills the session details' reason
+/// (requirement 5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureReason {
+    /// The canvas shows the session: today's path (requirement 2.4).
+    Canvas,
+    /// `ONE_ONE_H264_PICTURE` asks for this path.
+    Requested,
+    /// No copy was asked for or is the default, but the decoder hands over
+    /// planes in main memory.
+    NoDecoderSurfaces,
+    /// The platform's default for this codec.
+    PlatformDefault(H264Codec),
+}
+
+impl fmt::Display for PictureReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Canvas => f.write_str("the canvas shows the session"),
+            Self::Requested => write!(f, "chosen with {PICTURE_ENV}"),
+            Self::NoDecoderSurfaces => f.write_str("the decoder hands over planes in main memory"),
+            Self::PlatformDefault(codec) => write!(f, "the default for {codec} on this platform"),
+        }
+    }
+}
+
+/// The path chosen for a connection and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureChoice {
+    pub path: PicturePath,
+    pub reason: PictureReason,
+}
+
+impl fmt::Display for PictureChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", self.path, self.reason)
+    }
+}
+
+/// The picture path for these facts: no copy, then conversion on the GPU,
+/// then today's path (requirement 4.1). The canvas always keeps today's
+/// path (requirement 2.4); on the native layer `ONE_ONE_H264_PICTURE`
+/// decides when set, otherwise the codec's defaults on this platform.
+pub fn choose_picture_path(facts: &PictureFacts) -> PictureChoice {
+    let choice = |path, reason| PictureChoice { path, reason };
+    if facts.display == display_path::Path::Canvas {
+        return choice(PicturePath::CpuConversion, PictureReason::Canvas);
+    }
+    match (facts.requested, facts.output) {
+        (PictureOverride::Cpu, _) => choice(PicturePath::CpuConversion, PictureReason::Requested),
+        (PictureOverride::Convert, _) => {
+            choice(PicturePath::GpuConversion, PictureReason::Requested)
+        }
+        (PictureOverride::NoCopy, PictureOutput::Surfaces) => {
+            choice(PicturePath::NoCopy, PictureReason::Requested)
+        }
+        (PictureOverride::NoCopy, PictureOutput::Planes) => {
+            choice(PicturePath::GpuConversion, PictureReason::NoDecoderSurfaces)
+        }
+        (PictureOverride::Defaults, output) => {
+            let steps = facts.defaults.for_codec(facts.codec);
+            // Why the path is not no copy, when it is not.
+            let reason = match (steps.no_copy, output) {
+                (Adoption::Adopted, PictureOutput::Surfaces) => {
+                    return choice(
+                        PicturePath::NoCopy,
+                        PictureReason::PlatformDefault(facts.codec),
+                    );
+                }
+                (Adoption::Adopted, PictureOutput::Planes) => PictureReason::NoDecoderSurfaces,
+                (Adoption::NotAdopted, _) => PictureReason::PlatformDefault(facts.codec),
+            };
+            match steps.conversion {
+                Adoption::Adopted => choice(PicturePath::GpuConversion, reason),
+                Adoption::NotAdopted => choice(PicturePath::CpuConversion, reason),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::renderer::display_path::Path;
+
+    const DISPLAYS: [Path; 2] = [Path::Native, Path::Canvas];
+    const CODECS: [H264Codec; 2] = [H264Codec::Avc420, H264Codec::Avc444];
+    const OUTPUTS: [PictureOutput; 2] = [PictureOutput::Planes, PictureOutput::Surfaces];
+    const OVERRIDES: [PictureOverride; 4] = [
+        PictureOverride::Defaults,
+        PictureOverride::Cpu,
+        PictureOverride::Convert,
+        PictureOverride::NoCopy,
+    ];
+    const ADOPTIONS: [Adoption; 2] = [Adoption::Adopted, Adoption::NotAdopted];
+
+    fn flipped(adoption: Adoption) -> Adoption {
+        match adoption {
+            Adoption::Adopted => Adoption::NotAdopted,
+            Adoption::NotAdopted => Adoption::Adopted,
+        }
+    }
+
+    /// Defaults with `steps` for `codec` and the opposite for the other
+    /// codec, so a choice that reads the wrong codec's defaults shows.
+    fn defaults(codec: H264Codec, steps: StepDefaults) -> PictureDefaults {
+        let other = StepDefaults {
+            no_copy: flipped(steps.no_copy),
+            conversion: flipped(steps.conversion),
+        };
+        match codec {
+            H264Codec::Avc420 => PictureDefaults {
+                avc420: steps,
+                avc444: other,
+            },
+            H264Codec::Avc444 => PictureDefaults {
+                avc420: other,
+                avc444: steps,
+            },
+        }
+    }
+
+    fn all_step_defaults() -> impl Iterator<Item = StepDefaults> {
+        ADOPTIONS.into_iter().flat_map(|no_copy| {
+            ADOPTIONS.into_iter().map(move |conversion| StepDefaults {
+                no_copy,
+                conversion,
+            })
+        })
+    }
+
+    /// Every combination of facts and override.
+    fn all_facts() -> Vec<PictureFacts> {
+        let mut all = Vec::new();
+        for display in DISPLAYS {
+            for codec in CODECS {
+                for output in OUTPUTS {
+                    for requested in OVERRIDES {
+                        for steps in all_step_defaults() {
+                            all.push(PictureFacts {
+                                display,
+                                codec,
+                                output,
+                                defaults: defaults(codec, steps),
+                                requested,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        all
+    }
+
+    fn choice(path: PicturePath, reason: PictureReason) -> PictureChoice {
+        PictureChoice { path, reason }
+    }
+
+    // Requirement 2.4: the canvas keeps today's path, whatever is asked for.
+    #[test]
+    fn the_canvas_always_converts_on_the_cpu() {
+        for facts in all_facts()
+            .into_iter()
+            .filter(|f| f.display == Path::Canvas)
+        {
+            assert_eq!(
+                choose_picture_path(&facts),
+                choice(PicturePath::CpuConversion, PictureReason::Canvas),
+                "{facts:?}"
+            );
+        }
+    }
+
+    // Requirement 4.3: on the native layer the variable decides over the
+    // defaults; `nocopy` goes on to step 1 without surfaces.
+    #[test]
+    fn on_the_native_layer_the_variable_wins_over_the_defaults() {
+        let native = all_facts()
+            .into_iter()
+            .filter(|f| f.display == Path::Native);
+        for facts in native {
+            let expected = match (facts.requested, facts.output) {
+                (PictureOverride::Defaults, _) => continue,
+                (PictureOverride::Cpu, _) => {
+                    choice(PicturePath::CpuConversion, PictureReason::Requested)
+                }
+                (PictureOverride::Convert, _) => {
+                    choice(PicturePath::GpuConversion, PictureReason::Requested)
+                }
+                (PictureOverride::NoCopy, PictureOutput::Surfaces) => {
+                    choice(PicturePath::NoCopy, PictureReason::Requested)
+                }
+                (PictureOverride::NoCopy, PictureOutput::Planes) => {
+                    choice(PicturePath::GpuConversion, PictureReason::NoDecoderSurfaces)
+                }
+            };
+            assert_eq!(choose_picture_path(&facts), expected, "{facts:?}");
+        }
+    }
+
+    // Requirements 4.1, 9.3, 9.4: unset, the codec's defaults decide in the
+    // order no copy, conversion on the GPU, conversion on the CPU.
+    #[test]
+    fn unset_the_defaults_of_the_codec_decide_in_order() {
+        use Adoption::{Adopted, NotAdopted};
+        use PictureOutput::{Planes, Surfaces};
+        use PicturePath::{CpuConversion, GpuConversion, NoCopy};
+        // (output, no copy, conversion) -> (path, the default decided)
+        let table = [
+            (Surfaces, Adopted, Adopted, NoCopy, true),
+            (Surfaces, Adopted, NotAdopted, NoCopy, true),
+            (Surfaces, NotAdopted, Adopted, GpuConversion, true),
+            (Surfaces, NotAdopted, NotAdopted, CpuConversion, true),
+            (Planes, Adopted, Adopted, GpuConversion, false),
+            (Planes, Adopted, NotAdopted, CpuConversion, false),
+            (Planes, NotAdopted, Adopted, GpuConversion, true),
+            (Planes, NotAdopted, NotAdopted, CpuConversion, true),
+        ];
+        for codec in CODECS {
+            for (output, no_copy, conversion, path, by_default) in table {
+                let facts = PictureFacts {
+                    display: Path::Native,
+                    codec,
+                    output,
+                    defaults: defaults(
+                        codec,
+                        StepDefaults {
+                            no_copy,
+                            conversion,
+                        },
+                    ),
+                    requested: PictureOverride::Defaults,
+                };
+                let reason = if by_default {
+                    PictureReason::PlatformDefault(codec)
+                } else {
+                    PictureReason::NoDecoderSurfaces
+                };
+                assert_eq!(
+                    choose_picture_path(&facts),
+                    choice(path, reason),
+                    "{facts:?}"
+                );
+            }
+        }
+    }
+
+    // Requirement 9.4: no step is a default anywhere yet, so every platform
+    // keeps today's path whatever the decoder hands over.
+    #[test]
+    fn every_default_is_conversion_on_the_cpu() {
+        let platforms = [
+            Platform::Windows,
+            Platform::MacOs,
+            Platform::Linux,
+            Platform::Other,
+        ];
+        for platform in platforms {
+            for codec in CODECS {
+                for output in OUTPUTS {
+                    let facts = PictureFacts {
+                        display: Path::Native,
+                        codec,
+                        output,
+                        defaults: PictureDefaults::of(platform),
+                        requested: PictureOverride::Defaults,
+                    };
+                    assert_eq!(
+                        choose_picture_path(&facts),
+                        choice(
+                            PicturePath::CpuConversion,
+                            PictureReason::PlatformDefault(codec)
+                        ),
+                        "{platform:?} {codec:?} {output:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_variable_takes_three_values_and_otherwise_leaves_it_to_the_defaults() {
+        let cases = [
+            (None, PictureOverride::Defaults),
+            (Some(""), PictureOverride::Defaults),
+            (Some("  "), PictureOverride::Defaults),
+            (Some("cpu"), PictureOverride::Cpu),
+            (Some(" CPU "), PictureOverride::Cpu),
+            (Some("convert"), PictureOverride::Convert),
+            (Some("nocopy"), PictureOverride::NoCopy),
+            (Some("NoCopy"), PictureOverride::NoCopy),
+            (Some("gpu"), PictureOverride::Defaults),
+            (Some("no-copy"), PictureOverride::Defaults),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(PictureOverride::parse(value), expected, "{value:?}");
+        }
+    }
+
+    // No picture path without H.264 in force (requirement 4.4: it follows
+    // the policy, it does not make it).
+    #[test]
+    fn only_an_h264_choice_in_force_has_a_codec() {
+        let cases = [
+            (GraphicsChoice::Automatic, None),
+            (GraphicsChoice::RemoteFx, None),
+            (GraphicsChoice::Avc420, Some(H264Codec::Avc420)),
+            (GraphicsChoice::Avc444, Some(H264Codec::Avc444)),
+        ];
+        for (choice, codec) in cases {
+            assert_eq!(
+                H264Codec::in_force(CodecPolicy::new(choice)),
+                codec,
+                "{choice:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_log_line_names_the_path_and_the_reason() {
+        let cases = [
+            (
+                choice(
+                    PicturePath::CpuConversion,
+                    PictureReason::PlatformDefault(H264Codec::Avc444),
+                ),
+                "conversion on the CPU (the default for AVC444 on this platform)",
+            ),
+            (
+                choice(PicturePath::CpuConversion, PictureReason::Canvas),
+                "conversion on the CPU (the canvas shows the session)",
+            ),
+            (
+                choice(PicturePath::GpuConversion, PictureReason::Requested),
+                "conversion on the GPU (chosen with ONE_ONE_H264_PICTURE)",
+            ),
+            (
+                choice(PicturePath::GpuConversion, PictureReason::NoDecoderSurfaces),
+                "conversion on the GPU (the decoder hands over planes in main memory)",
+            ),
+            (
+                choice(PicturePath::NoCopy, PictureReason::Requested),
+                "no copy (chosen with ONE_ONE_H264_PICTURE)",
+            ),
+        ];
+        for (choice, line) in cases {
+            assert_eq!(choice.to_string(), line);
+        }
+    }
+}
