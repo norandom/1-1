@@ -12,6 +12,7 @@
 //! thread-local, and the render thread gets only raw handles, the geometry
 //! and a wake-up signal.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -64,16 +65,37 @@ impl Scaling {
 }
 
 /// Wakes the render thread: geometry, view or frame changes.
+///
+/// It also says whether that thread has ended ([`Self::end`]): frame stores
+/// ask before they file a read-back, so a session never waits for an
+/// answer nobody will give (spec rdp-h264-zero-copy, task 3.5).
 #[derive(Default)]
 pub struct Wake {
     generation: Mutex<u64>,
     signal: Condvar,
+    ended: AtomicBool,
 }
 
 impl Wake {
     pub fn notify(&self) {
         *self.generation.lock().unwrap() += 1;
         self.signal.notify_all();
+    }
+
+    /// The render thread that waits here has ended, by any path, or the
+    /// canvas took over: nothing serves read-backs from now on. For good.
+    ///
+    /// Call it before failing the read-backs already filed (the frame
+    /// store's `end_read_backs`): a store asks [`Self::has_ended`] under its
+    /// own lock before it files, so every request is either refused or
+    /// failed.
+    pub fn end(&self) {
+        self.ended.store(true, Ordering::Release);
+    }
+
+    /// Whether [`Self::end`] was called.
+    pub fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
     }
 
     /// Waits until something changed after `seen`, or the timeout; returns

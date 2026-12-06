@@ -7,23 +7,60 @@ use std::time::Instant;
 
 use crate::renderer::picture::{OutputPoint, OutputRect, Picture, PictureOp, SurfaceRect, View};
 use crate::renderer::region::{OutputRegion, Region};
-use crate::renderer::shared_frame::SharedFrame;
+use crate::renderer::shared_frame::{RectPixels, SharedFrame};
 use crate::renderer::yuv::{Chroma, YuvFrame, YuvMatrix};
 
 /// A device and its queue on a real GPU, without a surface, on the backends
-/// the layer renders with (DX12 on Windows); `None` on a machine without
-/// one, where GPU tests skip with a note.
+/// the layer renders with (DX12 on Windows, Vulkan or GL on Linux); `None`
+/// on a machine without one, where GPU tests skip with a note.
 pub(crate) fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+    device(&adapter()?)
+}
+
+/// [`gpu`] for tests that build the layer's present pipeline, which
+/// `Frames::new` does: `None`, with the reason printed, without a GPU and on
+/// wgpu's GL backend too.
+///
+/// The present shader samples one texture with two samplers (nearest and
+/// linear), which wgpu 24's GL backend cannot express ("A image was used
+/// with multiple samplers"), and a Linux container offers only a software GL
+/// adapter (llvmpipe). The shader and the pipeline stay as they are; tests
+/// that only convert, upload or read back use [`gpu`] and keep running on
+/// GL.
+pub(crate) fn present_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let Some(adapter) = adapter() else {
+        eprintln!("skipped: no GPU adapter");
+        return None;
+    };
+    let info = adapter.get_info();
+    if info.backend == wgpu::Backend::Gl {
+        eprintln!(
+            "skipped: {} ({:?}) cannot build the layer's present pipeline: wgpu's GL backend \
+             cannot sample one texture with two samplers",
+            info.name, info.backend
+        );
+        return None;
+    }
+    let found = device(&adapter);
+    if found.is_none() {
+        eprintln!("skipped: no GPU device");
+    }
+    found
+}
+
+/// The first adapter of the layer's backends, named on stderr.
+fn adapter() -> Option<wgpu::Adapter> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends: crate::renderer::display_path::layer_backends(),
         ..Default::default()
     });
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-    eprintln!(
-        "GPU: {} ({:?})",
-        adapter.get_info().name,
-        adapter.get_info().backend
-    );
+    let info = adapter.get_info();
+    eprintln!("GPU: {} ({:?})", info.name, info.backend);
+    Some(adapter)
+}
+
+fn device(adapter: &wgpu::Adapter) -> Option<(wgpu::Device, wgpu::Queue)> {
     pollster::block_on(adapter.request_device(&Default::default(), None)).ok()
 }
 
@@ -263,6 +300,213 @@ impl Writer {
             [(OutputPoint { x: 0, y: 0 }, &self.held)],
         )
     }
+}
+
+/// The output region of `rects`, which may overlap, be empty or reach past
+/// any frame: they are not clipped to one here.
+pub(crate) fn output_region(rects: &[OutputRect]) -> OutputRegion {
+    let mut region = Region::default();
+    for &rect in rects {
+        region.add(as_region_rect(rect));
+    }
+    let everything = output_rect(0, 0, u32::from(u16::MAX), u32::from(u16::MAX));
+    OutputRegion::from_surfaces(everything, [(OutputPoint { x: 0, y: 0 }, &region)])
+}
+
+/// The answer of a read-back of `requested` from a `width` x `height`
+/// frame covers every pixel of `requested` within the frame exactly once
+/// and nothing else, each with its pixel in `shown` (the whole frame as
+/// shown, tight RGBA rows).
+pub(crate) fn assert_read_back(
+    answer: &[RectPixels],
+    requested: &[OutputRect],
+    (width, height): (u32, u32),
+    shown: &[u8],
+    step: &str,
+) {
+    let index = |x: u32, y: u32| y as usize * width as usize + x as usize;
+    let mut wanted = vec![false; width as usize * height as usize];
+    for rect in requested {
+        for y in rect.top()..rect.bottom().min(height) {
+            for x in rect.left()..rect.right().min(width) {
+                wanted[index(x, y)] = true;
+            }
+        }
+    }
+    let mut covered = vec![false; wanted.len()];
+    for part in answer {
+        let rect = part.rect;
+        assert!(
+            !rect.is_empty() && rect.right() <= width && rect.bottom() <= height,
+            "{step}: {rect:?} within the {width}x{height} frame"
+        );
+        assert_eq!(
+            part.rgba.len(),
+            rect.width() as usize * rect.height() as usize * 4,
+            "{step}: tight rows of {rect:?}"
+        );
+        for y in rect.top()..rect.bottom() {
+            for x in rect.left()..rect.right() {
+                let at = index(x, y);
+                assert!(wanted[at], "{step}: ({x}, {y}) was not asked for");
+                assert!(!covered[at], "{step}: ({x}, {y}) answered twice");
+                covered[at] = true;
+                let from = ((y - rect.top()) * rect.width() + (x - rect.left())) as usize * 4;
+                assert_eq!(
+                    &part.rgba[from..from + 4],
+                    &shown[at * 4..at * 4 + 4],
+                    "{step}: pixel ({x}, {y})"
+                );
+            }
+        }
+    }
+    if let Some(at) = wanted.iter().zip(&covered).position(|(w, c)| w != c) {
+        panic!(
+            "{step}: ({}, {}) asked for but not answered",
+            at as u32 % width,
+            at as u32 / width
+        );
+    }
+}
+
+/// Whether every part of `answer` shows the pixels of `image`, a
+/// `width`-wide frame of tight RGBA rows.
+fn shows(answer: &[RectPixels], width: u32, image: &[u8]) -> bool {
+    answer.iter().all(|part| {
+        let rect = part.rect;
+        let row = rect.width() as usize * 4;
+        (rect.top()..rect.bottom()).all(|y| {
+            let from = (y * width + rect.left()) as usize * 4;
+            let at = (y - rect.top()) as usize * row;
+            image.get(from..from + row) == part.rgba.get(at..at + row)
+        })
+    })
+}
+
+/// The frame of [`stress`]'s store.
+pub(crate) const STRESS_SIZE: (u32, u32) = (24, 16);
+
+/// Section `k` (from 1) of [`stress`], in one write section: the whole frame
+/// as an AVC420 picture for odd `k`, as RGBA for even `k`. A push the full
+/// queue refuses is tried again.
+fn write_whole_section(store: &SharedFrame, (width, height): (u32, u32), k: u32) {
+    let whole = output_rect(0, 0, width, height);
+    let picture =
+        (k % 2 == 1).then(|| op(i420(width, height, k), (0, 0), &[as_region_rect(whole)]));
+    let held = match &picture {
+        Some(_) => {
+            let mut all = Region::default();
+            all.add(as_region_rect(whole));
+            OutputRegion::from_surfaces(whole, [(OutputPoint { x: 0, y: 0 }, &all)])
+        }
+        None => OutputRegion::default(),
+    };
+    let rgba = pattern(whole, k);
+    loop {
+        let mut guard = store.begin_write();
+        if picture.is_none() {
+            guard.update_rect(0, 0, small(width), small(height), &rgba, width as usize * 4);
+        }
+        let pushed = guard.push_pictures(picture.iter().cloned().collect(), held.clone());
+        drop(guard);
+        if pushed.is_ok() {
+            store.mark_dirty();
+            return;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// A writer thread pushes `sections` sections into `store` (section 1 is
+/// written before the threads start) while a reader thread reads two
+/// rectangles back `reads` times; `serve` runs on the calling thread until
+/// the function it is given says both threads are done. The store is
+/// [`STRESS_SIZE`] and has its read-backs served (or `serve` serves them).
+///
+/// Asserted: no read-back fails, nothing deadlocks (each read waits at most
+/// three seconds, and the first failure ends the reads),
+/// and each answer is exactly the image after `g` sections, the same `g` for
+/// both rectangles, for a `g` no smaller than the sections done before the
+/// call and no larger than the sections begun when it returned: the answer
+/// shows every section pushed before the call, at one point of the writer's
+/// sections. Returns the number of read-backs made.
+pub(crate) fn stress(
+    store: &Arc<SharedFrame>,
+    sections: u32,
+    reads: u32,
+    serve: impl FnOnce(&dyn Fn() -> bool),
+) -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    let size = STRESS_SIZE;
+    let images = {
+        let store = SharedFrame::new(size.0, size.1);
+        let mut model = super::model::ModelSession::default();
+        let mut images = vec![Vec::new()];
+        for k in 1..=sections {
+            write_whole_section(&store, size, k);
+            model.take(&store).expect("an AVC420 picture or RGBA");
+            images.push(model.picture().expect("started").rgba().to_vec());
+        }
+        images
+    };
+    // Sections whose write began, and sections written and announced.
+    let started = Arc::new(AtomicU32::new(1));
+    let done = Arc::new(AtomicU32::new(0));
+    write_whole_section(store, size, 1);
+    done.store(1, Ordering::SeqCst);
+    let writer = {
+        let (store, started, done) = (Arc::clone(store), Arc::clone(&started), Arc::clone(&done));
+        thread::spawn(move || {
+            for k in 2..=sections {
+                started.store(k, Ordering::SeqCst);
+                write_whole_section(&store, size, k);
+                done.store(k, Ordering::SeqCst);
+            }
+        })
+    };
+    let asked = [output_rect(0, 0, 5, 3), output_rect(10, 4, 24, 16)];
+    // A read takes milliseconds; a broken serve path fails the test after
+    // one such wait, as the reader stops at its first failure.
+    let wait = Duration::from_secs(3);
+    let reader = {
+        let (store, started, done) = (Arc::clone(store), Arc::clone(&started), Arc::clone(&done));
+        thread::spawn(move || {
+            let mut answers = Vec::new();
+            for _ in 0..reads {
+                let before = done.load(Ordering::SeqCst);
+                let answer = store.read_back(&output_region(&asked), wait);
+                let failed = answer.is_err();
+                answers.push((before, answer, started.load(Ordering::SeqCst)));
+                if failed {
+                    break;
+                }
+            }
+            answers
+        })
+    };
+    serve(&|| writer.is_finished() && reader.is_finished());
+    writer.join().expect("the writer does not panic");
+    let answers = reader.join().expect("the reader does not panic");
+    for (call, (before, answer, after)) in answers.iter().enumerate() {
+        let answer = answer
+            .as_ref()
+            .unwrap_or_else(|error| panic!("read-back {call}: {error}"));
+        let Some(shown) = (*before..=*after).find(|&g| shows(answer, size.0, &images[g as usize]))
+        else {
+            panic!("read-back {call} shows none of sections {before} to {after}");
+        };
+        assert_read_back(
+            answer,
+            &asked,
+            size,
+            &images[shown as usize],
+            &format!("read-back {call}"),
+        );
+    }
+    u32::try_from(answers.len()).expect("few")
 }
 
 /// Test frames are small: output pixels fit the 16-bit edges of a region.

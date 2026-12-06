@@ -49,6 +49,10 @@ pub enum SessionPictureError {
     /// The planes of a picture cannot be converted.
     #[error("an H.264 picture was not converted: {0}")]
     Planes(#[from] PlaneError),
+    /// The device failed while a read-back waited for it (task 3.5): it is
+    /// not used again, and the layer ends.
+    #[error("the GPU device failed during a read-back: {0}")]
+    DeviceLost(String),
 }
 
 /// The complete picture of one H.264 session on the GPU: RGBA at the
@@ -348,6 +352,10 @@ fn piece_uploads(area: OutputRect, piece: OutputRect) -> Vec<TexelUpload> {
     });
     uploads
 }
+
+mod read_back;
+
+pub(super) use read_back::{GpuWait, ReadFailure, wait_for_gpu};
 
 #[cfg(test)]
 pub(crate) mod model;

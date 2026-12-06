@@ -14,6 +14,11 @@
 //! session, visible or not, so no queue waits on a hidden session, and the
 //! visible session is drawn from its own picture when it has one. Sessions
 //! without pictures keep the shared texture.
+//!
+//! The same take serves the sessions' read-backs (task 3.5): a request is
+//! taken before the session's update and answered from its picture after
+//! it. When this thread ends, by any path, the stores' read-backs end too
+//! (`RendererEnd`).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -24,8 +29,8 @@ use serde::Deserialize;
 
 use super::display_path::*;
 use super::native_layer::{Geometry, LayerTarget, SurfaceSource, Wake};
-use super::session_picture::{self, SessionPicture, SessionPictureError};
-use super::shared_frame::{Damage, SharedFrame, Update};
+use super::session_picture::{self, GpuWait, ReadFailure, SessionPicture, SessionPictureError};
+use super::shared_frame::{Damage, ReadBackError, ReadBackRequest, SharedFrame, Update};
 use super::yuv::YuvConverter;
 
 /// A rectangle in floating point (CSS pixels or remote pixels).
@@ -233,6 +238,9 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("native-render".into())
         .spawn(move || {
+            // Whatever ends this thread, an error or a panic, ends the
+            // stores' read-backs with it.
+            let _ended = RendererEnd(Arc::clone(&shared.in_force));
             let result =
                 Renderer::new(&target).and_then(|mut renderer| renderer.run(&target, &shared));
             if let Err(error) = result {
@@ -241,6 +249,18 @@ pub fn spawn(
             }
         })
         .map(drop)
+}
+
+/// Held by the render thread: dropped when the thread ends by any path,
+/// unwinding included, it ends the stores' read-backs
+/// ([`DisplayPathState::renderer_ended`]), so no session waits for an answer
+/// that cannot come.
+struct RendererEnd(Arc<DisplayPathState>);
+
+impl Drop for RendererEnd {
+    fn drop(&mut self) {
+        self.0.renderer_ended();
+    }
 }
 
 /// The shared texture: the visible session's picture while that session has
@@ -364,6 +384,9 @@ struct Frames {
     converter: Option<YuvConverter>,
     /// The sessions with pictures, by session id.
     sessions: HashMap<String, Session>,
+    /// How a read-back waits for the GPU: [`session_picture::wait_for_gpu`];
+    /// a seam for tests, which make it panic as a lost device does.
+    wait_for_gpu: GpuWait,
 }
 
 struct Renderer {
@@ -679,6 +702,7 @@ impl Frames {
             unshown: Content::Unchanged,
             converter: None,
             sessions: HashMap::new(),
+            wait_for_gpu: session_picture::wait_for_gpu,
         }
     }
 
@@ -779,20 +803,35 @@ impl Frames {
     /// with a picture applies its next update; a session whose store queued
     /// its first pictures gets its picture, from its whole frame and that
     /// update; a session whose store is gone, or was replaced, loses its
-    /// picture. Returns what the picture of the visible session (as the
-    /// last pass set it) took.
+    /// picture, and a read-back still waiting on that store ends. Returns
+    /// what the picture of the visible session (as the last pass set it)
+    /// took.
+    ///
+    /// A session's read-back (task 3.5) is taken before its update and
+    /// answered after it, from its picture, so the answer shows every
+    /// picture pushed before the request. Serving one blocks this thread
+    /// for the copy; a device lost meanwhile fails the pass at once
+    /// ([`Self::serve`]).
     fn take_pictures(
         &mut self,
         stores: &DisplayPathState,
     ) -> Result<Option<Taken>, SessionFailure> {
         let live = stores.stores();
         self.sessions.retain(|id, session| {
-            live.iter()
-                .any(|(live_id, store)| live_id == id && session.is_for(store))
+            let kept = live
+                .iter()
+                .any(|(live_id, store)| live_id == id && session.is_for(store));
+            if !kept && let Some(store) = session.store.upgrade() {
+                store.end_read_backs();
+            }
+            kept
         });
         let mut visible_taken = None;
         for (id, store) in live {
             let is_visible = self.visible.as_deref() == Some(id.as_str());
+            // Dropped unanswered when this pass fails: then it answers that
+            // nothing renders.
+            let read_back = store.take_read_back();
             let failed = |error| SessionFailure {
                 session: id.clone(),
                 error,
@@ -805,7 +844,7 @@ impl Frames {
                         .picture
                         .apply(&self.device, &self.queue, converter, &update)
                         .map_err(failed)?;
-                    Taken::of(&update)
+                    Some(Taken::of(&update))
                 }
                 None if store.has_queued_pictures() => {
                     let full = store.take_full();
@@ -818,16 +857,57 @@ impl Frames {
                         store: Arc::downgrade(&store),
                         picture,
                     };
-                    self.sessions.insert(id, session);
-                    Taken::of(&update)
+                    self.sessions.insert(id.clone(), session);
+                    Some(Taken::of(&update))
                 }
-                None => continue,
+                None => None,
             };
+            if let Some(request) = read_back {
+                self.serve(&id, request)?;
+            }
             if is_visible {
-                visible_taken = Some(taken);
+                visible_taken = taken;
             }
         }
         Ok(visible_taken)
+    }
+
+    /// Answers `request` of session `id` from its picture (none:
+    /// [`ReadBackError::NoPicture`]). A request whose waiter already gave up
+    /// is dropped without a copy.
+    ///
+    /// # Errors
+    ///
+    /// The device was lost while the copy was awaited
+    /// ([`SessionPictureError::DeviceLost`]). The request is answered with
+    /// the reason first; the caller returns at once and the layer ends
+    /// without using the device again.
+    fn serve(&self, id: &str, request: ReadBackRequest<'_>) -> Result<(), SessionFailure> {
+        if !request.is_awaited() {
+            return Ok(());
+        }
+        let Some(session) = self.sessions.get(id) else {
+            request.answer(Err(ReadBackError::NoPicture));
+            return Ok(());
+        };
+        let read = session.picture.read(
+            &self.device,
+            &self.queue,
+            request.rects(),
+            self.wait_for_gpu,
+        );
+        match read {
+            Ok(pixels) => request.answer(Ok(pixels)),
+            Err(ReadFailure::Refused(reason)) => request.answer(Err(ReadBackError::Gpu(reason))),
+            Err(ReadFailure::DeviceLost(reason)) => {
+                request.answer(Err(ReadBackError::Gpu(reason.clone())));
+                return Err(SessionFailure {
+                    session: id.to_owned(),
+                    error: SessionPictureError::DeviceLost(reason),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Clears `target` to the page's background, draws what the pass left

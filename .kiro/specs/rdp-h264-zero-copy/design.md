@@ -313,13 +313,17 @@ impl WriteGuard<'_> {
 }
 impl SharedFrame {
     /// The pixels of `region` as shown, RGBA. Blocks until the render thread answers.
-    pub fn read_back(&self, region: &Region, wait: Duration) -> Result<Vec<RectPixels>, ReadBackError>;
+    /// As built in task 3.5: the region is in output coordinates; one request at a time
+    /// per session; never call it while a `WriteGuard` of the same frame is alive.
+    pub fn read_back(&self, region: &OutputRegion, wait: Duration) -> Result<Vec<RectPixels>, ReadBackError>;
 }
 // render side
 pub(super) struct Update { pub damage: Option<Damage>, pub pictures: Vec<PictureOp>, pub held: Region }
 impl SharedFrame { pub(super) fn take_update(&self) -> Update; }
 
-pub enum ReadBackError { NoRenderer, TimedOut, Gpu(String) }
+pub enum ReadBackError { NoRenderer, NoPicture, TimedOut, Gpu(String) }
+// NoPicture (task 3.5): the render thread answered, but nothing was ever drawn on the GPU
+// for this session. A device lost during a read-back answers Gpu and ends the layer.
 ```
 - Preconditions: `push_pictures` is called with the held region as it stands after the same graphics frame's damage was written.
 - Postconditions: `read_back` returns pixels that include every picture pushed before the call.

@@ -508,9 +508,18 @@ impl DisplayPathState {
     }
 
     /// Records a fallback after startup (the layer could not be built, or
-    /// failed while running); the layer's stores are dropped with it.
+    /// failed while running); the layer's stores are dropped with it, and
+    /// their read-backs end: the canvas reads nothing back.
     pub fn fall_back(&self, reason: Reason) {
-        *self.in_force.lock().unwrap() = (reason, None);
+        let left = std::mem::replace(&mut *self.in_force.lock().unwrap(), (reason, None)).1;
+        // A store registered from now on is refused; one of `left` that
+        // files from now on sees the ended wake.
+        self.wake.end();
+        end_read_backs(
+            left.into_iter()
+                .flat_map(HashMap::into_values)
+                .filter_map(|store| store.upgrade()),
+        );
     }
 
     /// Takes a session's store for the layer; false once the canvas is in force.
@@ -533,18 +542,49 @@ impl DisplayPathState {
     /// once the canvas is in force. The render thread takes the pictures of
     /// hidden sessions too (spec rdp-h264-zero-copy, task 3.4).
     pub fn stores(&self) -> Vec<(String, Arc<SharedFrame>)> {
-        let in_force = self.in_force.lock().expect("display path lock poisoned");
-        in_force
-            .1
-            .iter()
-            .flatten()
-            .filter_map(|(id, store)| Some((id.clone(), store.upgrade()?)))
-            .collect()
+        live_stores(&self.in_force.lock().expect("display path lock poisoned").1)
     }
 
     /// The signal the render thread waits on.
     pub fn wake(&self) -> Arc<Wake> {
         Arc::clone(&self.wake)
+    }
+
+    /// The render thread ended, by any path: nothing serves the stores'
+    /// read-backs any more (spec rdp-h264-zero-copy, task 3.5). A waiting
+    /// read-back fails at once, and so does every later one, of these
+    /// stores and of stores registered from now on.
+    ///
+    /// Runs while the render thread unwinds, so a poisoned lock is not a
+    /// panic here: the stores then are not reached, and their waits end at
+    /// their own bound.
+    pub fn renderer_ended(&self) {
+        // The wake first: a store registered after the list is taken sees it
+        // ended.
+        self.wake.end();
+        let live = match self.in_force.lock() {
+            Ok(in_force) => live_stores(&in_force.1),
+            Err(_) => Vec::new(),
+        };
+        end_read_backs(live.into_iter().map(|(_, store)| store));
+    }
+}
+
+/// The live stores of `stores`, with their session ids.
+fn live_stores(stores: &Option<Stores>) -> Vec<(String, Arc<SharedFrame>)> {
+    stores
+        .iter()
+        .flatten()
+        .filter_map(|(id, store)| Some((id.clone(), store.upgrade()?)))
+        .collect()
+}
+
+/// Fails the read-backs filed in `stores`. The wake they share must have
+/// ended before: a store that files later sees that, so no request is
+/// missed.
+fn end_read_backs(stores: impl IntoIterator<Item = Arc<SharedFrame>>) {
+    for store in stores {
+        store.end_read_backs();
     }
 }
 

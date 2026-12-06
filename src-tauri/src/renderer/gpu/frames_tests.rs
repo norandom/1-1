@@ -1,13 +1,14 @@
 //! The render thread's pass over every session (spec rdp-h264-zero-copy,
 //! task 3.4), on a real GPU without a window: what is taken from each store,
 //! and what a present of the visible session shows, drawn at 1:1 into a
-//! texture and read back. Skipped with a note on machines without a GPU.
+//! texture and read back. Skipped with a note on machines without a GPU,
+//! and on wgpu's GL backend, which cannot build the present pipeline.
 
 use super::*;
 use crate::renderer::picture::View as PictureView;
 use crate::renderer::session_picture::model::ModelSession;
 use crate::renderer::session_picture::testing::{
-    Step, Writer, gpu, i420, nv12, op, output_rect, read_back, surface_rect,
+    Step, Writer, i420, nv12, op, output_rect, present_gpu, read_back, surface_rect,
 };
 
 /// The frames of a layer, its registry of stores, and the present clock.
@@ -17,11 +18,10 @@ struct Layer {
     clock: PresentClock,
 }
 
+/// `Frames::new` builds the present pipeline, so every test here needs a
+/// GPU that can (`present_gpu`): it skips, with the reason, on GL.
 fn layer() -> Option<Layer> {
-    let Some((device, queue)) = gpu() else {
-        eprintln!("skipped: no GPU adapter or device");
-        return None;
-    };
+    let (device, queue) = present_gpu()?;
     Some(Layer {
         frames: Frames::new(device, queue, wgpu::TextureFormat::Rgba8Unorm),
         stores: DisplayPathState::new(Path::Native, Reason::Available),
@@ -501,3 +501,5 @@ fn an_avc444_view_fails_the_pass_and_draws_nothing() {
     assert_eq!(failure.error, SessionPictureError::View(auxiliary));
     assert_eq!(layer.presented("b", (8, 8), &pass), before, "nothing drawn");
 }
+
+mod read_backs;

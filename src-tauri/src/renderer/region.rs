@@ -148,6 +148,15 @@ impl OutputRegion {
         self.pixels.is_empty()
     }
 
+    /// The region's pixels as disjoint, non-empty rectangles, in no
+    /// particular order.
+    pub fn rects(&self) -> impl Iterator<Item = OutputRect> + '_ {
+        self.pixels
+            .rects()
+            .iter()
+            .filter_map(|&rect| to_output(rect))
+    }
+
     /// The parts of `rect` that are not in the region, as disjoint, non-empty
     /// rectangles.
     pub fn outside(&self, rect: OutputRect) -> Vec<OutputRect> {

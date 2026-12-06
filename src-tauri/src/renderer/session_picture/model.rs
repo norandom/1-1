@@ -11,12 +11,19 @@
 //! that one.
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use ironrdp_egfx::decode::Yuv420Frame;
 
+use crate::renderer::native_layer::Wake;
 use crate::renderer::picture::{OutputRect, Picture, PictureOp, View};
 use crate::renderer::region::OutputRegion;
-use crate::renderer::shared_frame::{Damage, SharedFrame, Update};
+use crate::renderer::shared_frame::{
+    Damage, ReadBackAnswer, ReadBackError, RectPixels, SharedFrame, Update,
+};
 use crate::renderer::yuv::{Chroma, YuvFrame};
 
 /// Why the model refuses an update; the GPU picture refuses the same ones.
@@ -98,6 +105,24 @@ impl PictureModel {
             out.extend_from_slice(&self.rgba[start..start + rect.width() as usize * 4]);
         }
         Some(out)
+    }
+
+    /// A read-back of `rects` as the GPU picture answers it: the pixels of
+    /// each, in order; a rectangle beyond the picture fails the whole
+    /// answer.
+    fn read(&self, rects: &[OutputRect]) -> ReadBackAnswer {
+        rects
+            .iter()
+            .map(|&rect| {
+                let rgba = self.pixels(rect).ok_or_else(|| {
+                    ReadBackError::Gpu(format!(
+                        "{rect:?} reaches beyond the {}x{} picture",
+                        self.width, self.height
+                    ))
+                })?;
+                Ok(RectPixels { rect, rgba })
+            })
+            .collect()
     }
 
     /// The rules, with the whole frame `base` written outside the held
@@ -207,30 +232,122 @@ impl PictureModel {
 /// The render thread's handling of one session's store, on the CPU: nothing
 /// while the store has no pictures (its damage is left for the shared
 /// texture), then a [`PictureModel`] started from the first take and kept
-/// up to date by every later one.
+/// up to date by every later one. Read-backs are served as the render
+/// thread serves them (task 3.5).
 #[derive(Debug, Default)]
 pub(crate) struct ModelSession {
     picture: Option<PictureModel>,
 }
 
 impl ModelSession {
-    /// Takes from `store` as one pass of the render thread does.
+    /// Takes from `store` as one pass of the render thread does: a filed
+    /// read-back is taken first, the store's update is applied, and the
+    /// read-back is answered from the model (no picture:
+    /// [`ReadBackError::NoPicture`]), unless its waiter gave up meanwhile.
+    /// A refused update drops the read-back, which answers
+    /// [`ReadBackError::NoRenderer`] as the failing layer's would.
     pub(crate) fn take(&mut self, store: &SharedFrame) -> Result<(), ModelError> {
+        let read_back = store.take_read_back();
         match &mut self.picture {
-            Some(picture) => picture.apply(&store.take_update()),
+            Some(picture) => picture.apply(&store.take_update())?,
             None if store.has_queued_pictures() => {
                 let full = store.take_full();
                 let update = store.take_update();
                 self.picture = Some(PictureModel::start(&full, &update)?);
-                Ok(())
             }
-            None => Ok(()),
+            None => {}
         }
+        if let Some(request) = read_back.filter(|request| request.is_awaited()) {
+            let answer = match &self.picture {
+                Some(picture) => picture.read(request.rects()),
+                None => Err(ReadBackError::NoPicture),
+            };
+            request.answer(answer);
+        }
+        Ok(())
     }
 
     /// The session's picture, once a picture arrived.
     pub(crate) fn picture(&self) -> Option<&PictureModel> {
         self.picture.as_ref()
+    }
+}
+
+/// The render thread's stand-in for one store, on a thread of its own: a
+/// [`ModelSession`] that takes from the store on every ring of its wake (and
+/// once a second), so read-backs ([`SharedFrame::read_back`]) are answered
+/// as the render thread answers them, without a GPU. It ends when stopped or
+/// dropped, as the render thread ends: the store's wake is ended and a
+/// waiting read-back gets [`ReadBackError::NoRenderer`].
+pub(crate) struct ModelServer {
+    wake: Arc<Wake>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<Result<ModelSession, ModelError>>>,
+}
+
+impl ModelServer {
+    /// Serves `store` from now on. It uses the store's wake, or gives it
+    /// one; a wake shared with other stores ends for them too.
+    pub(crate) fn start(store: &Arc<SharedFrame>) -> Self {
+        let wake = store.wake().unwrap_or_else(|| {
+            let wake = Arc::new(Wake::default());
+            store.set_wake(Arc::clone(&wake));
+            wake
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (store, wake, stop) = (Arc::clone(store), Arc::clone(&wake), Arc::clone(&stop));
+            thread::spawn(move || {
+                let mut session = ModelSession::default();
+                let mut seen = 0;
+                let served = loop {
+                    if stop.load(Ordering::Acquire) {
+                        break Ok(());
+                    }
+                    if let Err(error) = session.take(&store) {
+                        break Err(error);
+                    }
+                    seen = wake.wait(seen, Duration::from_secs(1));
+                };
+                wake.end();
+                store.end_read_backs();
+                served.map(|()| session)
+            })
+        };
+        Self {
+            wake,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// Ends the stand-in as the render thread ends, and gives its model:
+    /// what the session shows after the last take.
+    pub(crate) fn stop(mut self) -> Result<ModelSession, ModelError> {
+        self.end().expect("the stand-in does not panic")
+    }
+
+    /// Stops the thread and joins it; `Err` when it panicked.
+    fn end(&mut self) -> thread::Result<Result<ModelSession, ModelError>> {
+        self.stop.store(true, Ordering::Release);
+        self.wake.notify();
+        let thread = self.thread.take().expect("ended once");
+        thread.join()
+    }
+}
+
+impl Drop for ModelServer {
+    fn drop(&mut self) {
+        if self.thread.is_none() {
+            return;
+        }
+        let ended = self.end();
+        // A test that already fails unwinds through here: a second panic
+        // would abort the whole test process.
+        if !thread::panicking() {
+            // A model error is for `stop` to report; dropped, it is moot.
+            let _ = ended.expect("the stand-in does not panic");
+        }
     }
 }
 
@@ -272,3 +389,5 @@ fn upstream_rgba(frame: &YuvFrame) -> Result<Vec<u8>, ModelError> {
 }
 
 mod tests;
+
+mod read_back_tests;

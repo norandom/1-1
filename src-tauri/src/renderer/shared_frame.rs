@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -8,6 +8,13 @@ use std::{fmt, mem};
 
 use super::picture::PictureOp;
 use super::region::OutputRegion;
+
+mod read_back;
+
+#[cfg(test)]
+pub(super) use read_back::ReadBackAnswer;
+pub(super) use read_back::ReadBackRequest;
+pub use read_back::{ReadBackError, RectPixels};
 
 /// At most this many pictures wait for the render thread. A minimized window
 /// or a stalled renderer takes nothing, and each picture holds megabytes of
@@ -155,6 +162,9 @@ struct SharedFrameInner {
     /// The output pixels whose newest content is a picture, as the writer
     /// last set them; replaced, never merged.
     held: OutputRegion,
+    /// The session's read-back request and its answer
+    /// ([`SharedFrame::read_back`]).
+    read_back: read_back::ReadBackSlot,
 }
 
 /// A session's picture on the native path: written by the session actor,
@@ -168,7 +178,9 @@ struct SharedFrameInner {
 /// A session with H.264 pictures on the GPU also queues them, with the held
 /// region, in the same locked section as its damage
 /// ([`WriteGuard::push_pictures`]); the render thread takes all three in
-/// one step (`take_update`, spec rdp-h264-zero-copy, requirement 1.3).
+/// one step (`take_update`, spec rdp-h264-zero-copy, requirement 1.3). The
+/// session gets the pixels it shows back through the store
+/// ([`Self::read_back`], task 3.5).
 pub struct SharedFrame {
     /// Also rung on every change: the native layer's render thread.
     wake: std::sync::OnceLock<Arc<super::native_layer::Wake>>,
@@ -179,6 +191,9 @@ pub struct SharedFrame {
     /// at the end of a connection. A lock of its own: it never waits on a
     /// copy of the picture.
     presents: Mutex<PresentRing>,
+    /// Signals a change of the read-back slot (an answer, a freed slot),
+    /// with `inner`'s lock: the session waits on it in `read_back`.
+    read_back_done: Condvar,
 }
 
 /// Guard for batched writes. Holds the mutex for the duration of multiple update_rect calls.
@@ -319,10 +334,12 @@ impl SharedFrame {
                 received: None,
                 pictures: Vec::new(),
                 held: OutputRegion::default(),
+                read_back: read_back::ReadBackSlot::default(),
             }),
             dirty: AtomicBool::new(false),
             version: AtomicU64::new(0),
             presents: Mutex::default(),
+            read_back_done: Condvar::new(),
         })
     }
 
@@ -347,6 +364,13 @@ impl SharedFrame {
     /// Rings `wake` on every later change (set once, by `DisplayPathState::register`).
     pub fn set_wake(&self, wake: Arc<super::native_layer::Wake>) {
         let _ = self.wake.set(wake);
+    }
+
+    /// The render thread's signal, once set; for the stand-in of the render
+    /// thread in tests.
+    #[cfg(test)]
+    pub(crate) fn wake(&self) -> Option<Arc<super::native_layer::Wake>> {
+        self.wake.get().cloned()
     }
 
     /// Called by the session actor to update the entire frame.
