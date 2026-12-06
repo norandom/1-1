@@ -41,7 +41,10 @@ impl Picture {
 
 /// What an H.264 picture is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(dead_code, reason = "the graphics tap names each picture's view")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the graphics tap names each picture's view")
+)]
 pub enum View {
     /// The one picture of an AVC420 update.
     Avc420,
@@ -55,7 +58,6 @@ pub enum View {
 
 /// One picture for some rectangles of the session's output.
 #[derive(Debug, Clone)]
-#[expect(dead_code, reason = "the graphics tap sends picture operations")]
 pub struct PictureOp {
     pub picture: Arc<Picture>,
     pub view: View,
@@ -75,10 +77,6 @@ pub struct SurfaceRect {
     bottom: u16,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the graphics tap takes the update's rectangles")
-)]
 impl SurfaceRect {
     /// The rectangle from `left`, `top` up to `right`, `bottom`; `None` when
     /// it is inverted. A rectangle without area is valid and empty.
@@ -144,10 +142,6 @@ pub struct OutputPoint {
 /// A rectangle in the session's output, right and bottom exclusive: the
 /// space of the frame store's damage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the render thread clips damage to it (task 3.4)")
-)]
 pub struct OutputRect {
     left: u32,
     top: u32,
@@ -155,10 +149,6 @@ pub struct OutputRect {
     bottom: u32,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the render thread clips damage to it (task 3.4)")
-)]
 impl OutputRect {
     /// The rectangle from `left`, `top` up to `right`, `bottom`; `None` when
     /// it is inverted. A rectangle without area is valid and empty.
@@ -205,10 +195,6 @@ impl OutputRect {
 
 /// A picture's size in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the layer sizes its textures from pictures")
-)]
 pub struct PictureSize {
     pub width: u32,
     pub height: u32,

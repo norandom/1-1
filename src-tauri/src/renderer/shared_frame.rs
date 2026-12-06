@@ -76,10 +76,6 @@ pub struct Damage {
 /// What the render thread takes in one step ([`SharedFrame::take_update`]):
 /// all three as of the same moment of the writer's sections.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the render thread takes updates (task 3.4)")
-)]
 pub(super) struct Update {
     /// The RGBA damage since the last take, as
     /// [`SharedFrame::take_damage_received`] gives it.
@@ -96,6 +92,11 @@ pub(super) struct Update {
 /// A push the picture queue cannot take ([`MAX_QUEUED_PICTURES`],
 /// [`MAX_QUEUED_BYTES`]). Nothing changed: the pictures and the held region
 /// come back, and the writer converts those pictures on the CPU instead.
+///
+/// The writer then writes the converted pixels in the same section and
+/// pushes an empty list with the held region reduced by the converted area;
+/// otherwise the render thread keeps those pixels held and never uploads
+/// them.
 #[derive(Debug)]
 #[cfg_attr(
     not(test),
@@ -153,10 +154,6 @@ struct SharedFrameInner {
     pictures: Vec<PictureOp>,
     /// The output pixels whose newest content is a picture, as the writer
     /// last set them; replaced, never merged.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the render thread takes it (task 3.4)")
-    )]
     held: OutputRegion,
 }
 
@@ -277,6 +274,16 @@ impl WriteGuard<'_> {
     /// a picture it did not queue. An empty `ops` always fits and replaces
     /// the held region alone. Like damage, the pictures are announced by the
     /// section's one [`SharedFrame::mark_dirty`] after the guard is dropped.
+    ///
+    /// Contracts the writer keeps, which nothing here enforces:
+    /// - After a refused push it converts those pictures on the CPU and, in
+    ///   the same section, pushes an empty list with the held region reduced
+    ///   by the converted area.
+    /// - A section with pictures but no damage still calls `mark_dirty`, or
+    ///   the render thread does not wake for it.
+    /// - On a resize or graphics reset it pushes the new held region in the
+    ///   same section as the full update ([`Self::update_full`]), so the
+    ///   render thread never sees the new frame with the old region.
     pub fn push_pictures(
         &mut self,
         ops: Vec<PictureOp>,
@@ -404,10 +411,6 @@ impl SharedFrame {
     /// the last take in arrival order, and the held region as the last of
     /// those sections left it. The held region is state, not a queue: every
     /// take returns it, changed or not (empty until a writer sets one).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the render thread takes updates (task 3.4)")
-    )]
     pub(super) fn take_update(&self) -> Update {
         let mut inner = self.inner.lock().unwrap();
         let damage = match inner.damage.take() {
@@ -429,12 +432,40 @@ impl SharedFrame {
     /// before it chooses the GPU for an update and converts on the CPU when
     /// not. The render thread only empties the queue, so the answer holds
     /// until the one writer pushes.
+    ///
+    /// Ask before [`Self::begin_write`], never while a [`WriteGuard`] is
+    /// alive: both take the same mutex, so asking under a guard deadlocks.
+    /// Ask with every picture the graphics frame will push, not per update.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "the tap queues pictures (task 3.7)")
     )]
     pub fn has_room_for(&self, ops: &[PictureOp]) -> bool {
         fits(&self.inner.lock().unwrap().pictures, ops)
+    }
+
+    /// Whether pictures wait to be taken. The render thread asks it of a
+    /// session without a GPU picture of its own, whose damage it must leave
+    /// alone while the session is hidden: the first queued picture makes
+    /// the session's picture ([`Self::take_full`], then
+    /// [`Self::take_update`]).
+    pub(super) fn has_queued_pictures(&self) -> bool {
+        !self
+            .inner
+            .lock()
+            .expect("frame store lock poisoned")
+            .pictures
+            .is_empty()
+    }
+
+    /// Whether damage waits to be taken; for tests of the render thread.
+    #[cfg(test)]
+    pub(super) fn has_pending_damage(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("frame store lock poisoned")
+            .damage
+            .is_some()
     }
 
     /// The picture with damage received at `received` was presented now.
@@ -462,6 +493,11 @@ impl SharedFrame {
 
     /// The whole picture, for a reader that has nothing yet (a session
     /// coming on screen). Leaves pending damage in place.
+    ///
+    /// On a session with pictures the copy is stale inside the held region,
+    /// whose newest content is a picture: upload it only outside the held
+    /// region of the [`Self::take_update`] that follows, and before that
+    /// take's damage (spec rdp-h264-zero-copy, task 3.4).
     pub fn take_full(&self) -> Damage {
         let inner = self.inner.lock().unwrap();
         let region = Region {

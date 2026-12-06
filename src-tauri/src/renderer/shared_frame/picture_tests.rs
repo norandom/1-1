@@ -468,3 +468,76 @@ fn damage_pictures_and_held_region_are_taken_consistently_under_concurrent_write
     // Not an assertion (scheduling decides): shows whether the bound was hit.
     println!("{takes} takes, {refusals} refused pushes");
 }
+
+/// A refused push changes nothing of its section: the damage written before
+/// it is taken, with the held region the queue last took (task 3.3 review).
+#[test]
+fn a_refused_push_leaves_the_sections_damage_with_the_old_held_region() {
+    let sf = SharedFrame::new(4, 2);
+    let mut guard = sf.begin_write();
+    let full_queue = (0..MAX_QUEUED_PICTURES)
+        .map(|seq| op(u16::try_from(seq).expect("a small bound")))
+        .collect();
+    guard
+        .push_pictures(full_queue, held_pixel(small(), 0, 0))
+        .expect("an empty queue takes the bound");
+    drop(guard);
+    sf.mark_dirty();
+
+    let mut guard = sf.begin_write();
+    guard.update_rect(2, 1, 2, 1, &[6; 8], 8);
+    let refused = guard
+        .push_pictures(vec![op(99)], held_pixel(small(), 3, 1))
+        .expect_err("the queue is full");
+    drop(guard);
+    sf.mark_dirty();
+    assert_eq!(refused.ops.len(), 1);
+    assert!(holds(&refused.held, 3, 1), "the refused region comes back");
+
+    let update = sf.take_update();
+    let damage = update.damage.expect("the section's damage");
+    assert_eq!(
+        (damage.x, damage.y, damage.width, damage.height),
+        (2, 1, 2, 1)
+    );
+    assert_eq!(damage.data, vec![6; 8]);
+    assert_eq!(
+        update.pictures.len(),
+        MAX_QUEUED_PICTURES,
+        "the refused picture was not queued"
+    );
+    assert!(holds(&update.held, 0, 0), "the old held region");
+    assert_eq!(held_area(small(), &update.held), 1);
+}
+
+/// The render thread asks whether pictures wait before it touches a store
+/// without a GPU picture; only `take_update` takes them.
+#[test]
+fn queued_pictures_are_seen_until_take_update_takes_them() {
+    let sf = SharedFrame::new(4, 2);
+    assert!(!sf.has_queued_pictures());
+    let mut guard = sf.begin_write();
+    guard.update_rect(0, 0, 1, 1, &[1; 4], 4);
+    guard
+        .push_pictures(Vec::new(), held_pixel(small(), 1, 0))
+        .expect("an empty push always fits");
+    drop(guard);
+    sf.mark_dirty();
+    assert!(!sf.has_queued_pictures(), "a held region is not a picture");
+
+    let mut guard = sf.begin_write();
+    guard
+        .push_pictures(vec![op(1)], held_pixel(small(), 1, 0))
+        .expect("room");
+    drop(guard);
+    sf.mark_dirty();
+    assert!(sf.has_queued_pictures());
+    assert!(sf.has_pending_damage());
+    let _ = sf.take_full();
+    let _ = sf.take_damage_received();
+    assert!(sf.has_queued_pictures(), "the older calls leave pictures");
+    assert!(!sf.has_pending_damage());
+    let update = sf.take_update();
+    assert_eq!(seqs(&update), vec![1]);
+    assert!(!sf.has_queued_pictures());
+}

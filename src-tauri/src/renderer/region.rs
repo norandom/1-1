@@ -24,10 +24,6 @@ const OUTPUT_RANGE_END: u32 = u16::MAX as u32;
 /// rectangles per stored rectangle it cuts, and `add` first removes the area
 /// it covers, so covered rectangles never pile up.
 #[derive(Debug, Clone, Default)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the layer tracks which pixels the GPU holds")
-)]
 pub struct Region {
     rects: Vec<SurfaceRect>,
 }

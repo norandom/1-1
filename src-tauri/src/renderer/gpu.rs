@@ -8,15 +8,25 @@
 //! into the view's destination rectangle and presents only when something
 //! changed. Failures it cannot recover from are reported once through
 //! `on_failure`; the app then falls back to the canvas (task 6.1).
+//!
+//! A session with H.264 pictures has a picture texture of its own (spec
+//! rdp-h264-zero-copy, task 3.4): every pass takes the pictures of every
+//! session, visible or not, so no queue waits on a hidden session, and the
+//! visible session is drawn from its own picture when it has one. Sessions
+//! without pictures keep the shared texture.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 use super::display_path::*;
 use super::native_layer::{Geometry, LayerTarget, SurfaceSource, Wake};
-use super::shared_frame::Damage;
+use super::session_picture::{self, SessionPicture, SessionPictureError};
+use super::shared_frame::{Damage, SharedFrame, Update};
+use super::yuv::YuvConverter;
 
 /// A rectangle in floating point (CSS pixels or remote pixels).
 #[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
@@ -233,25 +243,134 @@ pub fn spawn(
         .map(drop)
 }
 
-struct Picture {
+/// The shared texture: the visible session's picture while that session has
+/// no picture of its own.
+struct SharedTexture {
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     size: (u32, u32),
 }
 
-struct Renderer {
+/// A session with H.264 pictures: its own picture, and its store, to notice
+/// a store that replaced it under the same session id.
+struct Session {
+    /// While this lives, the store's allocation does too, so no other store
+    /// can have its address.
+    store: Weak<SharedFrame>,
+    picture: SessionPicture,
+}
+
+impl Session {
+    fn is_for(&self, store: &Arc<SharedFrame>) -> bool {
+        std::ptr::eq(self.store.as_ptr(), Arc::as_ptr(store))
+    }
+}
+
+/// The texture a pass leaves for the present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// Only the page's background: no session on screen, or its store is
+    /// not registered.
+    Background,
+    /// The shared texture: a session without pictures.
+    SharedTexture,
+    /// The visible session's own picture.
+    SessionPicture,
+}
+
+/// Whether a pass changed what a present shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Content {
+    Unchanged,
+    Changed,
+}
+
+/// What one pass over the sessions leaves for the present.
+struct Pass {
+    /// The visible session's store, for the count and the time of the
+    /// present.
+    store: Option<Arc<SharedFrame>>,
+    shown: Shown,
+    content: Content,
+}
+
+/// What a session's own picture took in a pass.
+#[derive(Debug, Clone, Copy)]
+struct Taken {
+    received: Option<Instant>,
+    content: Content,
+}
+
+impl Taken {
+    fn of(update: &Update) -> Self {
+        let changed = update.damage.is_some() || !update.pictures.is_empty();
+        Self {
+            received: update.received,
+            content: if changed {
+                Content::Changed
+            } else {
+                Content::Unchanged
+            },
+        }
+    }
+}
+
+/// A session's picture that cannot take its update. It ends the native
+/// layer, which moves every session to the canvas (design "Error
+/// Handling").
+#[derive(Debug)]
+struct SessionFailure {
+    session: String,
+    error: SessionPictureError,
+}
+
+impl fmt::Display for SessionFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the GPU picture of session {} failed: {}",
+            self.session, self.error
+        )
+    }
+}
+
+/// What the render thread draws, apart from the window's surface: the shared
+/// texture for sessions without pictures, one picture per session with H.264
+/// pictures, and the pipeline that draws either into a target. It needs no
+/// surface, so tests run it on a device of their own.
+struct Frames {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    surface: wgpu::Surface<'static>,
-    format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     nearest: wgpu::Sampler,
     linear: wgpu::Sampler,
     uniforms: wgpu::Buffer,
-    picture: Option<Picture>,
-    configured: Geometry,
+    shared: Option<SharedTexture>,
+    /// The session the shared texture follows: filled with its whole frame
+    /// when it came on screen, then with its damage. `None` while the
+    /// visible session shows its own picture, so the shared texture is
+    /// filled anew when a session shows through it again.
     shown: Option<String>,
+    /// The visible session of the last pass.
+    visible: Option<String>,
+    /// Whether the visible session's own picture changed while the window
+    /// had no size ([`Self::drain`]); the next pass presents it, untimed.
+    unshown: Content,
+    /// One for all sessions: each conversion writes the converter's uniforms
+    /// and plane textures through the queue and submits before it returns,
+    /// so no conversion sees another's. Made on the first picture, so a
+    /// layer without H.264 pictures never builds its shader.
+    converter: Option<YuvConverter>,
+    /// The sessions with pictures, by session id.
+    sessions: HashMap<String, Session>,
+}
+
+struct Renderer {
+    surface: wgpu::Surface<'static>,
+    format: wgpu::TextureFormat,
+    frames: Frames,
+    configured: Geometry,
     /// Windows: `configure` reaches the DirectComposition visual, so it runs
     /// under the composition's lock and is committed (amendment 5a).
     #[cfg(windows)]
@@ -325,7 +444,140 @@ impl Renderer {
             adapter.get_info().name,
             adapter.get_info().backend
         );
+        Ok(Self {
+            surface,
+            format,
+            frames: Frames::new(device, queue, format),
+            configured: Geometry::default(),
+            #[cfg(windows)]
+            composition: match &target.surface {
+                SurfaceSource::Composition(composition) => Some(Arc::clone(composition)),
+                SurfaceSource::Raw(..) => None,
+            },
+        })
+    }
 
+    fn run(&mut self, target: &LayerTarget, shared: &RenderShared) -> Result<(), String> {
+        let wake: &Wake = &target.wake;
+        // For checking the fallback by hand: fail after this many frames.
+        let mut fail_after: Option<u64> = std::env::var("ONE_ONE_RENDERER_FAIL_AFTER")
+            .ok()
+            .and_then(|value| value.parse().ok());
+        let mut seen = 0;
+        let mut failures = 0;
+        let mut drawn_view: Option<View> = None;
+        let mut clock = PresentClock::default();
+        loop {
+            seen = wake.wait(seen, Duration::from_secs(1));
+            let geometry = *target.geometry.lock().unwrap();
+            if geometry.buffer_width == 0 {
+                clock.hidden();
+                // Converting needs no surface: the sessions' pictures are
+                // still taken, so their queues do not fill while minimized.
+                self.frames
+                    .drain(&shared.in_force)
+                    .map_err(|failure| failure.to_string())?;
+                continue;
+            }
+            let view = shared.view();
+            let mut changed = geometry != self.configured || drawn_view.as_ref() != Some(&view);
+            if geometry != self.configured {
+                self.configure(geometry);
+            }
+
+            let pass = self
+                .frames
+                .pass(&shared.in_force, view.session.as_deref(), &mut clock)
+                .map_err(|failure| failure.to_string())?;
+            changed |= pass.content == Content::Changed;
+            if !changed {
+                continue;
+            }
+
+            match self.draw(&view, geometry, pass.shown) {
+                Ok(()) => {
+                    failures = 0;
+                    if let Some(left) = fail_after.as_mut() {
+                        if *left == 0 {
+                            return Err("injected by ONE_ONE_RENDERER_FAIL_AFTER".into());
+                        }
+                        *left -= 1;
+                    }
+                    if let (Some(session), Some(store)) = (view.session.as_deref(), &pass.store) {
+                        shared.count_present(session);
+                        if let Some(received) = clock.presented() {
+                            store.note_presented(received);
+                        }
+                    }
+                    drawn_view = Some(view);
+                }
+                Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                    self.configure(geometry);
+                    drawn_view = None;
+                    wake.notify();
+                }
+                Err(wgpu::SurfaceError::Timeout) => {
+                    // The window is not shown; try again on the next change.
+                    drawn_view = None;
+                    clock.discard();
+                }
+                Err(error) => {
+                    failures += 1;
+                    drawn_view = None;
+                    log::warn!("Native layer frame failed ({failures}): {error}");
+                    if failures >= FAILURES_BEFORE_FALLBACK
+                        || matches!(error, wgpu::SurfaceError::OutOfMemory)
+                    {
+                        return Err(error.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    fn configure(&mut self, geometry: Geometry) {
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: self.format,
+            width: geometry.buffer_width,
+            height: geometry.buffer_height,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+        };
+        let configure = || self.surface.configure(&self.frames.device, &config);
+        #[cfg(windows)]
+        match &self.composition {
+            Some(composition) => composition.apply(configure),
+            None => configure(),
+        }
+        #[cfg(not(windows))]
+        configure();
+        self.configured = geometry;
+    }
+
+    fn draw(
+        &mut self,
+        view: &View,
+        geometry: Geometry,
+        shown: Shown,
+    ) -> Result<(), wgpu::SurfaceError> {
+        let frame = self.surface.get_current_texture()?;
+        let target = frame.texture.create_view(&Default::default());
+        self.frames.draw(
+            &target,
+            view,
+            (geometry.logical_width, geometry.logical_height),
+            shown,
+        );
+        frame.present();
+        Ok(())
+    }
+}
+
+impl Frames {
+    fn new(device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("native-layer"),
             source: wgpu::ShaderSource::Wgsl(include_str!("native_layer.wgsl").into()),
@@ -413,155 +665,240 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Ok(Self {
+        Self {
             device,
             queue,
-            surface,
-            format,
             pipeline,
             layout,
             nearest,
             linear,
             uniforms,
-            picture: None,
-            configured: Geometry::default(),
+            shared: None,
             shown: None,
-            #[cfg(windows)]
-            composition: match &target.surface {
-                SurfaceSource::Composition(composition) => Some(Arc::clone(composition)),
-                SurfaceSource::Raw(..) => None,
-            },
+            visible: None,
+            unshown: Content::Unchanged,
+            converter: None,
+            sessions: HashMap::new(),
+        }
+    }
+
+    /// One pass for a shown window: takes the pictures of every session,
+    /// then brings the visible session's texture up to date, and says what
+    /// to present and whether it changed.
+    ///
+    /// The visible session shows its own picture when it has one. Otherwise
+    /// it shows through the shared texture as before session pictures
+    /// existed: its whole frame when it comes on screen, its damage after
+    /// that. `clock` is told of a change of the visible session and of the
+    /// visible session's uploads only; hidden sessions are never timed, nor
+    /// what the visible session's picture took while the window had no size.
+    ///
+    /// # Errors
+    ///
+    /// A session's picture that cannot take its update.
+    fn pass(
+        &mut self,
+        stores: &DisplayPathState,
+        visible: Option<&str>,
+        clock: &mut PresentClock,
+    ) -> Result<Pass, SessionFailure> {
+        let mut content = Content::Unchanged;
+        let switched = self.visible.as_deref() != visible;
+        if switched {
+            self.visible = visible.map(str::to_owned);
+            clock.discard();
+            content = Content::Changed;
+        }
+        // After a switch the session comes on screen whole anyway.
+        let unshown = std::mem::replace(&mut self.unshown, Content::Unchanged);
+        let taken = self.take_pictures(stores)?;
+        let store = visible.and_then(|id| stores.get(id));
+        if visible.is_some_and(|id| self.sessions.contains_key(id)) {
+            self.shown = None;
+            if let Some(taken) = taken
+                && taken.content == Content::Changed
+            {
+                if !switched {
+                    clock.uploaded(taken.received);
+                }
+                content = Content::Changed;
+            }
+            if unshown == Content::Changed {
+                content = Content::Changed;
+            }
+            return Ok(Pass {
+                store,
+                shown: Shown::SessionPicture,
+                content,
+            });
+        }
+        if visible != self.shown.as_deref() {
+            self.shown = visible.map(str::to_owned);
+            if let Some(store) = &store {
+                self.upload(&store.take_full());
+                // Pending damage is part of the full picture now.
+                let _ = store.take_damage();
+            }
+            content = Content::Changed;
+        } else if let Some(store) = &store
+            && let Some((damage, received)) = store.take_damage_received()
+        {
+            self.upload(&damage);
+            clock.uploaded(received);
+            content = Content::Changed;
+        }
+        let shown = match store {
+            Some(_) => Shown::SharedTexture,
+            None => Shown::Background,
+        };
+        Ok(Pass {
+            store,
+            shown,
+            content,
         })
     }
 
-    fn run(&mut self, target: &LayerTarget, shared: &RenderShared) -> Result<(), String> {
-        let wake: &Wake = &target.wake;
-        // For checking the fallback by hand: fail after this many frames.
-        let mut fail_after: Option<u64> = std::env::var("ONE_ONE_RENDERER_FAIL_AFTER")
-            .ok()
-            .and_then(|value| value.parse().ok());
-        let mut seen = 0;
-        let mut failures = 0;
-        let mut drawn_view: Option<View> = None;
-        let mut clock = PresentClock::default();
-        loop {
-            seen = wake.wait(seen, Duration::from_secs(1));
-            let geometry = *target.geometry.lock().unwrap();
-            if geometry.buffer_width == 0 {
-                clock.hidden();
-                continue;
-            }
-            let view = shared.view();
-            let mut changed = geometry != self.configured || drawn_view.as_ref() != Some(&view);
-            if geometry != self.configured {
-                self.configure(geometry);
-            }
-
-            // Bring the texture up to date with the visible session.
-            let store = view
-                .session
-                .as_deref()
-                .and_then(|id| shared.in_force.get(id));
-            if view.session != self.shown {
-                self.shown = view.session.clone();
-                clock.discard();
-                if let Some(store) = &store {
-                    self.upload(&store.take_full());
-                    // Pending damage is part of the full picture now.
-                    let _ = store.take_damage();
-                }
-                changed = true;
-            } else if let Some(store) = &store
-                && let Some((damage, received)) = store.take_damage_received()
-            {
-                self.upload(&damage);
-                clock.uploaded(received);
-                changed = true;
-            }
-            if !changed {
-                continue;
-            }
-
-            match self.draw(&view, geometry, store.is_some()) {
-                Ok(()) => {
-                    failures = 0;
-                    if let Some(left) = fail_after.as_mut() {
-                        if *left == 0 {
-                            return Err("injected by ONE_ONE_RENDERER_FAIL_AFTER".into());
-                        }
-                        *left -= 1;
-                    }
-                    if let (Some(session), Some(store)) = (view.session.as_deref(), &store) {
-                        shared.count_present(session);
-                        if let Some(received) = clock.presented() {
-                            store.note_presented(received);
-                        }
-                    }
-                    drawn_view = Some(view);
-                }
-                Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                    self.configure(geometry);
-                    drawn_view = None;
-                    wake.notify();
-                }
-                Err(wgpu::SurfaceError::Timeout) => {
-                    // The window is not shown; try again on the next change.
-                    drawn_view = None;
-                    clock.discard();
-                }
-                Err(error) => {
-                    failures += 1;
-                    drawn_view = None;
-                    log::warn!("Native layer frame failed ({failures}): {error}");
-                    if failures >= FAILURES_BEFORE_FALLBACK
-                        || matches!(error, wgpu::SurfaceError::OutOfMemory)
-                    {
-                        return Err(error.to_string());
-                    }
-                }
-            }
+    /// While the window has no size: the pictures of every session are
+    /// taken, nothing else. The window keeps showing its last frame, so a
+    /// change of the visible session's own picture is kept for the first
+    /// pass after ([`Self::pass`]).
+    ///
+    /// # Errors
+    ///
+    /// A session's picture that cannot take its update.
+    fn drain(&mut self, stores: &DisplayPathState) -> Result<(), SessionFailure> {
+        if let Some(taken) = self.take_pictures(stores)?
+            && taken.content == Content::Changed
+        {
+            self.unshown = Content::Changed;
         }
+        Ok(())
     }
 
-    fn configure(&mut self, geometry: Geometry) {
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: self.format,
-            width: geometry.buffer_width,
-            height: geometry.buffer_height,
-            present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 2,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
-            view_formats: vec![],
+    /// Takes the pictures of every live session, visible or not: a session
+    /// with a picture applies its next update; a session whose store queued
+    /// its first pictures gets its picture, from its whole frame and that
+    /// update; a session whose store is gone, or was replaced, loses its
+    /// picture. Returns what the picture of the visible session (as the
+    /// last pass set it) took.
+    fn take_pictures(
+        &mut self,
+        stores: &DisplayPathState,
+    ) -> Result<Option<Taken>, SessionFailure> {
+        let live = stores.stores();
+        self.sessions.retain(|id, session| {
+            live.iter()
+                .any(|(live_id, store)| live_id == id && session.is_for(store))
+        });
+        let mut visible_taken = None;
+        for (id, store) in live {
+            let is_visible = self.visible.as_deref() == Some(id.as_str());
+            let failed = |error| SessionFailure {
+                session: id.clone(),
+                error,
+            };
+            let taken = match self.sessions.get_mut(&id) {
+                Some(session) => {
+                    let update = store.take_update();
+                    let converter = converter(&mut self.converter, &self.device);
+                    session
+                        .picture
+                        .apply(&self.device, &self.queue, converter, &update)
+                        .map_err(failed)?;
+                    Taken::of(&update)
+                }
+                None if store.has_queued_pictures() => {
+                    let full = store.take_full();
+                    let update = store.take_update();
+                    let converter = converter(&mut self.converter, &self.device);
+                    let picture =
+                        SessionPicture::start(&self.device, &self.queue, converter, &full, &update)
+                            .map_err(failed)?;
+                    let session = Session {
+                        store: Arc::downgrade(&store),
+                        picture,
+                    };
+                    self.sessions.insert(id, session);
+                    Taken::of(&update)
+                }
+                None => continue,
+            };
+            if is_visible {
+                visible_taken = Some(taken);
+            }
+        }
+        Ok(visible_taken)
+    }
+
+    /// Clears `target` to the page's background, draws what the pass left
+    /// into the view's destination (`logical` is the target's size in CSS
+    /// pixels) and submits.
+    fn draw(&self, target: &wgpu::TextureView, view: &View, logical: (u32, u32), shown: Shown) {
+        let own;
+        let texture = match shown {
+            Shown::Background => None,
+            Shown::SharedTexture => self
+                .shared
+                .as_ref()
+                .map(|shared| (&shared.bind_group, shared.size)),
+            Shown::SessionPicture => match self.visible_picture() {
+                Some(picture) => {
+                    own = self.bind(picture.texture());
+                    Some((&own, picture.size()))
+                }
+                None => None,
+            },
         };
-        let configure = || self.surface.configure(&self.device, &config);
-        #[cfg(windows)]
-        match &self.composition {
-            Some(composition) => composition.apply(configure),
-            None => configure(),
+        let [r, g, b] = view.background.map(|c| f64::from(c) / 255.0);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("native-layer"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            let drawn = texture.and_then(|(bind_group, size)| {
+                Some((bind_group, Params::new(view, logical, size)?))
+            });
+            if let Some((bind_group, params)) = drawn {
+                self.queue.write_buffer(&self.uniforms, 0, &params.bytes());
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, bind_group, &[]);
+                pass.draw(0..4, 0..1);
+            }
         }
-        #[cfg(not(windows))]
-        configure();
-        self.configured = geometry;
+        self.queue.submit([encoder.finish()]);
     }
 
-    /// Writes damaged pixels into the texture, recreating it for a full
-    /// frame at a new size.
+    fn visible_picture(&self) -> Option<&SessionPicture> {
+        let id = self.visible.as_deref()?;
+        self.sessions.get(id).map(|session| &session.picture)
+    }
+
+    /// Writes damaged pixels into the shared texture, recreating it for a
+    /// full frame at a new size.
     fn upload(&mut self, damage: &Damage) {
         let size = (damage.frame_width, damage.frame_height);
         if size.0 == 0 || size.1 == 0 || damage.width == 0 || damage.height == 0 {
             return;
         }
-        if self.picture.as_ref().is_none_or(|p| p.size != size) {
+        if self.shared.as_ref().is_none_or(|p| p.size != size) {
             if !damage.full {
                 return; // A partial update for a texture that no longer matches.
             }
-            self.picture = Some(self.create_picture(size));
+            self.shared = Some(self.create_shared(size));
         }
-        let picture = self.picture.as_ref().expect("created above");
+        let shared = self.shared.as_ref().expect("created above");
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &picture.texture,
+                texture: &shared.texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d {
                     x: damage.x,
@@ -584,7 +921,7 @@ impl Renderer {
         );
     }
 
-    fn create_picture(&self, size: (u32, u32)) -> Picture {
+    fn create_shared(&self, size: (u32, u32)) -> SharedTexture {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("session-picture"),
             size: wgpu::Extent3d {
@@ -602,8 +939,18 @@ impl Renderer {
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
+        let bind_group = self.bind(&texture);
+        SharedTexture {
+            texture,
+            bind_group,
+            size,
+        }
+    }
+
+    /// The bind group that draws `texture` with the layer's pipeline.
+    fn bind(&self, texture: &wgpu::Texture) -> wgpu::BindGroup {
         let view = texture.create_view(&Default::default());
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("session-picture"),
             layout: &self.layout,
             entries: &[
@@ -624,56 +971,16 @@ impl Renderer {
                     resource: self.uniforms.as_entire_binding(),
                 },
             ],
-        });
-        Picture {
-            texture,
-            bind_group,
-            size,
-        }
+        })
     }
+}
 
-    fn draw(
-        &mut self,
-        view: &View,
-        geometry: Geometry,
-        has_picture: bool,
-    ) -> Result<(), wgpu::SurfaceError> {
-        let frame = self.surface.get_current_texture()?;
-        let target = frame.texture.create_view(&Default::default());
-        let [r, g, b] = view.background.map(|c| f64::from(c) / 255.0);
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("native-layer"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            let picture = self.picture.as_ref().filter(|_| has_picture);
-            let params = picture.and_then(|p| {
-                Params::new(
-                    view,
-                    (geometry.logical_width, geometry.logical_height),
-                    p.size,
-                )
-            });
-            if let (Some(picture), Some(params)) = (picture, params) {
-                self.queue.write_buffer(&self.uniforms, 0, &params.bytes());
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &picture.bind_group, &[]);
-                pass.draw(0..4, 0..1);
-            }
-        }
-        self.queue.submit([encoder.finish()]);
-        frame.present();
-        Ok(())
-    }
+/// The converter, made on the first picture of any session.
+fn converter<'a>(
+    slot: &'a mut Option<YuvConverter>,
+    device: &wgpu::Device,
+) -> &'a mut YuvConverter {
+    slot.get_or_insert_with(|| YuvConverter::new(device, session_picture::FORMAT))
 }
 
 #[cfg(test)]
@@ -822,3 +1129,6 @@ mod tests {
         assert_eq!(stores.wake().wait(u64::MAX, Duration::ZERO), after_first);
     }
 }
+
+#[cfg(test)]
+mod frames_tests;

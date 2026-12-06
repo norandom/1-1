@@ -433,6 +433,26 @@ mod tests {
     }
 
     #[test]
+    fn stores_lists_every_live_session_until_the_canvas_takes_over() {
+        let stores = DisplayPathState::new(Path::Native, Reason::Available);
+        let (a, b) = (SharedFrame::new(1, 1), SharedFrame::new(1, 1));
+        stores.register("a", &a);
+        stores.register("b", &b);
+        stores.register("gone", &SharedFrame::new(1, 1));
+        let mut listed = stores.stores();
+        listed.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            listed.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            ["a", "b"],
+            "a closed session is not listed"
+        );
+        assert!(Arc::ptr_eq(&listed[0].1, &a) && Arc::ptr_eq(&listed[1].1, &b));
+        drop(listed);
+        stores.fall_back(Reason::RuntimeFailure("lost device".into()));
+        assert!(stores.stores().is_empty());
+    }
+
+    #[test]
     fn closed_sessions_are_pruned_when_another_registers() {
         let stores = DisplayPathState::new(Path::Native, Reason::Available);
         stores.register("a", &SharedFrame::new(1, 1));
@@ -507,6 +527,19 @@ impl DisplayPathState {
     /// The live store of a session, if it is still open and on the layer.
     pub fn get(&self, id: &str) -> Option<Arc<SharedFrame>> {
         self.in_force.lock().unwrap().1.as_ref()?.get(id)?.upgrade()
+    }
+
+    /// The live stores of every session on the layer, in no order; none
+    /// once the canvas is in force. The render thread takes the pictures of
+    /// hidden sessions too (spec rdp-h264-zero-copy, task 3.4).
+    pub fn stores(&self) -> Vec<(String, Arc<SharedFrame>)> {
+        let in_force = self.in_force.lock().expect("display path lock poisoned");
+        in_force
+            .1
+            .iter()
+            .flatten()
+            .filter_map(|(id, store)| Some((id.clone(), store.upgrade()?)))
+            .collect()
     }
 
     /// The signal the render thread waits on.

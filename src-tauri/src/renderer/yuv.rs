@@ -6,16 +6,6 @@
 //! (uploaded by the converter) take the same call. It writes only the
 //! rectangles it is given; the rest of the target keeps its pixels.
 
-// Production converts nothing on the GPU yet; tests use every item, so test
-// builds still report dead code here.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the session picture converts H.264 pictures (spec rdp-h264-zero-copy, task 3.4)"
-    )
-)]
-
 use std::ops::Range;
 
 use super::picture::{OutputPoint, PictureSize, SurfaceRect};
@@ -27,6 +17,13 @@ pub enum YuvMatrix {
     /// [MS-RDPEGFX] 3.3.8.3.1), rounding down like `ironrdp-egfx`.
     Bt709FullRdpegfx,
     /// Limited-range BT.601 (MS-RDPEVOR video), rounding to nearest.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no decoder yields BT.601 yet; the shader and its tests keep it"
+        )
+    )]
     Bt601Limited,
 }
 
@@ -36,6 +33,13 @@ pub enum Chroma {
     /// I420: separate U and V planes.
     Planar { u: Vec<u8>, v: Vec<u8> },
     /// NV12: U and V interleaved in one plane.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "hardware decoders hand NV12 (spec rdp-h264-zero-copy, step 2)"
+        )
+    )]
     Interleaved(Vec<u8>),
 }
 
@@ -151,6 +155,7 @@ impl YuvFrame {
         }
     }
 
+    #[cfg(test)]
     fn sample(&self, x: u32, y: u32) -> (u8, u8, u8) {
         let luma = self.y[(y * self.y_stride + x) as usize];
         let (cx, cy) = (x / 2, y / 2);
@@ -168,6 +173,7 @@ impl YuvFrame {
     }
 
     /// The conversion the shader performs, on the CPU, as tight RGBA.
+    #[cfg(test)]
     pub fn reference_rgba(&self) -> Vec<u8> {
         let c = self.matrix.coefficients();
         let mut out = Vec::with_capacity((self.width * self.height * 4) as usize);
@@ -829,7 +835,8 @@ impl YuvConverter {
     /// Converts the whole of `frame` into `target` at its top-left corner;
     /// `target` should be `frame`'s size. Uploads into new textures on every
     /// call. Planes that [`Self::convert_planes`] would refuse are logged and
-    /// not drawn.
+    /// not drawn. Kept for the tests written before the rectangles existed.
+    #[cfg(test)]
     pub fn convert(
         &self,
         device: &wgpu::Device,
