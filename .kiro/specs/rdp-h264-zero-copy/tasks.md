@@ -72,7 +72,7 @@ Review record: the independent task-graph review ran twice. The first pass gave 
   - _Boundary: Region_
   - _Depends: 2.1_
   - _Requirements: 1.2, 1.3_
-- [ ] 3.2 (P) Converter with plane views and rectangles
+- [x] 3.2 (P) Converter with plane views and rectangles
   - The converter takes a luma and a chroma view, a visible size and destination rectangles, and writes only those rectangles of the target; planes in memory are uploaded and take the same call. The unused frame-source enum and the dead upload function go.
   - Done when GPU tests match upstream's CPU conversion pixel for pixel for I420 and NV12, odd sizes, rectangles at the picture's edge and a coded size larger than the visible size; the `protect-yuv` tests still pass.
   - _Boundary: YuvConverter_
@@ -276,3 +276,7 @@ Review record: the independent task-graph review ran twice. The first pass gave 
 - Cost of the CPU mode against upstream alone, release build, fake decoder, this machine: AVC444 whole full-HD surface +18.4 ms, a 400x40 line +3.1 ms; AVC420 whole surface +14.6 ms.
 - For 3.7, small repairs in `tap.rs` from the 2.5 review: shrink `Upstream.pixels` after a flush as `pictures` is shrunk (it keeps the largest rectangle ever written), and correct the `FLUSH_AT` comment (one large rectangle exists several times at once on the way to upstream); clear `pictures` on any error in `Upstream::write`; make `avc444::Releases` an enum (`Every` or `Surfaces(..)`) instead of a flag beside a set.
 - The recorded-stream test covers AVC420 only: an AVC444 recording needs paired main and auxiliary streams.
+- 3.2 (6 December 2026): `YuvConverter::convert_views` (luma view, `ChromaViews`, matrix, visible size, rectangles in picture coordinates, origin in the target) writes only the clipped rectangles in one pass that loads the target; `convert_planes` uploads planes into reused textures and takes the same call; the old `convert` keeps its meaning. `FrameSource` and `upload_source` are gone. GPU tests ran on this machine's adapter (AMD Radeon 890M, Vulkan), exact against upstream's `to_rgba`.
+- wgpu 24 pitfall: `Queue::write_texture` copies a full `bytes_per_row` (up to its staging pitch, 256 on DX12) for every row, the last one too, without a bounds check. A plane whose last row is shorter than its stride must upload that row on its own (`row_uploads` in `yuv.rs`). The DX12 chunked path was not exercised on hardware here (the tests ran on Vulkan); it is covered by the pure test of the upload ranges.
+- For 3.4: each `convert_views`/`convert_planes` call submits before it returns, because the uniforms and the reused plane textures are written through the queue. Convert picture by picture; anything recorded in an encoder of the session picture's own must be submitted before the next conversion. Replace the module-level `expect(dead_code)` in `yuv.rs` by item-level ones (or delete what stays unused: `Bt601Limited`, `reference_rgba`, `sample`, the old `convert` are test-only), or it stays fulfilled for good and hides new dead code.
+- For 7.x: `convert_views` cannot check that the views are at least the visible size (a wgpu 24 view does not show its size); the import must check the texture before it builds the views.

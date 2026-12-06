@@ -17,7 +17,6 @@ use serde::Deserialize;
 use super::display_path::*;
 use super::native_layer::{Geometry, LayerTarget, SurfaceSource, Wake};
 use super::shared_frame::Damage;
-use super::yuv::{FrameSource, YuvConverter};
 
 /// A rectangle in floating point (CSS pixels or remote pixels).
 #[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
@@ -251,9 +250,6 @@ struct Renderer {
     linear: wgpu::Sampler,
     uniforms: wgpu::Buffer,
     picture: Option<Picture>,
-    /// Created on the first YUV frame (H.264, not yet produced).
-    #[allow(dead_code, reason = "read once H.264 ships")]
-    yuv: Option<YuvConverter>,
     configured: Geometry,
     shown: Option<String>,
     /// Windows: `configure` reaches the DirectComposition visual, so it runs
@@ -428,7 +424,6 @@ impl Renderer {
             linear,
             uniforms,
             picture: None,
-            yuv: None,
             configured: Geometry::default(),
             shown: None,
             #[cfg(windows)]
@@ -548,32 +543,6 @@ impl Renderer {
         #[cfg(not(windows))]
         configure();
         self.configured = geometry;
-    }
-
-    /// One entry for both inputs (requirement 7.1): RGBA damage, or a whole
-    /// YUV picture converted on the GPU into the same texture.
-    #[allow(
-        dead_code,
-        reason = "the RGBA path calls upload directly until H.264 ships"
-    )]
-    fn upload_source(&mut self, source: FrameSource) {
-        match source {
-            FrameSource::Rgba(damage) => self.upload(&damage),
-            FrameSource::Yuv420(frame) => {
-                let size = (frame.width, frame.height);
-                if size.0 == 0 || size.1 == 0 {
-                    return;
-                }
-                if self.picture.as_ref().is_none_or(|p| p.size != size) {
-                    self.picture = Some(self.create_picture(size));
-                }
-                let converter = self.yuv.get_or_insert_with(|| {
-                    YuvConverter::new(&self.device, wgpu::TextureFormat::Rgba8Unorm)
-                });
-                let picture = self.picture.as_ref().expect("created above");
-                converter.convert(&self.device, &self.queue, &frame, &picture.texture);
-            }
-        }
     }
 
     /// Writes damaged pixels into the texture, recreating it for a full

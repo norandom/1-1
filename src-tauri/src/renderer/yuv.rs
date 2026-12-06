@@ -1,26 +1,24 @@
-//! YUV 4:2:0 input for the native layer (spec rdp-native-renderer, task 8.1).
+//! YUV 4:2:0 pictures converted to RGBA on the GPU (spec rdp-native-renderer,
+//! task 8.1; spec rdp-h264-zero-copy, task 3.2).
 //!
-//! H.264 is parked (branch `spike/h264-hw-decode`). When it comes, decoded
-//! pictures arrive as YUV planes; converting them on the GPU keeps a hardware
-//! decoder's advantage, where the canvas path would convert on the CPU and
-//! repaint the window. Nothing produces `FrameSource::Yuv420` yet, so sessions
-//! behave exactly as before (requirement 7.3).
+//! The converter's core takes the picture's planes as texture views, so a
+//! hardware decoder's surface (imported as views) and planes in main memory
+//! (uploaded by the converter) take the same call. It writes only the
+//! rectangles it is given; the rest of the target keeps its pixels.
 
-// Nothing produces YUV frames until H.264 ships; the module stays tested.
-#![allow(
-    dead_code,
-    reason = "used once H.264 ships (spec rdp-native-renderer 7.1)"
+// Production converts nothing on the GPU yet; tests use every item, so test
+// builds still report dead code here.
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the session picture converts H.264 pictures (spec rdp-h264-zero-copy, task 3.4)"
+    )
 )]
 
-use super::shared_frame::Damage;
+use std::ops::Range;
 
-/// What the render thread uploads into a session's picture texture.
-pub enum FrameSource {
-    /// Damaged RGBA pixels (ClearCodec and everything else today).
-    Rgba(Damage),
-    /// A whole decoded picture.
-    Yuv420(YuvFrame),
-}
+use super::picture::{OutputPoint, PictureSize, SurfaceRect};
 
 /// How YUV maps to RGB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,8 +96,9 @@ impl YuvMatrix {
         }
     }
 
-    /// The uniform buffer for `yuv_convert.wgsl`.
-    pub fn uniform_bytes(self, interleaved: bool) -> [u8; 96] {
+    /// The uniform buffer for `yuv_convert.wgsl`: the matrix, the chroma
+    /// layout and the target pixel of the picture's top-left pixel.
+    fn uniform_bytes(self, chroma: ChromaLayout, origin: OutputPoint) -> [u8; 96] {
         let c = self.coefficients();
         let mut floats = [0f32; 20];
         floats[0..4].copy_from_slice(&[c.luma_offset, c.chroma_offset, c.rounding, 0.0]);
@@ -111,14 +110,45 @@ impl YuvMatrix {
         for (i, value) in floats.iter().enumerate() {
             out[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
         }
-        out[80..84].copy_from_slice(&u32::from(interleaved).to_le_bytes());
+        let interleaved = match chroma {
+            ChromaLayout::Planar => 0u32,
+            ChromaLayout::Interleaved => 1,
+        };
+        out[80..84].copy_from_slice(&interleaved.to_le_bytes());
+        out[84..88].copy_from_slice(&origin.x.to_le_bytes());
+        out[88..92].copy_from_slice(&origin.y.to_le_bytes());
         out
     }
+}
+
+/// How U and V are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChromaLayout {
+    /// Two planes (I420).
+    Planar,
+    /// One plane, U and V alternating (NV12).
+    Interleaved,
 }
 
 impl YuvFrame {
     pub fn chroma_size(&self) -> (u32, u32) {
         (self.width.div_ceil(2), self.height.div_ceil(2))
+    }
+
+    /// The pixels that are shown. The planes' rows may be longer and more
+    /// numerous (a coded size); nothing beyond the visible picture is read.
+    pub fn visible(&self) -> PictureSize {
+        PictureSize {
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    fn layout(&self) -> ChromaLayout {
+        match self.chroma {
+            Chroma::Planar { .. } => ChromaLayout::Planar,
+            Chroma::Interleaved(_) => ChromaLayout::Interleaved,
+        }
     }
 
     fn sample(&self, x: u32, y: u32) -> (u8, u8, u8) {
@@ -160,11 +190,435 @@ impl YuvFrame {
     }
 }
 
+/// Why planes in main memory cannot be converted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PlaneError {
+    /// The picture does not fit the GPU's largest texture.
+    #[error("a {width}x{height} picture exceeds the GPU's largest texture ({max})")]
+    TooLarge { width: u32, height: u32, max: u32 },
+    /// A plane's stride is narrower than its visible row, or its data ends
+    /// before its last visible row does.
+    #[error("the {plane} plane does not hold the picture's rows")]
+    Malformed { plane: &'static str },
+}
+
+/// Whether `frame`'s planes hold its visible rows and fit textures of at
+/// most `max` texels per side. Every visible row but the last is taken at
+/// its stride; the last needs only the visible width.
+fn check_planes(frame: &YuvFrame, max: u32) -> Result<(), PlaneError> {
+    if frame.width > max || frame.height > max {
+        return Err(PlaneError::TooLarge {
+            width: frame.width,
+            height: frame.height,
+            max,
+        });
+    }
+    let check = |plane, data: &[u8], row_bytes: u32, stride: u32, rows: u32| {
+        let needed = u64::from(stride)
+            .checked_mul(u64::from(rows.saturating_sub(1)))
+            .and_then(|before_last| before_last.checked_add(u64::from(row_bytes)));
+        let holds = row_bytes <= stride
+            && (rows == 0
+                || needed.is_some_and(|needed| {
+                    u64::try_from(data.len()).is_ok_and(|length| needed <= length)
+                }));
+        if holds {
+            Ok(())
+        } else {
+            Err(PlaneError::Malformed { plane })
+        }
+    };
+    check("Y", &frame.y, frame.width, frame.y_stride, frame.height)?;
+    let (chroma_width, chroma_height) = frame.chroma_size();
+    let stride = frame.chroma_stride;
+    match &frame.chroma {
+        Chroma::Planar { u, v } => {
+            check("U", u, chroma_width, stride, chroma_height)?;
+            check("V", v, chroma_width, stride, chroma_height)
+        }
+        Chroma::Interleaved(uv) => check(
+            "UV",
+            uv,
+            chroma_width.saturating_mul(2),
+            stride,
+            chroma_height,
+        ),
+    }
+}
+
+/// A picture's planes on the GPU: uploaded by the converter, or a hardware
+/// decoder's surface imported as views.
+pub struct PlaneViews<'a> {
+    /// `R8Unorm`, one texel per pixel, at least `visible` in size.
+    pub luma: &'a wgpu::TextureView,
+    pub chroma: ChromaViews<'a>,
+    pub matrix: YuvMatrix,
+    /// The pixels that are shown. The textures may be larger (a coded size,
+    /// such as 1088 rows for 1080); texels beyond the visible picture are
+    /// never read.
+    pub visible: PictureSize,
+}
+
+/// A picture's chroma on the GPU: one texel per 2x2 pixels, at least the
+/// visible size halved and rounded up.
+pub enum ChromaViews<'a> {
+    /// I420 (the software decoder): U and V in two `R8Unorm` views.
+    Planar {
+        u: &'a wgpu::TextureView,
+        v: &'a wgpu::TextureView,
+    },
+    /// NV12 (hardware decoders): U in red and V in green of one `Rg8Unorm`
+    /// view.
+    Interleaved(&'a wgpu::TextureView),
+}
+
+impl ChromaViews<'_> {
+    fn layout(&self) -> ChromaLayout {
+        match self {
+            Self::Planar { .. } => ChromaLayout::Planar,
+            Self::Interleaved(_) => ChromaLayout::Interleaved,
+        }
+    }
+
+    /// The views for the shader's U and V bindings; NV12 binds its one view
+    /// to both.
+    fn bindings(&self) -> (&wgpu::TextureView, &wgpu::TextureView) {
+        match self {
+            Self::Planar { u, v } => (u, v),
+            Self::Interleaved(uv) => (uv, uv),
+        }
+    }
+}
+
+/// A rectangle of the target in pixels, as a render pass's scissor takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Scissor {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+/// Where `rects` of a picture of `visible` size land in a target of
+/// `target` size when the picture's top-left pixel sits at `origin` of the
+/// target. Each rectangle is clipped to the visible picture, moved by
+/// `origin` and clipped to the target; a rectangle left without a pixel is
+/// dropped. So every scissor has a pixel, lies inside the target, and covers
+/// only target pixels whose picture pixel (target pixel minus `origin`) is
+/// visible. Positions beyond `u32` lie outside every target.
+fn scissors(
+    rects: &[SurfaceRect],
+    visible: PictureSize,
+    origin: OutputPoint,
+    target: wgpu::Extent3d,
+) -> Vec<Scissor> {
+    rects
+        .iter()
+        .filter_map(|rect| {
+            let right = u32::from(rect.right()).min(visible.width);
+            let bottom = u32::from(rect.bottom()).min(visible.height);
+            let x = origin.x.checked_add(u32::from(rect.left()))?;
+            let y = origin.y.checked_add(u32::from(rect.top()))?;
+            let width = origin
+                .x
+                .saturating_add(right)
+                .min(target.width)
+                .checked_sub(x)
+                .filter(|width| *width > 0)?;
+            let height = origin
+                .y
+                .saturating_add(bottom)
+                .min(target.height)
+                .checked_sub(y)
+                .filter(|height| *height > 0)?;
+            Some(Scissor {
+                x,
+                y,
+                width,
+                height,
+            })
+        })
+        .collect()
+}
+
+/// The texel format of a plane texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaneFormat {
+    /// One byte per texel: luma, or U or V of I420.
+    R8,
+    /// Two bytes per texel: U and V of NV12.
+    Rg8,
+}
+
+impl PlaneFormat {
+    fn texture_format(self) -> wgpu::TextureFormat {
+        match self {
+            Self::R8 => wgpu::TextureFormat::R8Unorm,
+            Self::Rg8 => wgpu::TextureFormat::Rg8Unorm,
+        }
+    }
+
+    fn texel_bytes(self) -> u32 {
+        match self {
+            Self::R8 => 1,
+            Self::Rg8 => 2,
+        }
+    }
+}
+
+/// A texture the converter uploads one plane into.
+struct Plane {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    format: PlaneFormat,
+}
+
+impl Plane {
+    fn new(
+        device: &wgpu::Device,
+        label: &str,
+        format: PlaneFormat,
+        (width, height): (u32, u32),
+    ) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: format.texture_format(),
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        Self {
+            texture,
+            view,
+            format,
+        }
+    }
+
+    /// Writes the texture's size from `data`, whose rows are `stride` bytes
+    /// apart; bytes beyond each row and rows beyond the last are not read,
+    /// and the last row may end at the texture's width (see `row_uploads`,
+    /// which every upload of this module goes through).
+    fn write(&self, queue: &wgpu::Queue, data: &[u8], stride: u32) {
+        let size = self.texture.size();
+        let row_bytes = size.width.saturating_mul(self.format.texel_bytes());
+        for upload in row_uploads(data.len(), row_bytes, stride, size.height) {
+            let Some(bytes) = data.get(upload.bytes) else {
+                continue;
+            };
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: upload.first_row,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(upload.bytes_per_row),
+                    rows_per_image: Some(upload.rows),
+                },
+                wgpu::Extent3d {
+                    width: size.width,
+                    height: upload.rows,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+}
+
+/// One `write_texture` of a plane: the bytes handed to wgpu, the texture
+/// rows they fill, and the distance between their rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RowUpload {
+    bytes: Range<usize>,
+    first_row: u32,
+    rows: u32,
+    bytes_per_row: u32,
+}
+
+/// How a plane of `rows` rows of `row_bytes` bytes, `stride` bytes apart in
+/// `len` bytes, is handed to wgpu, so that wgpu cannot read past the plane.
+///
+/// wgpu-core 24.0.5's `Queue::write_texture` copies row by row whenever
+/// `bytes_per_row` differs from its staging pitch (256 on DX12, 4 on Metal
+/// and GL), and copies `min(staging pitch, bytes_per_row)` bytes of every
+/// row, the last one included, without a bounds check. Its validation only
+/// asks for `bytes_per_row * (rows - 1) + row_bytes` bytes. So every upload
+/// gets exactly `bytes_per_row * rows` bytes: a plane whose last row is cut
+/// at the visible width (as decoders may hand it) has that row uploaded on
+/// its own, with `row_bytes` as its pitch.
+///
+/// `len` must hold the rows and `stride` must be at least `row_bytes` (see
+/// `check_planes`); otherwise the rows that are missing get no upload.
+fn row_uploads(len: usize, row_bytes: u32, stride: u32, rows: u32) -> Vec<RowUpload> {
+    let (row_bytes_n, stride_n) = (row_bytes as usize, stride as usize);
+    if row_bytes > stride {
+        return Vec::new();
+    }
+    let Some(last) = rows.checked_sub(1) else {
+        return Vec::new();
+    };
+    if let Some(full) = stride_n
+        .checked_mul(rows as usize)
+        .filter(|full| *full <= len)
+    {
+        return vec![RowUpload {
+            bytes: 0..full,
+            first_row: 0,
+            rows,
+            bytes_per_row: stride,
+        }];
+    }
+    let Some(before_last) = stride_n
+        .checked_mul(last as usize)
+        .filter(|before_last| *before_last <= len)
+    else {
+        return Vec::new();
+    };
+    let mut uploads = Vec::with_capacity(2);
+    if last > 0 {
+        uploads.push(RowUpload {
+            bytes: 0..before_last,
+            first_row: 0,
+            rows: last,
+            bytes_per_row: stride,
+        });
+    }
+    if let Some(end) = before_last
+        .checked_add(row_bytes_n)
+        .filter(|end| *end <= len)
+    {
+        uploads.push(RowUpload {
+            bytes: before_last..end,
+            first_row: last,
+            rows: 1,
+            bytes_per_row: row_bytes,
+        });
+    }
+    uploads
+}
+
+/// The chroma textures of uploaded planes.
+enum ChromaPlanes {
+    Planar { u: Plane, v: Plane },
+    Interleaved(Plane),
+}
+
+/// A picture's planes uploaded from main memory, in textures of its visible
+/// size.
+struct UploadedPlanes {
+    visible: PictureSize,
+    luma: Plane,
+    chroma: ChromaPlanes,
+}
+
+impl UploadedPlanes {
+    /// Writes `frame`'s visible planes into textures: into `reuse` when it
+    /// was made for the same size and chroma layout, into new ones
+    /// otherwise.
+    fn upload(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &YuvFrame,
+        reuse: Option<Self>,
+    ) -> Result<Self, PlaneError> {
+        check_planes(frame, device.limits().max_texture_dimension_2d)?;
+        let planes = reuse
+            .filter(|planes| planes.visible == frame.visible() && planes.layout() == frame.layout())
+            .unwrap_or_else(|| Self::new(device, frame));
+        planes.luma.write(queue, &frame.y, frame.y_stride);
+        match (&planes.chroma, &frame.chroma) {
+            (
+                ChromaPlanes::Planar { u, v },
+                Chroma::Planar {
+                    u: u_data,
+                    v: v_data,
+                },
+            ) => {
+                u.write(queue, u_data, frame.chroma_stride);
+                v.write(queue, v_data, frame.chroma_stride);
+            }
+            (ChromaPlanes::Interleaved(uv), Chroma::Interleaved(data)) => {
+                uv.write(queue, data, frame.chroma_stride);
+            }
+            // Ruled out above: the layouts are equal.
+            (ChromaPlanes::Planar { .. }, Chroma::Interleaved(_))
+            | (ChromaPlanes::Interleaved(_), Chroma::Planar { .. }) => {}
+        }
+        Ok(planes)
+    }
+
+    fn new(device: &wgpu::Device, frame: &YuvFrame) -> Self {
+        let chroma_size = frame.chroma_size();
+        let chroma = match frame.layout() {
+            ChromaLayout::Planar => ChromaPlanes::Planar {
+                u: Plane::new(device, "yuv-u", PlaneFormat::R8, chroma_size),
+                v: Plane::new(device, "yuv-v", PlaneFormat::R8, chroma_size),
+            },
+            ChromaLayout::Interleaved => ChromaPlanes::Interleaved(Plane::new(
+                device,
+                "yuv-uv",
+                PlaneFormat::Rg8,
+                chroma_size,
+            )),
+        };
+        Self {
+            visible: frame.visible(),
+            luma: Plane::new(
+                device,
+                "yuv-y",
+                PlaneFormat::R8,
+                (frame.width, frame.height),
+            ),
+            chroma,
+        }
+    }
+
+    fn layout(&self) -> ChromaLayout {
+        match self.chroma {
+            ChromaPlanes::Planar { .. } => ChromaLayout::Planar,
+            ChromaPlanes::Interleaved(_) => ChromaLayout::Interleaved,
+        }
+    }
+
+    fn views(&self, matrix: YuvMatrix) -> PlaneViews<'_> {
+        PlaneViews {
+            luma: &self.luma.view,
+            chroma: match &self.chroma {
+                ChromaPlanes::Planar { u, v } => ChromaViews::Planar {
+                    u: &u.view,
+                    v: &v.view,
+                },
+                ChromaPlanes::Interleaved(uv) => ChromaViews::Interleaved(&uv.view),
+            },
+            matrix,
+            visible: self.visible,
+        }
+    }
+}
+
 /// Converts YUV planes into an RGBA texture on the GPU.
 pub struct YuvConverter {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
+    /// The textures `convert_planes` uploaded the last picture into, reused
+    /// while pictures keep their size and chroma layout.
+    planes: Option<UploadedPlanes>,
 }
 
 impl YuvConverter {
@@ -242,108 +696,65 @@ impl YuvConverter {
             pipeline,
             layout,
             uniforms,
+            planes: None,
         }
     }
 
-    /// Converts `frame` into `target`, which must be `frame`'s size and
-    /// allow rendering.
-    pub fn convert(
+    /// Converts the pixels of `rects` of the picture in `planes` into
+    /// `target`, with the picture's top-left pixel at `origin` of the target.
+    ///
+    /// `rects` are in the picture's coordinates. Each is clipped to the
+    /// visible picture and then, moved by `origin`, to the target; an empty
+    /// or fully clipped rectangle draws nothing, and pixels covered by
+    /// overlapping rectangles are drawn once per rectangle with the same
+    /// value. Every other pixel of the target keeps its value. Pixel (x, y)
+    /// reads luma texel (x, y) and chroma texel (x / 2, y / 2) with exact
+    /// loads, so no texel beyond the visible picture is read and
+    /// `Bt709FullRdpegfx` gives upstream's `Yuv420Frame::to_rgba` bit for
+    /// bit.
+    ///
+    /// `target` must have the converter's format and allow rendering; the
+    /// views must be at least as large as `planes.visible` (chroma: halved,
+    /// rounded up). This call cannot check the views' sizes, because a wgpu
+    /// 24 view does not expose its size: the caller that makes the views
+    /// (the import of a decoder's surface) must check them against the
+    /// textures it creates. The work is submitted before this returns, so
+    /// the next call may change the converter's uniforms and the views'
+    /// contents.
+    pub fn convert_views(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        frame: &YuvFrame,
+        planes: &PlaneViews<'_>,
+        rects: &[SurfaceRect],
+        origin: OutputPoint,
         target: &wgpu::Texture,
     ) {
-        let plane = |label, format, (width, height): (u32, u32), data: &[u8], stride: u32| {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(stride),
-                    rows_per_image: Some(height),
-                },
-                wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
-            texture.create_view(&Default::default())
-        };
-        let size = (frame.width, frame.height);
-        let chroma_size = frame.chroma_size();
-        let luma = plane(
-            "yuv-y",
-            wgpu::TextureFormat::R8Unorm,
-            size,
-            &frame.y,
-            frame.y_stride,
+        let scissors = scissors(rects, planes.visible, origin, target.size());
+        if scissors.is_empty() {
+            return;
+        }
+        queue.write_buffer(
+            &self.uniforms,
+            0,
+            &planes.matrix.uniform_bytes(planes.chroma.layout(), origin),
         );
-        let (u, v, interleaved) = match &frame.chroma {
-            Chroma::Planar { u, v } => (
-                plane(
-                    "yuv-u",
-                    wgpu::TextureFormat::R8Unorm,
-                    chroma_size,
-                    u,
-                    frame.chroma_stride,
-                ),
-                plane(
-                    "yuv-v",
-                    wgpu::TextureFormat::R8Unorm,
-                    chroma_size,
-                    v,
-                    frame.chroma_stride,
-                ),
-                false,
-            ),
-            Chroma::Interleaved(uv) => {
-                let view = plane(
-                    "yuv-uv",
-                    wgpu::TextureFormat::Rg8Unorm,
-                    chroma_size,
-                    uv,
-                    frame.chroma_stride,
-                );
-                (view.clone(), view, true)
-            }
-        };
-        queue.write_buffer(&self.uniforms, 0, &frame.matrix.uniform_bytes(interleaved));
+        let (u, v) = planes.chroma.bindings();
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("yuv-convert"),
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&luma),
+                    resource: wgpu::BindingResource::TextureView(planes.luma),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&u),
+                    resource: wgpu::BindingResource::TextureView(u),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&v),
+                    resource: wgpu::BindingResource::TextureView(v),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -354,13 +765,17 @@ impl YuvConverter {
         let view = target.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
         {
+            // One pass for every rectangle: the target is loaded, not
+            // cleared, and each rectangle is a scissor over a triangle that
+            // covers the target. Fragments outside the scissor are discarded
+            // before shading, so a rectangle costs only its own pixels.
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("yuv-convert"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -368,9 +783,79 @@ impl YuvConverter {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            for scissor in scissors {
+                pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+                pass.draw(0..3, 0..1);
+            }
         }
         queue.submit([encoder.finish()]);
+    }
+
+    /// Uploads `frame`'s visible planes and converts them as
+    /// [`Self::convert_views`] does. The plane textures are kept and reused
+    /// while pictures keep their size and chroma layout. Each plane's last
+    /// visible row may end at the visible width; every other row is taken
+    /// at the stride.
+    ///
+    /// When no rectangle keeps a pixel after clipping, returns `Ok(())`
+    /// without checking the planes, uploading or drawing. Otherwise fails
+    /// without uploading or drawing when the planes do not hold the
+    /// picture's rows or the picture exceeds the GPU's largest texture.
+    pub fn convert_planes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &YuvFrame,
+        rects: &[SurfaceRect],
+        origin: OutputPoint,
+        target: &wgpu::Texture,
+    ) -> Result<(), PlaneError> {
+        if scissors(rects, frame.visible(), origin, target.size()).is_empty() {
+            return Ok(());
+        }
+        let planes = UploadedPlanes::upload(device, queue, frame, self.planes.take())?;
+        self.convert_views(
+            device,
+            queue,
+            &planes.views(frame.matrix),
+            rects,
+            origin,
+            target,
+        );
+        self.planes = Some(planes);
+        Ok(())
+    }
+
+    /// Converts the whole of `frame` into `target` at its top-left corner;
+    /// `target` should be `frame`'s size. Uploads into new textures on every
+    /// call. Planes that [`Self::convert_planes`] would refuse are logged and
+    /// not drawn.
+    pub fn convert(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &YuvFrame,
+        target: &wgpu::Texture,
+    ) {
+        let side = |pixels: u32| u16::try_from(pixels).unwrap_or(u16::MAX);
+        let Some(whole) = SurfaceRect::new(0, 0, side(frame.width), side(frame.height)) else {
+            return;
+        };
+        let origin = OutputPoint { x: 0, y: 0 };
+        if scissors(&[whole], frame.visible(), origin, target.size()).is_empty() {
+            return;
+        }
+        match UploadedPlanes::upload(device, queue, frame, None) {
+            Ok(planes) => self.convert_views(
+                device,
+                queue,
+                &planes.views(frame.matrix),
+                &[whole],
+                origin,
+                target,
+            ),
+            Err(error) => log::warn!("YUV picture not converted: {error}"),
+        }
     }
 }
 
@@ -533,3 +1018,6 @@ mod tests {
 // Tests written to protect this file before it is reduced live in a file of their own.
 #[cfg(test)]
 mod protect;
+
+#[cfg(test)]
+mod views_tests;

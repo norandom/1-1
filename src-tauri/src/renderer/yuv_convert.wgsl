@@ -1,6 +1,8 @@
 // YUV 4:2:0 to RGBA on the GPU, into a session's picture texture (spec
-// rdp-native-renderer, task 8.1). The planes are read with exact texel loads,
-// like the CPU conversion; chroma is shared by 2x2 luma pixels.
+// rdp-native-renderer, task 8.1; spec rdp-h264-zero-copy, task 3.2). The
+// planes are read with exact texel loads, like the CPU conversion; chroma is
+// shared by 2x2 luma pixels. The picture sits at an origin of the target;
+// scissors keep every fragment on a visible picture pixel.
 
 struct Params {
     // rgb = floor(matrix * (scale * (yuv - offset)) + rounding);
@@ -13,7 +15,8 @@ struct Params {
     g: vec4<f32>,
     b: vec4<f32>,
     // x: 1 when U and V are interleaved in one RG texture (NV12).
-    flags: vec4<u32>,
+    // y, z: the target pixel of the picture's top-left pixel.
+    placement: vec4<u32>,
 };
 
 @group(0) @binding(0) var luma: texture_2d<f32>;
@@ -30,15 +33,17 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(position.xy);
+    // The picture pixel under this fragment. The scissors place fragments
+    // only at or after the origin, so the subtraction does not wrap.
+    let pixel = vec2<u32>(position.xy) - params.placement.yz;
     // Back to the integer sample values (a texel reads as value / 255).
     let y = round(textureLoad(luma, pixel, 0).r * 255.0);
-    let c = pixel / 2;
+    let c = pixel / 2u;
     let interleaved = textureLoad(chroma_u, c, 0);
     let planar_u = interleaved.r;
     let planar_v = textureLoad(chroma_v, c, 0).r;
-    let u = round(select(planar_u, interleaved.r, params.flags.x == 1u) * 255.0);
-    let v = round(select(planar_v, interleaved.g, params.flags.x == 1u) * 255.0);
+    let u = round(select(planar_u, interleaved.r, params.placement.x == 1u) * 255.0);
+    let v = round(select(planar_v, interleaved.g, params.placement.x == 1u) * 255.0);
     let yuv = vec3<f32>(
         (y - params.offset.x) * params.scale.x,
         (u - params.offset.y) * params.scale.y,
