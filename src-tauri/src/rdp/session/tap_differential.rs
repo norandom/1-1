@@ -766,78 +766,231 @@ fn an_avc420_stream_acts_the_same_with_and_without_the_tap() {
     assert_eq!(last.dropped, Some(1));
 }
 
-// Decision 1 of task 2.4: with AVC420 in force an AVC444 update is refused
-// as not offered, through the tap as with upstream alone: the same terminal
-// error. Upstream alone decodes it with a decoder that has planes and paints
-// it before the error; the tap hands it to the handler undecoded, as
-// upstream alone does when AVC444 is not advertised, so nothing foreign is
-// painted.
-#[test]
-fn an_avc444_update_ends_the_session_with_the_same_error_through_the_tap() {
-    use ironrdp_egfx::pdu::{Avc420BitmapStream, Avc444BitmapStream, Encoding, QuantQuality};
-    let mut upstream = Connection::new(
-        avc420_asking_for_the_gpu(StreamDecoder { pictures: 0 }),
-        GraphicsProcessor::Upstream,
-    );
-    let mut tap = Connection::new(
-        avc420_asking_for_the_gpu(StreamDecoder { pictures: 0 }),
-        GraphicsProcessor::Tap,
-    );
-    let mut compressor = Compressor::new();
-    let mut frames = vec![dvc_frame(&DrdynvcServerPdu::Create(CreateRequestPdu::new(
-        GFX_DVC_CHANNEL_ID,
-        CHANNEL_NAME.to_owned(),
-    )))];
-    let setup = [
-        GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu(RawCapabilitySet::from(
-            &ironrdp_egfx::pdu::CapabilitySet::V8_1 {
-                flags: ironrdp_egfx::pdu::CapabilitiesV81Flags::AVC420_ENABLED
-                    | ironrdp_egfx::pdu::CapabilitiesV81Flags::SMALL_CACHE,
-            },
-        ))),
-        reset(W, H),
-        create_surface(1, W, H),
-        map_to_output(1),
-    ];
-    frames.extend(setup.iter().map(|pdu| gfx_data(pdu, &mut compressor)));
-    let access_unit = [0, 0, 0, 1, 0x65, 1];
-    let main_view = Avc444BitmapStream {
-        encoding: Encoding::LUMA,
-        stream1: Avc420BitmapStream {
-            rectangles: vec![full_rect(W, H)],
-            quant_qual_vals: vec![QuantQuality {
-                quantization_parameter: 22,
-                progressive: false,
-                quality: 100,
-            }],
-            data: &access_unit,
+/// The graphics of a host set to AVC444 that asked for conversion on the
+/// GPU, with `decoder`.
+fn avc444_asking_for_the_gpu(
+    decoder: impl ironrdp_egfx::decode::H264Decoder + 'static,
+) -> GraphicsInForce {
+    graphics_in_force(
+        GraphicsChoice::Avc444,
+        || {
+            Ok(ReadyDecoder {
+                name: "Test decoder".into(),
+                decoder: Box::new(decoder),
+            })
         },
-        stream2: None,
+        PictureConditions {
+            display: crate::renderer::display_path::Path::Native,
+            requested: PictureOverride::Convert,
+            ..PictureConditions::canvas()
+        },
+    )
+}
+
+/// The views of an AVC444 update: the rectangles and the access unit of
+/// each sub-stream present.
+enum Views<'a> {
+    Both {
+        main: (&'a [ExclusiveRectangle], &'a [u8]),
+        auxiliary: (&'a [ExclusiveRectangle], &'a [u8]),
+    },
+    Luma(&'a [ExclusiveRectangle], &'a [u8]),
+    Chroma(&'a [ExclusiveRectangle], &'a [u8]),
+}
+
+/// An AVC444 update (`codec`, AVC444 or AVC444v2) of surface 1 with `views`.
+fn avc444_wire(codec: Codec1Type, views: Views<'_>) -> GfxPdu {
+    use ironrdp_egfx::pdu::{Avc420BitmapStream, Avc444BitmapStream, Encoding, QuantQuality};
+    fn stream<'a>((rectangles, data): (&[ExclusiveRectangle], &'a [u8])) -> Avc420BitmapStream<'a> {
+        Avc420BitmapStream {
+            rectangles: rectangles.to_vec(),
+            quant_qual_vals: rectangles
+                .iter()
+                .map(|_| QuantQuality {
+                    quantization_parameter: 22,
+                    progressive: false,
+                    quality: 100,
+                })
+                .collect(),
+            data,
+        }
+    }
+    let bitmap = match views {
+        Views::Both { main, auxiliary } => Avc444BitmapStream {
+            encoding: Encoding::LUMA_AND_CHROMA,
+            stream1: stream(main),
+            stream2: Some(stream(auxiliary)),
+        },
+        Views::Luma(rectangles, data) => Avc444BitmapStream {
+            encoding: Encoding::LUMA,
+            stream1: stream((rectangles, data)),
+            stream2: None,
+        },
+        Views::Chroma(rectangles, data) => Avc444BitmapStream {
+            encoding: Encoding::CHROMA,
+            stream1: stream((rectangles, data)),
+            stream2: None,
+        },
     };
-    let avc444 = GfxPdu::WireToSurface1(WireToSurface1Pdu {
+    GfxPdu::WireToSurface1(WireToSurface1Pdu {
         surface_id: 1,
-        codec_id: Codec1Type::Avc444,
+        codec_id: codec,
         pixel_format: PixelFormat::XRgb,
         destination_rectangle: full_rect(W, H),
-        bitmap_data: encode_vec(&main_view).unwrap(),
+        bitmap_data: encode_vec(&bitmap).unwrap(),
+    })
+}
+
+// An AVC444 stream through a connection whose upstream client owns the
+// decoder and one whose tap owns it (task 2.5): combined, luma-only and
+// chroma-only updates of both codecs, building on each other, between other
+// codecs, read by a copy and the cache, a view that fails in the middle of a
+// message, and a graphics reset. The images, the presented regions, the
+// details (which name AVC444 and the path in effect) and the counters (H.264
+// frames, dropped updates) are the same after every PDU.
+#[test]
+fn an_avc444_stream_acts_the_same_with_and_without_the_tap() {
+    let mut pair = Pair::new(|| avc444_asking_for_the_gpu(StreamDecoder { pictures: 0 }));
+    pair.open(&ironrdp_egfx::pdu::CapabilitySet::V10_7 {
+        flags: ironrdp_egfx::pdu::CapabilitiesV107Flags::SMALL_CACHE,
     });
-    frames.extend(
-        framed(1, vec![avc444])
-            .iter()
-            .map(|pdu| gfx_data(pdu, &mut compressor)),
+    pair.gfx(&[reset(W, H), create_surface(1, W, H), map_to_output(1)]);
+    let unit = |n: u8| vec![0, 0, 0, 1, 0x65, n];
+    let all = [full_rect(W, H)];
+
+    let first = pair.frame(
+        1,
+        vec![avc444_wire(
+            Codec1Type::Avc444,
+            Views::Both {
+                main: (&all, &unit(1)),
+                auxiliary: (&all, &unit(2)),
+            },
+        )],
     );
-    for frame in &frames {
-        upstream.process(Action::X224, frame);
-        tap.process(Action::X224, frame);
-    }
-    let refused = upstream.policy.terminal_error().expect("AVC444 is refused");
-    assert!(refused.contains("avc444"), "{refused}");
-    assert_eq!(tap.policy.terminal_error(), Some(refused));
+    assert_eq!(first.regions, vec![whole(W, H)]);
+    assert_eq!(first.dropped, Some(0));
+    assert_eq!(first.observation.codecs, ["avc444"]);
     assert_eq!(
-        crate::rdp::egfx::dropped_updates(&mut tap.stage),
-        Some(0),
-        "refused, not dropped"
+        first.observation.picture_path,
+        Some(PicturePath::CpuConversion)
     );
+    assert_eq!(
+        first.observation.picture_path_reason.as_deref(),
+        Some("conversion on the GPU is not built yet")
+    );
+    assert_eq!(first.h264.frames(PicturePath::CpuConversion), 1);
+    assert!(first.activity.bitmap_delivered);
+
+    // Partial views of both codecs between other codecs, one graphics frame.
+    let partial = [rect(8, 8, 32, 22), rect(40, 40, 24, 24)];
+    let second = pair.frame(
+        2,
+        vec![
+            GfxPdu::WireToSurface1(sub_rect_clearcodec_wire([5, 6, 7], 0, 0, 16, 16)),
+            avc444_wire(Codec1Type::Avc444, Views::Luma(&partial, &unit(3))),
+            uncompressed_wire(1, &solid_rgba(8, 8, [240, 9, 130]), rect(36, 36, 8, 8)),
+            avc444_wire(
+                Codec1Type::Avc444v2,
+                Views::Chroma(&[rect(0, 20, 64, 20)], &unit(4)),
+            ),
+            GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+                source_surface_id: 1,
+                destination_surface_id: 1,
+                source_rectangle: rect(8, 8, 16, 16),
+                destination_points: vec![Point { x: 44, y: 2 }],
+            }),
+            GfxPdu::SurfaceToCache(SurfaceToCachePdu {
+                surface_id: 1,
+                cache_key: 0x1111_2222_3333_4444,
+                cache_slot: 4,
+                source_rectangle: rect(40, 40, 16, 16),
+            }),
+            GfxPdu::CacheToSurface(CacheToSurfacePdu {
+                cache_slot: 4,
+                surface_id: 1,
+                destination_points: vec![Point { x: 0, y: 46 }],
+            }),
+        ],
+    );
+    assert_ne!(second.image, first.image);
+    assert_eq!(
+        second.h264.frames(PicturePath::CpuConversion),
+        2,
+        "one per graphics frame"
+    );
+    assert_eq!(
+        second.observation.codecs,
+        ["avc444", "clearcodec", "avc444v2"]
+    );
+
+    // A failing main view between two good updates, in one message: dropped
+    // and counted; the frame goes on.
+    let failing = pair.frame(
+        3,
+        vec![
+            avc444_wire(Codec1Type::Avc444, Views::Chroma(&all, &unit(5))),
+            avc444_wire(
+                Codec1Type::Avc444,
+                Views::Both {
+                    main: (&all, &[FAILING, 0, 0, 1]),
+                    auxiliary: (&all, &unit(6)),
+                },
+            ),
+            avc444_wire(Codec1Type::Avc444, Views::Luma(&all, &unit(7))),
+        ],
+    );
+    assert_eq!(failing.dropped, Some(1));
+    assert_eq!(failing.h264.frames(PicturePath::CpuConversion), 3);
+
+    // A graphics reset between updates: the next chroma-only update starts
+    // from a black picture.
+    let mut message = vec![reset(W, H), create_surface(1, W, H), map_to_output(1)];
+    message.extend(framed(
+        4,
+        vec![avc444_wire(
+            Codec1Type::Avc444v2,
+            Views::Chroma(&all, &unit(8)),
+        )],
+    ));
+    let after_reset = pair.gfx(&message);
+    assert_eq!(after_reset.regions, vec![whole(W, H)]);
+    let last = pair.frame(
+        5,
+        vec![avc444_wire(Codec1Type::Avc444, Views::Luma(&all, &unit(9)))],
+    );
+    assert_eq!(last.h264.frames(PicturePath::CpuConversion), 5);
+    assert_eq!(last.dropped, Some(1));
+}
+
+// H.264 the connection did not offer stays a terminal error with the same
+// text through the tap: with AVC420 in force an AVC444 update is decoded and
+// painted by both connections, as upstream decodes it with a decoder that
+// has planes, and refused as not offered.
+#[test]
+fn avc444_while_avc420_is_in_force_ends_the_session_with_the_same_error_through_the_tap() {
+    let mut pair = Pair::new(|| avc420_asking_for_the_gpu(StreamDecoder { pictures: 0 }));
+    pair.open(&ironrdp_egfx::pdu::CapabilitySet::V8_1 {
+        flags: ironrdp_egfx::pdu::CapabilitiesV81Flags::AVC420_ENABLED
+            | ironrdp_egfx::pdu::CapabilitiesV81Flags::SMALL_CACHE,
+    });
+    pair.gfx(&[reset(W, H), create_surface(1, W, H), map_to_output(1)]);
+    let all = [full_rect(W, H)];
+    let refused = pair.frame(
+        1,
+        vec![avc444_wire(
+            Codec1Type::Avc444,
+            Views::Luma(&all, &[0, 0, 0, 1, 0x65, 1]),
+        )],
+    );
+    assert_eq!(refused.dropped, Some(0), "refused, not dropped");
+    let error = pair
+        .upstream
+        .policy
+        .terminal_error()
+        .expect("AVC444 is refused");
+    assert!(error.contains("avc444"), "{error}");
+    assert_eq!(pair.tap.policy.terminal_error(), Some(error));
 }
 
 /// What a session whose graphics channel `processor` serves shows of

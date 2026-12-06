@@ -4,7 +4,8 @@
 //! updates, rectangle for rectangle and byte for byte what upstream's
 //! `decode_avc420` paints (ironrdp-egfx 0.5.0, `client.rs` 1250-1360,
 //! `crop_decoded_frame`, `copy_frame_region`). Re-check against upstream on
-//! a version change.
+//! a version change. AVC444 updates are combined in `super::avc444` and
+//! written the same way, one piece per painted rectangle.
 
 use std::fmt;
 
@@ -22,25 +23,29 @@ const BYTES_PER_PIXEL: usize = 4;
 /// graphics header and the fixed fields (MS-RDPEGFX 2.2.1.5, 2.2.2.1).
 pub(super) const UPDATE_OVERHEAD: usize = 8 + 17;
 
-/// Why the tap drops an AVC420 update, as upstream drops it.
+/// Why the tap drops an H.264 update, as upstream drops it.
 #[derive(Debug)]
 pub(super) enum Dropped {
-    /// The AVC420 bitmap stream does not parse.
+    /// The update's bitmap stream (AVC420, or AVC444 with its sub-streams)
+    /// does not parse.
     Stream(DecodeError),
-    /// The decoder failed on the access unit, or its picture has no valid
+    /// The decoder failed on an access unit, or its picture has no valid
     /// planes.
     Decoder(DecoderError),
-    /// The picture is smaller than the update's destination.
+    /// An AVC420 picture is smaller than the update's destination.
     TooSmall {
         picture: (u32, u32),
         destination: (u16, u16),
     },
+    /// The surface gets no AVC444 picture: upstream's compositor would not
+    /// hold it.
+    OverBudget,
 }
 
 impl fmt::Display for Dropped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Stream(error) => write!(f, "AVC420 bitmap stream: {error}"),
+            Self::Stream(error) => write!(f, "H.264 bitmap stream: {error}"),
             Self::Decoder(error) => write!(f, "H.264 decode: {error}"),
             Self::TooSmall {
                 picture: (picture_width, picture_height),
@@ -51,15 +56,17 @@ impl fmt::Display for Dropped {
                  frame_width={picture_width}, frame_height={picture_height}, \
                  dest_width={width}, dest_height={height}"
             ),
+            Self::OverBudget => f.write_str("AVC444 picture exceeds the compositor budget"),
         }
     }
 }
 
 /// `picture` as upstream's 4:2:0 frame, whose `to_rgba` is upstream's AVC420
-/// conversion. Upstream converts every AVC420 picture with MS-RDPEGFX's
-/// full-range BT.709, whatever matrix the decoder would use; so does the CPU
-/// mode, so the frame's matrix is not read. NV12 chroma is split into its two
-/// planes, which changes no sample.
+/// conversion and which upstream's `Yuv444Frame` takes as an AVC444 view.
+/// Upstream converts every AVC420 picture with MS-RDPEGFX's full-range
+/// BT.709, whatever matrix the decoder would use; so does the CPU mode, so
+/// the frame's matrix is not read. NV12 chroma is split into its two planes,
+/// which changes no sample.
 pub(super) fn upstream_frame(picture: Picture) -> DecoderResult<Yuv420Frame> {
     let Picture::Planes(YuvFrame {
         width,

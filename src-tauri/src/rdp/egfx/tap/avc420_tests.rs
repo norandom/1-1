@@ -9,9 +9,9 @@ use ironrdp_core::decode;
 use ironrdp_egfx::decode::H264Decoder as _;
 use ironrdp_egfx::pdu::{
     Avc420BitmapStream, Avc420Region, Avc444BitmapStream, CacheToSurfacePdu, CapabilitiesV8Flags,
-    CapabilitiesV107Flags, CapabilitySet, Codec1Type, Color, CreateSurfacePdu, Encoding,
-    EndFramePdu, GfxPdu, PixelFormat, Point, QuantQuality, SolidFillPdu, SurfaceToCachePdu,
-    SurfaceToSurfacePdu, WireToSurface1Pdu, encode_avc420_bitmap_stream,
+    CapabilitiesV107Flags, CapabilitySet, Codec1Type, Color, CreateSurfacePdu, DeleteSurfacePdu,
+    Encoding, EndFramePdu, GfxPdu, PixelFormat, Point, QuantQuality, SolidFillPdu,
+    SurfaceToCachePdu, SurfaceToSurfacePdu, WireToSurface1Pdu, encode_avc420_bitmap_stream,
 };
 use ironrdp_pdu::encode_vec;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
@@ -21,8 +21,7 @@ use super::tests::{
 };
 use crate::rdp::codec_policy::CodecPolicy;
 use crate::rdp::egfx::differential::{
-    Call, Decoder, DecoderCall, Differential, FAILING, Fake, Outcome, Output, Readiness,
-    ServerStream,
+    Call, Decoder, DecoderCall, Differential, FAILING, Fake, Outcome, Readiness, ServerStream,
 };
 use crate::rdp::egfx::tests::{
     H, W, clearcodec_payload, create_surface_pdu, expected_rgba, full_rect, map_surface_pdu,
@@ -31,21 +30,21 @@ use crate::rdp::egfx::tests::{
 use crate::store::connections::GraphicsChoice;
 
 /// An access unit; the fake decoder's picture depends on its bytes.
-fn unit(n: u8) -> Vec<u8> {
+pub(super) fn unit(n: u8) -> Vec<u8> {
     vec![0, 0, 0, 1, 0x65, n]
 }
 
 /// An access unit the fake decoder fails on.
-fn failing_unit() -> Vec<u8> {
+pub(super) fn failing_unit() -> Vec<u8> {
     vec![FAILING, 0, 0, 1, 0x65]
 }
 
-fn region(left: u16, top: u16, right: u16, bottom: u16) -> Avc420Region {
+pub(super) fn region(left: u16, top: u16, right: u16, bottom: u16) -> Avc420Region {
     Avc420Region::new(left, top, right, bottom, 22, 100)
 }
 
 /// An AVC420 update of `surface_id` to `destination`, with `regions`.
-fn avc420_to(
+pub(super) fn avc420_to(
     surface_id: u16,
     destination: ExclusiveRectangle,
     regions: &[Avc420Region],
@@ -61,12 +60,12 @@ fn avc420_to(
 }
 
 /// An AVC420 update of the whole of surface 1, with `regions`.
-fn avc420(regions: &[Avc420Region], unit: &[u8]) -> GfxPdu {
+pub(super) fn avc420(regions: &[Avc420Region], unit: &[u8]) -> GfxPdu {
     avc420_to(1, full_rect(W, H), regions, unit)
 }
 
 /// The bitmap callbacks of an outcome: destination and reported codec.
-fn bitmaps(outcome: &Outcome) -> Vec<(ExclusiveRectangle, Codec1Type)> {
+pub(super) fn bitmaps(outcome: &Outcome) -> Vec<(ExclusiveRectangle, Codec1Type)> {
     outcome
         .calls
         .iter()
@@ -80,7 +79,7 @@ fn bitmaps(outcome: &Outcome) -> Vec<(ExclusiveRectangle, Codec1Type)> {
 }
 
 /// The capability sets an outcome advertises.
-fn advertised(outcome: &Outcome) -> Vec<CapabilitySet> {
+pub(super) fn advertised(outcome: &Outcome) -> Vec<CapabilitySet> {
     let replies = outcome.replies.as_ref().expect("the channel starts");
     replies
         .iter()
@@ -95,7 +94,7 @@ fn advertised(outcome: &Outcome) -> Vec<CapabilitySet> {
         .collect()
 }
 
-fn image(outcome: &Outcome) -> &[u8] {
+pub(super) fn image(outcome: &Outcome) -> &[u8] {
     &outcome.composited.image.0
 }
 
@@ -104,11 +103,16 @@ fn opened_avc420(fake: Fake) -> (Differential, ServerStream) {
 }
 
 // The stand-in the upstream client holds refuses to decode, naming the bug,
-// and passes readiness and resets on to the tap's decoder.
+// answers the capability filter as the decoders the tap owns (all of them
+// return planes, task 2.5), and passes readiness and resets on to the tap's
+// decoder.
 #[test]
 fn the_upstream_clients_decoder_never_decodes() {
     let shared: super::SharedDecoder = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let mut stand_in = super::CapabilityOnlyDecoder { decoder: shared };
+    let mut stand_in = super::CapabilityOnlyDecoder {
+        decoder: shared,
+        released: super::SharedReleases::default(),
+    };
     for error in [
         stand_in
             .decode(&unit(1))
@@ -123,7 +127,10 @@ fn the_upstream_clients_decoder_never_decodes() {
         assert!(error.contains("bug"), "{error}");
         assert!(error.contains("graphics tap"), "{error}");
     }
-    assert!(!stand_in.supports_yuv420(), "AVC444 is not the tap's yet");
+    assert!(
+        stand_in.supports_yuv420(),
+        "AVC444 is advertised as with the real decoder"
+    );
     assert!(!stand_in.wait_until_ready(), "no decoder, not ready");
 }
 
@@ -319,7 +326,7 @@ fn larger_odd_and_too_small_pictures_are_cropped_or_dropped_as_upstream_does() {
     assert_eq!(acknowledged(step), [1], "the frame goes on");
 }
 
-fn clearcodec(destination: ExclusiveRectangle, value: [u8; 3]) -> GfxPdu {
+pub(super) fn clearcodec(destination: ExclusiveRectangle, value: [u8; 3]) -> GfxPdu {
     let (width, height) = (
         destination.right - destination.left,
         destination.bottom - destination.top,
@@ -337,7 +344,7 @@ fn clearcodec(destination: ExclusiveRectangle, value: [u8; 3]) -> GfxPdu {
     })
 }
 
-fn planar(destination: ExclusiveRectangle, value: [u8; 3]) -> GfxPdu {
+pub(super) fn planar(destination: ExclusiveRectangle, value: [u8; 3]) -> GfxPdu {
     let (width, height) = (
         destination.right - destination.left,
         destination.bottom - destination.top,
@@ -351,7 +358,7 @@ fn planar(destination: ExclusiveRectangle, value: [u8; 3]) -> GfxPdu {
     })
 }
 
-fn uncompressed(destination: ExclusiveRectangle, value: [u8; 3]) -> GfxPdu {
+pub(super) fn uncompressed(destination: ExclusiveRectangle, value: [u8; 3]) -> GfxPdu {
     let (width, height) = (
         destination.right - destination.left,
         destination.bottom - destination.top,
@@ -365,7 +372,7 @@ fn uncompressed(destination: ExclusiveRectangle, value: [u8; 3]) -> GfxPdu {
     })
 }
 
-fn solid_fill(rectangles: Vec<ExclusiveRectangle>) -> GfxPdu {
+pub(super) fn solid_fill(rectangles: Vec<ExclusiveRectangle>) -> GfxPdu {
     GfxPdu::SolidFill(SolidFillPdu {
         surface_id: 1,
         fill_pixel: Color {
@@ -714,24 +721,14 @@ fn a_closed_channel_rejects_avc420_before_decoding() {
     assert!(rejected.decoder_calls.is_empty());
 }
 
-// Decision 1 of task 2.4: an AVC444 update that reaches the tap (AVC444 is
-// not advertised while the tap serves the channel) goes to the handler
-// undecoded, as it does with upstream alone when AVC444 is not advertised
-// (a decoder without planes); 1-1's handler turns it into the session's
-// terminal error (`egfx::tests::avc444_arrival_is_forwarded_pre_decode_and_terminal`).
+// Task 2.5: with only the AVC420 sets advertised, an AVC444 update the
+// server sends anyway is decoded and painted through the tap as upstream
+// alone decodes and paints it with a decoder that has planes, and reported
+// with its own codec; 1-1's handler then refuses it as not offered
+// (`session::tap_differential`).
 #[test]
-fn an_avc444_update_at_the_tap_reaches_the_handler_undecoded() {
-    let rgba = Fake {
-        output: Output::Rgba,
-        ..Fake::planes(W, H)
-    };
-    let (mut diff, mut server) = opened(
-        Decoder::Each {
-            direct: rgba,
-            tap: Fake::planes(W, H),
-        },
-        &with_avc420(),
-    );
+fn an_avc444_update_with_avc420_advertised_is_painted_as_upstream_alone_paints_it() {
+    let (mut diff, mut server) = opened_avc420(Fake::planes(W, H));
     let access_unit = unit(1);
     let main_view = Avc444BitmapStream {
         encoding: Encoding::LUMA,
@@ -748,15 +745,15 @@ fn an_avc444_update_at_the_tap_reaches_the_handler_undecoded() {
     };
     for codec in [Codec1Type::Avc444, Codec1Type::Avc444v2] {
         let update = wire_pdu(codec, encode_vec(&main_view).unwrap());
-        let step =
-            diff.send(&server.compressed(&framed(1, vec![GfxPdu::WireToSurface1(update.clone())])));
+        let step = diff.send(&server.compressed(&framed(1, vec![GfxPdu::WireToSurface1(update)])));
         let step = step.assert_same();
-        assert!(step.decoder_calls.is_empty(), "not decoded");
+        assert_eq!(step.decoder_calls, [DecoderCall::DecodeYuv420(unit(1))]);
+        assert_eq!(bitmaps(step), [(full_rect(W, H), codec)]);
         assert!(
-            step.calls
-                .contains(&Call::Unhandled(GfxPdu::WireToSurface1(update))),
-            "{:?}",
-            step.calls
+            !step
+                .calls
+                .iter()
+                .any(|call| matches!(call, Call::Unhandled(_)))
         );
         assert_eq!(step.dropped, 0);
     }
@@ -808,6 +805,58 @@ fn compressed_and_multipart_messages_with_avc420_paint_as_upstream_alone() {
     assert_eq!(acknowledged(diff.send(&compressed).assert_same()), [2, 3]);
 }
 
+// A crafted update with many whole-surface regions paints what upstream
+// alone paints, and the tap hands its pictures to upstream as it goes: no
+// payload holds more than `FLUSH_AT` bytes or one piece, so the tap never
+// collects all the pieces of an update at once.
+#[test]
+fn many_whole_surface_regions_are_written_in_payloads_of_bounded_size() {
+    let (width, height) = LARGE;
+    let (mut diff, mut server) = opened_with_surface(Fake::planes(width, height), (width, height));
+    let regions: Vec<_> = (0..40).map(|_| region(0, 0, width, height)).collect();
+    let update = avc420_to(1, full_rect(width, height), &regions, &unit(1));
+    let step = diff.send(&server.compressed(&framed(1, vec![update])));
+    let step = step.assert_same();
+    assert_eq!(bitmaps(step).len(), 40);
+    let piece = super::cpu::UPDATE_OVERHEAD + usize::from(width) * usize::from(height) * 4;
+    let payloads = diff.picture_payloads();
+    assert_eq!(payloads.iter().sum::<usize>(), 40 * piece, "{payloads:?}");
+    assert!(payloads.len() > 1, "{payloads:?}");
+    assert!(
+        payloads
+            .iter()
+            .all(|size| *size <= super::FLUSH_AT.max(piece)),
+        "{payloads:?}"
+    );
+}
+
+// An AVC420 update to a surface that a DeleteSurface or a ResetGraphics
+// earlier in the same message removed fails the message as upstream fails
+// it, before any decoding; the PDUs before it are handled.
+#[test]
+fn avc420_to_a_surface_removed_earlier_in_the_same_message_fails_as_upstream_fails() {
+    for removal in [
+        GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 1 }),
+        reset_pdu(W, H),
+    ] {
+        let (mut diff, mut server) = opened_avc420(Fake::planes(W, H));
+        let mut message = framed(1, vec![avc420(&[], &unit(1))]);
+        message.push(removal.clone());
+        message.extend(framed(2, vec![avc420(&[], &unit(2))]));
+        let rejected = diff.send(&server.compressed(&message));
+        let rejected = rejected.assert_same();
+        assert!(rejected.replies.is_err(), "{removal:?}");
+        assert!(rejected.calls.contains(&Call::FrameComplete(1)));
+        let expected = match removal {
+            GfxPdu::ResetGraphics(_) => {
+                vec![DecoderCall::DecodeYuv420(unit(1)), DecoderCall::Reset]
+            }
+            _ => vec![DecoderCall::DecodeYuv420(unit(1))],
+        };
+        assert_eq!(rejected.decoder_calls, expected, "{removal:?}");
+    }
+}
+
 /// Requirement 1.1 with the real decoder: every access unit of the spike's
 /// recorded streams goes through upstream alone and through the tap as an
 /// AVC420 update, with a whole-surface region, without regions, and with
@@ -857,6 +906,7 @@ fn recorded_streams_paint_as_upstream_alone_with_ciscos_decoder() {
         let mut diff = Differential::with_decoders(
             decoder(),
             crate::rdp::egfx::differential::picture_decoder(decoder()),
+            GraphicsChoice::Avc420,
         );
         let mut server = ServerStream::new();
         diff.start().assert_same();

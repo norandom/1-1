@@ -26,8 +26,9 @@
 //! finds its pipeline by type and then leaves it alone, so the session drains
 //! it with upstream's public `composite_graphics_pipeline`, as upstream
 //! documents for that placement ([`GraphicsDrain`]). The tap owns the
-//! connection's decoder for AVC420 from a decoder with planes (task 2.4);
-//! otherwise the upstream client keeps it ([`GraphicsChannel`]).
+//! connection's decoder for AVC420 and AVC444 from a decoder with planes
+//! (tasks 2.4, 2.5); otherwise the upstream client keeps it
+//! ([`GraphicsChannel`]).
 //!
 //! Design note (shape resolution, not a fork): design.md's illustrative
 //! `attach(active_stage, handler)` resolves to a CONNECTOR-time attachment â€”
@@ -53,7 +54,7 @@ use ironrdp_session::{ActiveStage, ActiveStageOutput, SessionResult};
 use crate::rdp::codec_policy::{AvcVariant, CodecErrorPolicy, CodecPolicy};
 use crate::rdp::h264::connection::ReadyDecoder;
 use crate::rdp::h264::picture::{
-    H264Codec, PictureChoice, PictureDecoder, PlanesDecoder, RgbaOnly, TapRefusal,
+    H264Codec, PictureChoice, PictureDecoder, PlanesDecoder, RgbaOnly,
 };
 use crate::renderer::picture::PicturePath;
 
@@ -280,11 +281,11 @@ impl GraphicsChannel {
     }
 
     /// The channel when `asked` is asked to serve it. The tap owns the
-    /// decoder only for AVC420 from a decoder that hands over planes (AVC444
-    /// follows in task 2.5). Otherwise the upstream client keeps the decoder
-    /// as before the tap existed, and the path in effect says why the
-    /// pictures are converted on the CPU. Without a decoder the processor
-    /// asked for serves the channel.
+    /// decoder for either H.264 codec in force, AVC420 and AVC444, when the
+    /// decoder hands over planes (tasks 2.4, 2.5). With an RGBA-only decoder
+    /// the upstream client keeps it as before the tap existed, and the path
+    /// in effect says why the pictures are converted on the CPU. Without a
+    /// decoder the processor asked for serves the channel.
     pub fn new(
         asked: GraphicsProcessor,
         codecs: CodecPolicy,
@@ -292,16 +293,13 @@ impl GraphicsChannel {
         picture: Option<PictureChoice>,
     ) -> Self {
         let in_effect = picture.map(PictureChoice::in_effect);
-        let upstream = |decoder: Option<ReadyDecoder>, refusal: Option<TapRefusal>| Self {
+        let upstream = |decoder: Option<ReadyDecoder>, path: Option<PictureChoice>| Self {
             owner: DecoderOwner::Upstream(decoder.map(|ready| ready.decoder)),
-            picture: match refusal {
-                Some(refusal) => picture.map(|chosen| chosen.without_tap(refusal)),
-                None => in_effect,
-            },
+            picture: path,
         };
         let Some(ready) = decoder else {
             return match asked {
-                GraphicsProcessor::Upstream => upstream(None, None),
+                GraphicsProcessor::Upstream => upstream(None, in_effect),
                 GraphicsProcessor::Tap => Self {
                     owner: DecoderOwner::Tap(None),
                     picture: in_effect,
@@ -310,17 +308,19 @@ impl GraphicsChannel {
         };
         match (asked, H264Codec::in_force(codecs)) {
             (GraphicsProcessor::Upstream, _) | (GraphicsProcessor::Tap, None) => {
-                upstream(Some(ready), None)
+                upstream(Some(ready), in_effect)
             }
-            (GraphicsProcessor::Tap, Some(H264Codec::Avc420)) => match PlanesDecoder::new(ready) {
-                Ok(planes) => Self {
-                    owner: DecoderOwner::Tap(Some(Box::new(planes))),
-                    picture: in_effect,
-                },
-                Err(RgbaOnly(ready)) => upstream(Some(ready), Some(TapRefusal::RgbaOnly)),
-            },
-            (GraphicsProcessor::Tap, Some(codec @ H264Codec::Avc444)) => {
-                upstream(Some(ready), Some(TapRefusal::Codec(codec)))
+            (GraphicsProcessor::Tap, Some(H264Codec::Avc420 | H264Codec::Avc444)) => {
+                match PlanesDecoder::new(ready) {
+                    Ok(planes) => Self {
+                        owner: DecoderOwner::Tap(Some(Box::new(planes))),
+                        picture: in_effect,
+                    },
+                    Err(RgbaOnly(ready)) => upstream(
+                        Some(ready),
+                        picture.map(PictureChoice::for_rgba_only_decoder),
+                    ),
+                }
             }
         }
     }
@@ -1154,14 +1154,14 @@ mod tests {
         }
     }
 
-    // Spec rdp-h264-zero-copy, task 2.4 (decision 1): the tap owns the
-    // connection's decoder only for AVC420 from a decoder that hands over
-    // planes. With AVC444 in force or an RGBA-only decoder the upstream
-    // client keeps the decoder as before the tap, and the path in effect
-    // says why the CPU converts the pictures.
+    // Spec rdp-h264-zero-copy, tasks 2.4 and 2.5: the tap owns the
+    // connection's decoder for either H.264 codec in force, AVC420 and
+    // AVC444, from a decoder that hands over planes. With an RGBA-only
+    // decoder the upstream client keeps the decoder as before the tap, and
+    // the path in effect says why the CPU converts the pictures.
     #[test]
-    fn the_tap_owns_the_decoder_only_for_avc420_with_planes() {
-        use crate::rdp::h264::picture::{H264Codec, PictureChoice, PictureOverride, PictureReason};
+    fn the_tap_owns_a_decoder_with_planes_for_either_h264_codec() {
+        use crate::rdp::h264::picture::{PictureChoice, PictureOverride, PictureReason};
         use crate::renderer::display_path::Path;
         use crate::renderer::picture::PicturePath;
 
@@ -1201,22 +1201,16 @@ mod tests {
             );
 
             let avc444 = channel(GraphicsChoice::Avc444, ready(GrayPlanesDecoder), requested);
-            assert_eq!(avc444.processor(), GraphicsProcessor::Upstream);
-            assert!(
-                owns_decoder(&avc444),
-                "the upstream client keeps the decoder"
-            );
+            assert_eq!(avc444.processor(), GraphicsProcessor::Tap, "{requested:?}");
+            assert!(owns_decoder(&avc444), "the tap owns the decoder");
             let in_effect = avc444.picture_in_effect().expect("H.264 in force");
             assert_eq!(
                 in_effect,
-                cpu(PictureReason::NotBuiltFor(
-                    PicturePath::GpuConversion,
-                    H264Codec::Avc444
-                ))
+                cpu(PictureReason::NotBuilt(PicturePath::GpuConversion))
             );
             assert_eq!(
                 in_effect.reason.to_string(),
-                "conversion on the GPU is not built yet for AVC444"
+                "conversion on the GPU is not built yet"
             );
 
             let rgba = channel(GraphicsChoice::Avc420, ready(RgbaPictureDecoder), requested);
@@ -1878,6 +1872,55 @@ mod tests {
         assert_eq!(observation.decoder.as_deref(), Some("Test decoder"));
         assert_eq!(observation.h264_not_offered, None);
     }
+    }
+
+    // A decoder that returns RGBA only stays with the upstream client, also
+    // when the tap is asked to serve the channel (spec rdp-h264-zero-copy,
+    // task 2.4), and the pictures it paints reach the session image.
+    #[test]
+    fn avc420_frames_of_an_rgba_only_decoder_reach_the_image_through_the_upstream_client() {
+        let in_force = || {
+            graphics_in_force(
+                GraphicsChoice::Avc420,
+                || ready(RgbaPictureDecoder),
+                PictureConditions::canvas(),
+            )
+        };
+        assert_eq!(
+            channel_in_force(in_force(), GraphicsProcessor::Tap).processor(),
+            GraphicsProcessor::Upstream,
+            "the tap owns only decoders with planes"
+        );
+        let (mut stage, mut image, policy) =
+            stage_in_force(in_force(), GraphicsProcessor::Upstream);
+        let mut compressor = Compressor::new();
+        open_graphics_channel_confirming(
+            &mut stage,
+            &mut image,
+            &mut compressor,
+            &ironrdp_egfx::pdu::CapabilitySet::V8_1 {
+                flags: ironrdp_egfx::pdu::CapabilitiesV81Flags::AVC420_ENABLED
+                    | ironrdp_egfx::pdu::CapabilitiesV81Flags::SMALL_CACHE,
+            },
+        );
+
+        let stream = ironrdp_egfx::pdu::encode_avc420_bitmap_stream(
+            &[ironrdp_egfx::pdu::Avc420Region::full_frame(W, H, 22)],
+            &[0, 0, 0, 1, 0x65],
+        );
+        let regions = feed_frame(
+            &mut stage,
+            &mut image,
+            &mut compressor,
+            1,
+            wire_pdu(Codec1Type::Avc420, stream),
+        );
+
+        assert_eq!(policy.terminal_error(), None);
+        assert_eq!(dropped_updates(&mut stage), 0, "the picture decodes");
+        assert!(!regions.is_empty(), "the frame reaches the session output");
+        assert_eq!(image.data(), expected_rgba(W, H).as_slice());
+        assert_eq!(policy.observation().codecs, ["avc420"]);
     }
 
     // AVC444 needs a decoder returning planes: its frames reach the image too.

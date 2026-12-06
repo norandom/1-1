@@ -8,30 +8,38 @@
 //!
 //! The tap decompresses each message with a ZGFX decompressor of its own and
 //! walks its PDUs with upstream's `GfxPdu` decoder. It owns the connection's
-//! H.264 decoder and decodes every AVC420 update itself, in arrival order
-//! (task 2.4); everything else goes to the upstream client, re-wrapped as
-//! uncompressed ZGFX segments. For now every picture takes the CPU mode
-//! ([`cpu`]): it is converted with upstream's own function and written into
-//! the upstream surface as uncompressed updates, so the upstream compositor,
-//! its cache and its surface copies hold the true pixels, as without the tap.
+//! H.264 decoder and decodes every H.264 update itself, in arrival order:
+//! AVC420 (task 2.4), AVC444 and AVC444v2 (task 2.5, [`avc444`]); everything
+//! else goes to the upstream client, re-wrapped as uncompressed ZGFX
+//! segments. For now every picture takes the CPU mode ([`cpu`]): it is
+//! converted with upstream's own functions and written into the upstream
+//! surface as uncompressed updates, so the upstream compositor, its cache
+//! and its surface copies hold the true pixels, as without the tap.
 
 use std::fmt;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use ironrdp_core::{
-    DecodeResult, Encode as _, ReadCursor, WriteBuf, decode_cursor, encode_buf, impl_as_any,
-};
+use ironrdp_core::{DecodeResult, Encode as _, ReadCursor, decode_cursor, encode, impl_as_any};
 use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp_egfx::CHANNEL_NAME;
-use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler};
+use ironrdp_egfx::avc444::Avc444Layout;
+use ironrdp_egfx::client::{
+    BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler, Surface,
+};
 use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
-use ironrdp_egfx::pdu::{Avc420BitmapStream, Codec1Type, GfxPdu, WireToSurface1Pdu};
+use ironrdp_egfx::pdu::{
+    Avc420BitmapStream, CacheImportReplyPdu, CacheToSurfacePdu, CapabilitySet, Codec1Type,
+    DeleteEncodingContextPdu, EvictCacheEntryPdu, GfxPdu, MapSurfaceToScaledOutputPdu,
+    MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu, SolidFillPdu, SurfaceToCachePdu,
+    SurfaceToSurfacePdu, WireToSurface1Pdu, WireToSurface2Pdu,
+};
 use ironrdp_graphics::zgfx;
 use ironrdp_pdu::{PduError, PduErrorKind, PduResult, decode_err, encode_err};
 
 use crate::rdp::h264::picture::PictureDecoder;
 
+mod avc444;
 mod cpu;
 
 /// Capacity of the decompressed-message buffer kept between messages; the
@@ -44,6 +52,13 @@ const KEPT_MESSAGE_CAPACITY: usize = 16 * 1024;
 /// it.
 const PAYLOAD_LIMIT: usize = 256 * 1024 * 1024;
 
+/// The bytes of pictures the tap collects before it hands them to upstream,
+/// and keeps allocated between payloads: a payload holds updates up to this
+/// size, or a single larger one (up to [`PAYLOAD_LIMIT`]). Upstream alone
+/// holds one rectangle's pixels at a time beside the picture; the tap holds
+/// at most this much more.
+pub(super) const FLUSH_AT: usize = 1024 * 1024;
+
 /// What the upstream client's decoder answers when asked to decode: it must
 /// never be, the tap decodes every H.264 update.
 const NOT_FOR_DECODING: &str = "bug: the upstream graphics client was asked to decode H.264, \
@@ -54,6 +69,10 @@ const NOT_FOR_DECODING: &str = "bug: the upstream graphics client was asked to d
 /// readiness check and resets on to it. Empty without H.264, and once
 /// upstream dropped a decoder that was not ready.
 type SharedDecoder = Arc<Mutex<Option<Box<dyn PictureDecoder>>>>;
+
+/// What the upstream client released of its AVC444 pictures, told by its
+/// handler and its decoder, until the tap follows it.
+type SharedReleases = Arc<Mutex<avc444::Releases>>;
 
 /// The lock of a mutex only the session's thread takes; a panic while it was
 /// held leaves nothing half-done that the next holder could see.
@@ -66,8 +85,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// `wait_until_ready` and `reset` on to the real decoder, so that upstream
 /// advertises, and resets the decoder, exactly when and as it would with the
 /// real one. It never decodes: [`NOT_FOR_DECODING`] is an error, not a panic.
+///
+/// Upstream resets its decoder exactly where it drops every AVC444 picture
+/// (ironrdp-egfx 0.5.0: a graphics reset and a protocol reset), so a reset
+/// also tells the tap to drop its own.
 struct CapabilityOnlyDecoder {
     decoder: SharedDecoder,
+    released: SharedReleases,
 }
 
 impl H264Decoder for CapabilityOnlyDecoder {
@@ -79,17 +103,18 @@ impl H264Decoder for CapabilityOnlyDecoder {
         Err(DecoderError::msg(NOT_FOR_DECODING))
     }
 
-    /// AVC444 is not the tap's yet (task 2.5): upstream hands its updates to
-    /// the handler undecoded, which refuses them as not offered. The tap is
-    /// installed only with AVC420 in force, whose capability sets promise no
-    /// AVC444, so the sets advertised do not depend on this answer.
+    /// As the decoders the tap owns: `PlanesDecoder` takes only those whose
+    /// `supports_yuv420` is true. Upstream then advertises the AVC444 sets
+    /// as with the real decoder, and would decode AVC444 updates; the tap
+    /// takes every such update before upstream meets it.
     fn supports_yuv420(&self) -> bool {
-        false
+        true
     }
 
     /// Upstream drops a decoder that is not ready and then skips every AVC420
-    /// update; the real decoder is dropped with it, and the tap hands those
-    /// updates to upstream.
+    /// update and hands AVC444 ones to the handler undecoded; the real
+    /// decoder is dropped with it, and the tap hands those updates to
+    /// upstream.
     fn wait_until_ready(&mut self) -> bool {
         let mut decoder = lock(&self.decoder);
         let ready = decoder
@@ -102,9 +127,115 @@ impl H264Decoder for CapabilityOnlyDecoder {
     }
 
     fn reset(&mut self) {
+        lock(&self.released).every();
         if let Some(decoder) = lock(&self.decoder).as_mut() {
             decoder.reset();
         }
+    }
+}
+
+/// The handler of the upstream client behind the tap: 1-1's handler, told
+/// every callback unchanged, and the tap told which surfaces' AVC444
+/// pictures upstream dropped. Upstream drops a surface's picture when the
+/// surface is created again or deleted, right before it calls
+/// `on_surface_created` and `on_surface_deleted` (ironrdp-egfx 0.5.0, which
+/// keeps a picture only for a surface it knows). Every callback of the
+/// trait is passed on; re-check the trait on an ironrdp-egfx version change,
+/// since a callback this misses would fall back to the trait's no-op.
+struct WatchingHandler {
+    inner: Box<dyn GraphicsPipelineHandler>,
+    released: SharedReleases,
+}
+
+impl GraphicsPipelineHandler for WatchingHandler {
+    fn capabilities(&self) -> Vec<CapabilitySet> {
+        self.inner.capabilities()
+    }
+
+    fn on_capabilities_confirmed(&mut self, caps: &CapabilitySet) {
+        self.inner.on_capabilities_confirmed(caps);
+    }
+
+    fn on_reset_graphics(&mut self, width: u32, height: u32) {
+        self.inner.on_reset_graphics(width, height);
+    }
+
+    fn on_reset_graphics_rejected(&mut self, width: u32, height: u32) {
+        self.inner.on_reset_graphics_rejected(width, height);
+    }
+
+    fn on_surface_created(&mut self, surface: &Surface) {
+        lock(&self.released).surface(surface.id);
+        self.inner.on_surface_created(surface);
+    }
+
+    fn on_surface_deleted(&mut self, surface_id: u16) {
+        lock(&self.released).surface(surface_id);
+        self.inner.on_surface_deleted(surface_id);
+    }
+
+    fn on_surface_mapped(&mut self, surface_id: u16, origin_x: u32, origin_y: u32) {
+        self.inner.on_surface_mapped(surface_id, origin_x, origin_y);
+    }
+
+    fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
+        self.inner.on_bitmap_updated(update);
+    }
+
+    fn on_frame_complete(&mut self, frame_id: u32) {
+        self.inner.on_frame_complete(frame_id);
+    }
+
+    fn on_close(&mut self) {
+        self.inner.on_close();
+    }
+
+    fn on_solid_fill(&mut self, pdu: &SolidFillPdu) {
+        self.inner.on_solid_fill(pdu);
+    }
+
+    fn on_surface_to_surface(&mut self, pdu: &SurfaceToSurfacePdu) {
+        self.inner.on_surface_to_surface(pdu);
+    }
+
+    fn on_surface_to_cache(&mut self, pdu: &SurfaceToCachePdu) {
+        self.inner.on_surface_to_cache(pdu);
+    }
+
+    fn on_cache_to_surface(&mut self, pdu: &CacheToSurfacePdu) {
+        self.inner.on_cache_to_surface(pdu);
+    }
+
+    fn on_evict_cache_entry(&mut self, pdu: &EvictCacheEntryPdu) {
+        self.inner.on_evict_cache_entry(pdu);
+    }
+
+    fn on_map_surface_to_window(&mut self, pdu: &MapSurfaceToWindowPdu) {
+        self.inner.on_map_surface_to_window(pdu);
+    }
+
+    fn on_map_surface_to_scaled_output(&mut self, pdu: &MapSurfaceToScaledOutputPdu) {
+        self.inner.on_map_surface_to_scaled_output(pdu);
+    }
+
+    fn on_map_surface_to_scaled_window(&mut self, pdu: &MapSurfaceToScaledWindowPdu) {
+        self.inner.on_map_surface_to_scaled_window(pdu);
+    }
+
+    fn on_wire_to_surface2(&mut self, pdu: &WireToSurface2Pdu) {
+        self.inner.on_wire_to_surface2(pdu);
+    }
+
+    fn on_delete_encoding_context(&mut self, pdu: &DeleteEncodingContextPdu) {
+        self.inner.on_delete_encoding_context(pdu);
+    }
+
+    fn on_cache_import_reply(&mut self, pdu: &CacheImportReplyPdu) {
+        self.inner.on_cache_import_reply(pdu);
+    }
+
+    fn on_unhandled_pdu(&mut self, pdu: &GfxPdu) {
+        self.inner.on_unhandled_pdu(pdu);
     }
 }
 
@@ -138,16 +269,102 @@ impl UpdateCodec {
     }
 }
 
-/// What the tap does with one AVC420 update.
+/// What the tap does with one H.264 update.
 enum Handling {
     /// Upstream gets the PDU as it came: it ignores it during a protocol
     /// reset, refuses it for an unknown surface or a reversed rectangle, and
-    /// skips it without a decoder.
+    /// without a decoder skips AVC420 and hands AVC444 to the handler.
     Upstream,
     /// Decoded and written into the upstream surface as uncompressed updates.
     Written,
     /// Not decodable: dropped and counted, as upstream drops it.
     Dropped,
+}
+
+/// The upstream client behind the tap, and the pictures the tap writes into
+/// it.
+struct Upstream {
+    client: GraphicsPipelineClient,
+    codec: UpdateCodec,
+    /// Uncompressed updates not yet handed to the client; at most
+    /// [`FLUSH_AT`] bytes, or one larger update, and as much of its
+    /// allocation is kept between payloads.
+    pictures: Vec<u8>,
+    /// The pixels of one update; reused.
+    pixels: Vec<u8>,
+    /// The size of each payload of pictures handed to the client.
+    #[cfg(test)]
+    payloads: Vec<usize>,
+}
+
+impl Upstream {
+    /// Hands `pdus`, whole PDUs of a decompressed message, to the client as
+    /// one uncompressed payload and returns its replies.
+    fn forward(&mut self, channel_id: u32, pdus: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        let payload = zgfx::wrap_uncompressed(pdus);
+        self.client.process(channel_id, &payload)
+    }
+
+    /// Writes `piece` of surface `surface_id`, its pixels taken from
+    /// `picture`, as uncompressed updates that the handler reports as
+    /// `codec`; a piece too large for one payload is written in bands of
+    /// rows. The updates are handed over whenever [`FLUSH_AT`] bytes are
+    /// collected; [`Upstream::flush`] hands over the rest. Their replies (an
+    /// uncompressed update has none) join `replies`.
+    fn write(
+        &mut self,
+        channel_id: u32,
+        surface_id: u16,
+        piece: &cpu::Piece,
+        picture: &DecodedFrame,
+        codec: Codec1Type,
+        replies: &mut Vec<DvcMessage>,
+    ) -> PduResult<()> {
+        for band in piece.bands(piece.rows_within(PAYLOAD_LIMIT)) {
+            let pixels = std::mem::take(&mut self.pixels);
+            let update = cpu::uncompressed_update(surface_id, &band, picture, pixels);
+            let size = update.size();
+            if self.pictures.len().saturating_add(size) > FLUSH_AT {
+                self.flush(channel_id, codec, replies)?;
+            }
+            let start = self.pictures.len();
+            self.pictures.resize(start.saturating_add(size), 0);
+            // An update within the limit encodes into its own size; the
+            // error is not reachable from the wire.
+            if let Err(error) = encode(&update, &mut self.pictures[start..]) {
+                self.pictures.truncate(start);
+                return Err(encode_err!(error));
+            }
+            self.pixels = cpu::into_pixels(update);
+            if self.pictures.len() >= FLUSH_AT {
+                self.flush(channel_id, codec, replies)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Hands the updates written so far to the client as one payload, and
+    /// has the handler report them as `codec`.
+    fn flush(
+        &mut self,
+        channel_id: u32,
+        codec: Codec1Type,
+        replies: &mut Vec<DvcMessage>,
+    ) -> PduResult<()> {
+        if self.pictures.is_empty() {
+            return Ok(());
+        }
+        let payload = zgfx::wrap_uncompressed(&self.pictures);
+        #[cfg(test)]
+        self.payloads.push(self.pictures.len());
+        self.pictures.clear();
+        self.pictures.shrink_to(FLUSH_AT);
+        self.codec.writing(codec);
+        let written = self.client.process(channel_id, &payload);
+        self.codec.written();
+        replies.extend(written?);
+        Ok(())
+    }
 }
 
 /// The graphics channel's processor, in front of the upstream client.
@@ -162,24 +379,25 @@ enum Handling {
 /// Forwarding: the PDUs of a message go to upstream as runs of consecutive
 /// PDUs, one re-wrapped payload per run, so that upstream decodes a run
 /// before it handles any PDU of it and returns its replies in order. A
-/// message without AVC420 updates is one run. An AVC420 update ends a run:
-/// the PDUs before it reach upstream first, so that it meets the surfaces
-/// and the decoder as upstream alone would; its pictures follow as a run of
-/// their own. When a run fails, the message fails and the replies of its
-/// earlier runs are dropped, as upstream drops every reply of a payload in
-/// which a PDU fails.
+/// message without H.264 updates is one run. An H.264 update ends a run:
+/// the PDUs before it reach upstream first, so that it meets the surfaces,
+/// the AVC444 pictures and the decoder as upstream alone would; its pictures
+/// follow in payloads of their own. When a run fails, the message fails and
+/// the replies of its earlier runs are dropped, as upstream drops every
+/// reply of a payload in which a PDU fails.
 pub struct GfxTap {
-    inner: GraphicsPipelineClient,
+    upstream: Upstream,
     decoder: SharedDecoder,
-    codec: UpdateCodec,
+    /// What upstream released of its AVC444 pictures since the tap last
+    /// followed it.
+    released: SharedReleases,
+    /// The combined AVC444 picture of each surface, kept as upstream keeps
+    /// its own.
+    avc444: avc444::Frames,
     decompressor: zgfx::Decompressor,
     /// The decompressed message; its allocation is reused across messages.
     message: Vec<u8>,
-    /// The uncompressed updates of a picture; reused.
-    pictures: WriteBuf,
-    /// The pixels of one update; reused.
-    pixels: Vec<u8>,
-    /// AVC420 updates the tap dropped because they did not decode.
+    /// H.264 updates the tap dropped because they did not decode.
     dropped: u64,
 }
 
@@ -192,45 +410,75 @@ impl GfxTap {
         decoder: Option<Box<dyn PictureDecoder>>,
     ) -> Self {
         let codec = UpdateCodec::default();
+        let released = SharedReleases::default();
         let shared: SharedDecoder = Arc::new(Mutex::new(None));
         let stand_in = decoder.map(|decoder| {
             *lock(&shared) = Some(decoder);
             Box::new(CapabilityOnlyDecoder {
                 decoder: Arc::clone(&shared),
+                released: Arc::clone(&released),
             }) as Box<dyn H264Decoder>
         });
+        let handler = Box::new(WatchingHandler {
+            inner: handler(codec.clone()),
+            released: Arc::clone(&released),
+        });
         Self {
-            inner: GraphicsPipelineClient::new(handler(codec.clone()), stand_in),
+            upstream: Upstream {
+                client: GraphicsPipelineClient::new(handler, stand_in),
+                codec,
+                pictures: Vec::new(),
+                pixels: Vec::new(),
+                #[cfg(test)]
+                payloads: Vec::new(),
+            },
             decoder: shared,
-            codec,
+            released,
+            avc444: avc444::Frames::default(),
             decompressor: zgfx::Decompressor::new(),
             message: Vec::new(),
-            pictures: WriteBuf::new(),
-            pixels: Vec::new(),
             dropped: 0,
         }
     }
 
+    /// The sizes of the payloads of pictures handed to upstream since the
+    /// last call.
+    #[cfg(test)]
+    pub(super) fn take_picture_payloads(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.upstream.payloads)
+    }
+
     /// The upstream client, for `composite_graphics_pipeline`.
     pub fn pipeline_mut(&mut self) -> &mut GraphicsPipelineClient {
-        &mut self.inner
+        &mut self.upstream.client
     }
 
     /// The lifetime number of updates dropped after a decoding failure, as
     /// upstream's `dropped_updates` counts them without the tap.
     pub fn dropped_updates(&self) -> u64 {
-        self.inner.dropped_updates().saturating_add(self.dropped)
+        self.upstream
+            .client
+            .dropped_updates()
+            .saturating_add(self.dropped)
     }
 
     /// Hands `run` of the decompressed message to upstream as one payload and
-    /// returns upstream's replies.
+    /// returns upstream's replies, then drops the AVC444 pictures upstream
+    /// dropped while handling it (whether or not it failed part way).
     fn forward(&mut self, channel_id: u32, run: Range<usize>) -> PduResult<Vec<DvcMessage>> {
-        let payload = zgfx::wrap_uncompressed(&self.message[run]);
-        self.inner.process(channel_id, &payload)
+        let replies = self.upstream.forward(channel_id, &self.message[run]);
+        self.follow_releases();
+        replies
+    }
+
+    /// Drops the AVC444 pictures upstream dropped since the last call.
+    fn follow_releases(&mut self) {
+        let released = std::mem::take(&mut *lock(&self.released));
+        self.avc444.release(released);
     }
 
     /// Hands the PDUs of the decompressed message, walked as `walk`, to
-    /// upstream, and decodes its AVC420 updates in their place.
+    /// upstream, and decodes its H.264 updates in their place.
     fn forward_pdus(&mut self, channel_id: u32, walk: Walk) -> PduResult<Vec<DvcMessage>> {
         if walk.updates.is_empty() {
             // One run. A message without PDUs is forwarded as well, so that
@@ -249,7 +497,7 @@ impl GfxTap {
                 forwarded = true;
             }
             run_start = update.span.start;
-            match self.take_avc420(channel_id, &update.pdu, &mut replies)? {
+            match self.take_h264(channel_id, &update.pdu, &mut replies)? {
                 Handling::Upstream => {}
                 Handling::Written | Handling::Dropped => run_start = update.span.end,
             }
@@ -260,24 +508,42 @@ impl GfxTap {
         Ok(replies)
     }
 
-    /// Takes over the AVC420 update `pdu` where upstream alone would decode
+    /// Takes over the H.264 update `pdu` where upstream alone would decode
     /// it, which upstream's state shows: the surface exists, the destination
     /// is ordered, no protocol reset is pending and a decoder is there. The
     /// pictures' replies (none) join `replies`.
-    fn take_avc420(
+    fn take_h264(
         &mut self,
         channel_id: u32,
         pdu: &WireToSurface1Pdu,
         replies: &mut Vec<DvcMessage>,
     ) -> PduResult<Handling> {
-        let resetting = !self.inner.is_active() && self.inner.negotiated_capabilities().is_some();
+        let client = &self.upstream.client;
+        let resetting = !client.is_active() && client.negotiated_capabilities().is_some();
         let destination = &pdu.destination_rectangle;
         let ordered =
             destination.left <= destination.right && destination.top <= destination.bottom;
-        let surface = match self.inner.get_surface(pdu.surface_id) {
+        let surface = match client.get_surface(pdu.surface_id) {
             Some(surface) if ordered && !resetting => (surface.width, surface.height),
             _ => return Ok(Handling::Upstream),
         };
+        match (pdu.codec_id, avc444::layout(pdu.codec_id)) {
+            (_, Some(layout)) => self.take_avc444(channel_id, pdu, surface, layout, replies),
+            (Codec1Type::Avc420, None) => self.take_avc420(channel_id, pdu, surface, replies),
+            // The walk finds no other codec.
+            _ => Ok(Handling::Upstream),
+        }
+    }
+
+    /// Decodes the AVC420 update `pdu` to a surface of `surface` size and
+    /// writes what upstream's `decode_avc420` paints.
+    fn take_avc420(
+        &mut self,
+        channel_id: u32,
+        pdu: &WireToSurface1Pdu,
+        surface: (u16, u16),
+        replies: &mut Vec<DvcMessage>,
+    ) -> PduResult<Handling> {
         let frame = {
             let mut decoder = lock(&self.decoder);
             let Some(decoder) = decoder.as_mut() else {
@@ -293,60 +559,81 @@ impl GfxTap {
             }
         };
         let picture = (frame.width(), frame.height());
-        match cpu::pieces(destination, &regions, surface, picture) {
-            Ok(pieces) => {
-                replies.extend(self.write(channel_id, pdu.surface_id, &pieces, &frame)?);
-                Ok(Handling::Written)
-            }
+        let pieces = match cpu::pieces(&pdu.destination_rectangle, &regions, surface, picture) {
+            Ok(pieces) => pieces,
             Err(why) => {
                 self.drop_update(pdu, &why);
-                Ok(Handling::Dropped)
+                return Ok(Handling::Dropped);
             }
+        };
+        let codec = Codec1Type::Avc420;
+        for piece in &pieces {
+            self.upstream
+                .write(channel_id, pdu.surface_id, piece, &frame, codec, replies)?;
         }
+        self.upstream.flush(channel_id, codec, replies)?;
+        Ok(Handling::Written)
     }
 
-    /// Writes `pieces` of `frame` into surface `surface_id` of the upstream
-    /// client as uncompressed updates, in payloads upstream's decompressor
-    /// accepts; a piece too large for one is written in bands of rows.
-    fn write(
+    /// Decodes the AVC444 or AVC444v2 update `pdu` (auxiliary view in
+    /// `layout`) to a surface of `surface` size, combines its views into the
+    /// surface's picture and writes what upstream's `decode_avc444` paints:
+    /// each rectangle converted by the picture's own `to_rgba`.
+    fn take_avc444(
         &mut self,
         channel_id: u32,
-        surface_id: u16,
-        pieces: &[cpu::Piece],
-        frame: &DecodedFrame,
-    ) -> PduResult<Vec<DvcMessage>> {
-        let mut replies = Vec::new();
-        self.pictures.clear();
-        for piece in pieces {
-            for band in piece.bands(piece.rows_within(PAYLOAD_LIMIT)) {
-                let pixels = std::mem::take(&mut self.pixels);
-                let update = cpu::uncompressed_update(surface_id, &band, frame, pixels);
-                if self.pictures.filled_len() > 0
-                    && self.pictures.filled_len().saturating_add(update.size()) > PAYLOAD_LIMIT
-                {
-                    replies.extend(self.write_pictures(channel_id)?);
-                }
-                // An update within the limit encodes; the error is not
-                // reachable from the wire.
-                encode_buf(&update, &mut self.pictures).map_err(|error| encode_err!(error))?;
-                self.pixels = cpu::into_pixels(update);
+        pdu: &WireToSurface1Pdu,
+        surface: (u16, u16),
+        layout: Avc444Layout,
+        replies: &mut Vec<DvcMessage>,
+    ) -> PduResult<Handling> {
+        let views = {
+            let mut decoder = lock(&self.decoder);
+            let Some(decoder) = decoder.as_mut() else {
+                return Ok(Handling::Upstream);
+            };
+            avc444::Views::decode(decoder.as_mut(), &pdu.bitmap_data)
+        };
+        let views = match views {
+            Ok(views) => views,
+            Err(why) => {
+                self.drop_update(pdu, &why);
+                return Ok(Handling::Dropped);
             }
+        };
+        // The pictures upstream dropped before it would meet this update.
+        self.follow_releases();
+        let frame = match self.avc444.frame(pdu.surface_id, surface) {
+            Ok(frame) => frame,
+            Err(why) => {
+                self.drop_update(pdu, &why);
+                return Ok(Handling::Dropped);
+            }
+        };
+        views.apply(frame, layout);
+        for rectangle in views.painted(surface) {
+            let width = rectangle.right.saturating_sub(rectangle.left);
+            let height = rectangle.bottom.saturating_sub(rectangle.top);
+            let rgba = DecodedFrame::new(
+                frame.to_rgba(&rectangle),
+                u32::from(width),
+                u32::from(height),
+            );
+            let piece = cpu::Piece {
+                destination: rectangle,
+                source: cpu::Source::PictureOrigin { first_row: 0 },
+            };
+            self.upstream.write(
+                channel_id,
+                pdu.surface_id,
+                &piece,
+                &rgba,
+                pdu.codec_id,
+                replies,
+            )?;
         }
-        if self.pictures.filled_len() > 0 {
-            replies.extend(self.write_pictures(channel_id)?);
-        }
-        Ok(replies)
-    }
-
-    /// Hands the pictures written so far to upstream as one payload, and has
-    /// the handler report them as AVC420.
-    fn write_pictures(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
-        let payload = zgfx::wrap_uncompressed(self.pictures.filled());
-        self.pictures.clear();
-        self.codec.writing(Codec1Type::Avc420);
-        let replies = self.inner.process(channel_id, &payload);
-        self.codec.written();
-        replies
+        self.upstream.flush(channel_id, pdu.codec_id, replies)?;
+        Ok(Handling::Written)
     }
 
     /// Counts an update the tap could not decode, and logs it as upstream
@@ -376,7 +663,7 @@ impl GfxTap {
     /// upstream alone would have returned before decompressing; otherwise it
     /// is the tap's decompression error.
     fn reject_undecompressed(&mut self, channel_id: u32, error: PduError) -> PduError {
-        match self.inner.process(channel_id, &[]) {
+        match self.upstream.client.process(channel_id, &[]) {
             Err(rejected) if !matches!(rejected.kind(), PduErrorKind::Decode) => rejected,
             _ => error,
         }
@@ -406,18 +693,19 @@ impl fmt::Debug for GfxTap {
     }
 }
 
-/// An AVC420 update of a message and where it lies in the message.
-struct Avc420Update {
+/// An H.264 update (AVC420, AVC444 or AVC444v2) of a message and where it
+/// lies in the message.
+struct H264Update {
     span: Range<usize>,
     pdu: WireToSurface1Pdu,
 }
 
 /// The PDUs of a decompressed message as upstream's `GfxPdu` decoder
 /// delimits them (it reads each body to its end and does not skip by the
-/// header's length field): where the last ends, and the AVC420 updates.
+/// header's length field): where the last ends, and the H.264 updates.
 struct Walk {
     end: usize,
-    updates: Vec<Avc420Update>,
+    updates: Vec<H264Update>,
 }
 
 /// Walks a decompressed message. It fails where upstream fails to decode the
@@ -431,9 +719,12 @@ fn walk(message: &[u8]) -> DecodeResult<Walk> {
     while !cursor.is_empty() {
         let start = cursor.pos();
         if let GfxPdu::WireToSurface1(pdu) = decode_cursor::<GfxPdu>(&mut cursor)?
-            && pdu.codec_id == Codec1Type::Avc420
+            && matches!(
+                pdu.codec_id,
+                Codec1Type::Avc420 | Codec1Type::Avc444 | Codec1Type::Avc444v2
+            )
         {
-            updates.push(Avc420Update {
+            updates.push(H264Update {
                 span: start..cursor.pos(),
                 pdu,
             });
@@ -453,14 +744,16 @@ impl DvcProcessor for GfxTap {
     }
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
-        self.inner.start(channel_id)
+        self.upstream.client.start(channel_id)
     }
 
     fn close(&mut self, channel_id: u32) {
-        self.inner.close(channel_id);
+        self.upstream.client.close(channel_id);
     }
 
     fn process(&mut self, channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        // A protocol reset the application asked for since the last message.
+        self.follow_releases();
         self.message.clear();
         self.message.shrink_to(KEPT_MESSAGE_CAPACITY);
         if let Err(error) = self.decompressor.decompress(payload, &mut self.message) {
@@ -479,6 +772,8 @@ impl DvcClientProcessor for GfxTap {}
 
 #[cfg(test)]
 mod avc420_tests;
+#[cfg(test)]
+mod avc444_tests;
 
 #[cfg(test)]
 mod tests {
@@ -560,7 +855,14 @@ mod tests {
         decoder: Decoder,
         confirmed: &CapabilitySet,
     ) -> (Differential, ServerStream) {
-        let mut diff = Differential::new(decoder);
+        opened_with(Differential::new(decoder), confirmed)
+    }
+
+    /// [`opened`] for the sides of `diff`.
+    pub(super) fn opened_with(
+        mut diff: Differential,
+        confirmed: &CapabilitySet,
+    ) -> (Differential, ServerStream) {
         let mut server = ServerStream::new();
         let advertised = diff.start();
         let advertised = advertised.assert_same();
@@ -610,7 +912,8 @@ mod tests {
     }
 
     // The walk delimits each PDU where upstream's decoder does, finds the
-    // AVC420 updates and only those, and fails where upstream fails.
+    // H.264 updates (AVC420, AVC444, AVC444v2) and only those, and fails
+    // where upstream fails.
     #[test]
     fn the_walk_delimits_the_pdus_as_upstream_decodes_them() {
         let avc420 = |frame_id: u8| {
@@ -622,13 +925,13 @@ mod tests {
                 ),
             )
         };
+        let avc444 = wire_pdu(Codec1Type::Avc444, vec![0; 16]);
+        let avc444v2 = wire_pdu(Codec1Type::Avc444v2, vec![1; 16]);
         let mut pdus = uncompressed_frame(1);
         pdus.extend(frame_pdus(2, avc420(2)));
-        pdus.push(GfxPdu::WireToSurface1(wire_pdu(
-            Codec1Type::Avc444,
-            vec![0; 16],
-        )));
+        pdus.push(GfxPdu::WireToSurface1(avc444.clone()));
         pdus.push(GfxPdu::WireToSurface1(avc420(3)));
+        pdus.push(GfxPdu::WireToSurface1(avc444v2.clone()));
         let message = ServerStream::message(&pdus);
         let mut spans = Vec::new();
         let mut start = 0;
@@ -646,7 +949,12 @@ mod tests {
             .collect();
         assert_eq!(
             found,
-            [(spans[4].clone(), avc420(2)), (spans[7].clone(), avc420(3))]
+            [
+                (spans[4].clone(), avc420(2)),
+                (spans[6].clone(), avc444),
+                (spans[7].clone(), avc420(3)),
+                (spans[8].clone(), avc444v2),
+            ]
         );
         let empty = super::walk(&[]).unwrap();
         assert_eq!((empty.end, empty.updates.len()), (0, 0));

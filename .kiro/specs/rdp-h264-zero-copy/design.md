@@ -43,7 +43,7 @@
 - Not allowed: a second H.264 decoder compiled in or bundled; protocol parsing that upstream's types do not do; `unsafe` outside `renderer/import/` and the platform decoder modules.
 
 ### Revalidation Triggers
-- A version change of any `ironrdp-*` crate (the tap relies on `composite_graphics_pipeline`, ZGFX wrapping and the PDU types).
+- A version change of any `ironrdp-*` crate (the tap relies on `composite_graphics_pipeline`, ZGFX wrapping and the PDU types). To re-check by hand on each change, because the compiler does not: the variants of `GfxPdu` (non-exhaustive upstream) against `held.rs`; that the tap's handler wrapper passes on every handler callback (22 in 0.5.0); that upstream calls `decoder.reset()` exactly where it clears its AVC444 frames; the private logic of `ActiveStage` that the session's drain copies.
 - A wgpu upgrade (import functions, plane views).
 - A change of `SharedFrame`'s update contract or of how the render thread chooses the session to present.
 - A new reader of the session's CPU picture (it must pay back the held region first).

@@ -36,7 +36,7 @@ Review record: the independent task-graph review ran twice. The first pass gave 
   - Done when `measurements.md` holds the table for today's path per platform, with resolution, host and build named, and the maintainer has read it before group 3 starts.
   - _Requirements: 9.1_
 
-- [ ] 2. The tap, without a visible change
+- [x] 2. The tap, without a visible change
 - [x] 2.1 (P) The picture contract and decoders that yield pictures
   - The shared contract: a picture with its planes variant, the picture operation (picture, view, origin in the output, rectangles), the views (AVC420, AVC444 main, AVC444 auxiliary with its layout), and the newtypes for surface rectangles, output points and picture sizes. The decoder seam: one picture per access unit, a name, the output kind. An adapter turns any upstream decoder (Cisco, VA-API with read-back) into one.
   - Done when a test feeds the same access units to an upstream decoder and to its adapter and the planes convert to identical RGBA, and the newtypes do not convert into each other implicitly.
@@ -59,7 +59,7 @@ Review record: the independent task-graph review ran twice. The first pass gave 
   - Done when the differential test gives byte-equal images for AVC420 streams (fake decoders and the spike's recorded streams) through the upstream client alone and through the tap, and the status overlay still names AVC420.
   - _Boundary: GfxTap_
   - _Requirements: 1.1, 1.4, 6.2_
-- [ ] 2.5 AVC444 handled by the tap, converted on the CPU
+- [x] 2.5 AVC444 handled by the tap, converted on the CPU
   - AVC444 and AVC444v2: both views through upstream's 4:4:4 frame per surface (luma-only, chroma-only and combined frames), rectangles written as uncompressed updates; the observed codec is reported as AVC444.
   - Done when the differential test gives byte-equal images for AVC444 and AVC444v2 streams through the upstream client alone and through the tap.
   - _Boundary: GfxTap_
@@ -271,3 +271,8 @@ Review record: the independent task-graph review ran twice. The first pass gave 
 - Classification rules worth knowing: an H.264 update passed to upstream may write anywhere on the surface (upstream clips region rectangles to the surface, not to the destination), so it pays the whole surface back first; so do progressive updates, a paste from a cache slot of unknown size, and any PDU this module does not know. RemoteFX and alpha stay within the destination. Every mapping command reads the whole surface.
 - Upstream's `GfxPdu` is `#[non_exhaustive]`: a new variant compiles and lands in the "pay everything back" arm. Check the enum by hand on every `ironrdp-egfx` version change.
 - For 3.7: compare `GraphicsPipelineClient::dropped_updates()` before and after forwarding a command classed as a write; if it grew, upstream wrote nothing, so pay that surface back after forwarding instead of trusting the subtraction. Do not call `apply` while upstream is in a protocol reset, and call `reset_protocol()` when it starts one. Memory refusals in upstream's compositor (256 MiB shared by surfaces and cache) cannot be seen through its public API: a known limit.
+- 2.5 (6 December 2026): the tap owns the decoder for every H.264 host whose decoder yields planes (the AVC420-only gate is gone; `PictureReason::NotBuiltFor` and `TapRefusal` named in the 2.4 note no longer exist, `PictureChoice::for_rgba_only_decoder` replaces `without_tap`). AVC444 and AVC444v2: views decoded in upstream's order, combined in upstream's `Yuv444Frame` per surface (`tap/avc444.rs`), rectangles written as uncompressed updates in payloads of at most 1 MiB or one larger piece. A surface's 4:4:4 picture is dropped where upstream drops its own: the handler wrapper (`WatchingHandler`) sees create and delete, the stand-in decoder's `reset()` sees graphics and protocol resets.
+- Where the tap's CPU mode is not upstream alone, all outside conforming input: (a) the tap keeps its own 256 MiB budget for 4:4:4 pictures, since upstream does not show how full its compositor is; when other surfaces or the cache fill upstream's budget, upstream drops an AVC444 update the tap still paints, and for a surface whose canvas upstream refused the handler calls, drop count and frame count differ while the image does not; (b) with hostile input the process can hold close to 256 MiB of pictures (about 240 MiB with many tiny surfaces) beyond upstream's 256 MiB; (c) a CreateSurface with an edge above 16384 over an existing surface id leaves upstream painting into the old canvas while the tap drops the update.
+- Cost of the CPU mode against upstream alone, release build, fake decoder, this machine: AVC444 whole full-HD surface +18.4 ms, a 400x40 line +3.1 ms; AVC420 whole surface +14.6 ms.
+- For 3.7, small repairs in `tap.rs` from the 2.5 review: shrink `Upstream.pixels` after a flush as `pictures` is shrunk (it keeps the largest rectangle ever written), and correct the `FLUSH_AT` comment (one large rectangle exists several times at once on the way to upstream); clear `pictures` on any error in `Upstream::write`; make `avc444::Releases` an enum (`Every` or `Surfaces(..)`) instead of a flag beside a set.
+- The recorded-stream test covers AVC420 only: an AVC444 recording needs paired main and auxiliary streams.

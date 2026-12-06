@@ -11,7 +11,7 @@
 //!
 //! One part is normalized: the codec of a bitmap callback is recorded as the
 //! handler reports it, through [`UpdateCodec`], as 1-1's handler does. The tap
-//! writes the AVC420 pictures it decodes into the upstream surfaces as
+//! writes the H.264 pictures it decodes into the upstream surfaces as
 //! uncompressed updates, which upstream tags `Uncompressed`; the surface,
 //! the rectangle, the pixels and the order of those callbacks are compared as
 //! they come.
@@ -146,9 +146,8 @@ pub(crate) enum DecoderCall {
 enum Advertised {
     /// Upstream's default sets.
     UpstreamDefault,
-    /// The sets 1-1 advertises with AVC420 in force, the only codec with
-    /// which the tap owns a decoder (task 2.4).
-    Avc420,
+    /// The sets 1-1 advertises for a host set to this value.
+    Policy(GraphicsChoice),
 }
 
 /// A handler that logs every callback, the bitmaps' codecs as
@@ -167,7 +166,7 @@ impl GraphicsPipelineHandler for RecordingHandler {
                 impl GraphicsPipelineHandler for Default {}
                 Default.capabilities()
             }
-            Advertised::Avc420 => CodecPolicy::new(GraphicsChoice::Avc420).egfx_caps(),
+            Advertised::Policy(choice) => CodecPolicy::new(choice).egfx_caps(),
         }
     }
 
@@ -295,24 +294,14 @@ pub(crate) enum Readiness {
     NotReady,
 }
 
-/// What a fake decoder returns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Output {
-    /// YUV 4:2:0 planes (`decode_yuv420`), as Cisco's decoder: the tap can
-    /// own it.
-    Planes,
-    /// RGBA only: upstream drops the AVC444 sets for it.
-    Rgba,
-}
-
-/// A fake H.264 decoder.
+/// A fake H.264 decoder that returns YUV 4:2:0 planes (`decode_yuv420`), as
+/// Cisco's decoder does: the only kind the tap owns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Fake {
     /// The size of every picture, which may differ from any surface's.
     pub(crate) width: u16,
     pub(crate) height: u16,
     pub(crate) readiness: Readiness,
-    pub(crate) output: Output,
 }
 
 impl Fake {
@@ -322,7 +311,6 @@ impl Fake {
             width,
             height,
             readiness: Readiness::Ready,
-            output: Output::Planes,
         }
     }
 }
@@ -377,9 +365,6 @@ impl H264Decoder for RecordingDecoder {
 
     fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
         self.calls.push(DecoderCall::DecodeYuv420(data.to_vec()));
-        if self.fake.output == Output::Rgba {
-            return Err(DecoderError::msg("RGBA only"));
-        }
         let seed = self
             .next(data)
             .ok_or_else(|| DecoderError::msg("fake decoder failure"))?;
@@ -403,7 +388,7 @@ impl H264Decoder for RecordingDecoder {
     }
 
     fn supports_yuv420(&self) -> bool {
-        self.fake.output == Output::Planes
+        true
     }
 
     fn wait_until_ready(&mut self) -> bool {
@@ -421,14 +406,8 @@ impl H264Decoder for RecordingDecoder {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Decoder {
     None,
-    /// The same fake on both sides; it must return planes.
+    /// The same fake on both sides.
     Same(Fake),
-    /// Different fakes: upstream alone's, the tap's (which must return
-    /// planes).
-    Each {
-        direct: Fake,
-        tap: Fake,
-    },
 }
 
 /// Why a step was rejected: the error kind and the cause upstream gave.
@@ -578,25 +557,46 @@ impl Differential {
     /// both handlers advertise 1-1's AVC420 sets, otherwise upstream's
     /// default sets.
     pub(crate) fn new(decoder: Decoder) -> Self {
+        let advertised = match decoder {
+            Decoder::None => Advertised::UpstreamDefault,
+            Decoder::Same(_) => Advertised::Policy(GraphicsChoice::Avc420),
+        };
+        Self::observing(decoder, advertised)
+    }
+
+    /// As [`Differential::new`], with both handlers advertising 1-1's sets
+    /// for a host set to `choice`.
+    pub(crate) fn advertising(decoder: Decoder, choice: GraphicsChoice) -> Self {
+        Self::observing(decoder, Advertised::Policy(choice))
+    }
+
+    fn observing(decoder: Decoder, advertised: Advertised) -> Self {
         let (direct_observed, tap_observed) = (Observed::new(), Observed::new());
-        let (direct, tap) = match decoder {
-            Decoder::None => (None, None),
-            Decoder::Same(fake) => (Some(fake), Some(fake)),
-            Decoder::Each { direct, tap } => (Some(direct), Some(tap)),
+        let fake = match decoder {
+            Decoder::None => None,
+            Decoder::Same(fake) => Some(fake),
         };
         let direct =
-            direct.map(|fake| -> Box<dyn H264Decoder> { Box::new(direct_observed.decoder(fake)) });
-        let tap = tap.map(|fake| picture_decoder(Box::new(tap_observed.decoder(fake))));
-        Self::with_observed(direct_observed, direct, tap_observed, tap)
+            fake.map(|fake| -> Box<dyn H264Decoder> { Box::new(direct_observed.decoder(fake)) });
+        let tap = fake.map(|fake| picture_decoder(Box::new(tap_observed.decoder(fake))));
+        Self::with_observed(direct_observed, direct, tap_observed, tap, advertised)
     }
 
     /// Upstream alone owns `direct`, the tap `tap`, both unobserved (their
-    /// calls are not logged); the handlers advertise 1-1's AVC420 sets.
+    /// calls are not logged); the handlers advertise 1-1's sets for a host
+    /// set to `choice`.
     pub(crate) fn with_decoders(
         direct: Box<dyn H264Decoder>,
         tap: Box<dyn PictureDecoder>,
+        choice: GraphicsChoice,
     ) -> Self {
-        Self::with_observed(Observed::new(), Some(direct), Observed::new(), Some(tap))
+        Self::with_observed(
+            Observed::new(),
+            Some(direct),
+            Observed::new(),
+            Some(tap),
+            Advertised::Policy(choice),
+        )
     }
 
     fn with_observed(
@@ -604,11 +604,8 @@ impl Differential {
         direct: Option<Box<dyn H264Decoder>>,
         tap_observed: Observed,
         tap: Option<Box<dyn PictureDecoder>>,
+        advertised: Advertised,
     ) -> Self {
-        let advertised = match (&direct, &tap) {
-            (None, None) => Advertised::UpstreamDefault,
-            _ => Advertised::Avc420,
-        };
         let direct_handler = direct_observed.handler(UpdateCodec::default(), advertised);
         let tap = GfxTap::new(|codec| tap_observed.handler(codec, advertised), tap);
         Self {
@@ -659,6 +656,12 @@ impl Differential {
         &mut self,
     ) -> (&mut GraphicsPipelineClient, &mut GraphicsPipelineClient) {
         (&mut self.direct, self.tap.pipeline_mut())
+    }
+
+    /// The sizes of the payloads of pictures the tap handed to its upstream
+    /// client since the last call, in order.
+    pub(crate) fn picture_payloads(&mut self) -> Vec<usize> {
+        self.tap.take_picture_payloads()
     }
 
     fn step(

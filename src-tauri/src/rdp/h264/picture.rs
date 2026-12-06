@@ -374,9 +374,6 @@ pub enum PictureReason {
     /// This path was chosen, but 1-1 cannot take it yet: the pictures are
     /// converted on the CPU.
     NotBuilt(PicturePath),
-    /// This path was chosen, but 1-1 cannot take it for this codec yet: the
-    /// upstream client converts its pictures on the CPU.
-    NotBuiltFor(PicturePath, H264Codec),
     /// The decoder returns RGBA, from which no path but today's can start.
     RgbaOnly,
 }
@@ -389,20 +386,9 @@ impl fmt::Display for PictureReason {
             Self::NoDecoderSurfaces => f.write_str("the decoder hands over planes in main memory"),
             Self::PlatformDefault(codec) => write!(f, "the default for {codec} on this platform"),
             Self::NotBuilt(chosen) => write!(f, "{chosen} is not built yet"),
-            Self::NotBuiltFor(chosen, codec) => write!(f, "{chosen} is not built yet for {codec}"),
             Self::RgbaOnly => f.write_str("the decoder returns RGBA only"),
         }
     }
-}
-
-/// Why the graphics tap does not take a connection's pictures although its
-/// path asks for the tap (task 2.4): the upstream client keeps the decoder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TapRefusal {
-    /// The tap does not decode this codec yet.
-    Codec(H264Codec),
-    /// The decoder returns RGBA only.
-    RgbaOnly,
 }
 
 /// The path chosen for a connection and why.
@@ -427,19 +413,16 @@ impl PictureChoice {
         }
     }
 
-    /// The path the pictures take in effect when the tap does not take them
-    /// for `refusal`: conversion on the CPU by the upstream client, saying
-    /// why, unless conversion on the CPU was chosen anyway.
-    pub fn without_tap(self, refusal: TapRefusal) -> Self {
-        let chosen = match self.path {
-            PicturePath::CpuConversion => return self,
-            chosen @ (PicturePath::GpuConversion | PicturePath::NoCopy) => chosen,
-        };
-        Self {
-            path: PicturePath::CpuConversion,
-            reason: match refusal {
-                TapRefusal::Codec(codec) => PictureReason::NotBuiltFor(chosen, codec),
-                TapRefusal::RgbaOnly => PictureReason::RgbaOnly,
+    /// The path the pictures take in effect when the decoder returns RGBA
+    /// only, which the graphics tap cannot take (task 2.4): conversion on the
+    /// CPU by the upstream client, saying why, unless conversion on the CPU
+    /// was chosen anyway.
+    pub fn for_rgba_only_decoder(self) -> Self {
+        match self.path {
+            PicturePath::CpuConversion => self,
+            PicturePath::GpuConversion | PicturePath::NoCopy => Self {
+                path: PicturePath::CpuConversion,
+                reason: PictureReason::RgbaOnly,
             },
         }
     }
@@ -800,39 +783,23 @@ mod tests {
         );
     }
 
-    // Task 2.4: when the tap does not take the pictures, the upstream client
-    // converts them on the CPU and the reason says why; a choice of today's
-    // path keeps its own reason.
+    // Tasks 2.4 and 2.5: with a decoder that returns RGBA only the tap does
+    // not take the pictures; the upstream client converts them on the CPU
+    // and the reason says why. A choice of today's path keeps its own
+    // reason.
     #[test]
-    fn without_the_tap_the_reason_says_why_the_cpu_converts() {
-        let avc444 = TapRefusal::Codec(H264Codec::Avc444);
-        for refusal in [avc444, TapRefusal::RgbaOnly] {
-            let today = choice(PicturePath::CpuConversion, PictureReason::Canvas);
-            assert_eq!(today.without_tap(refusal), today);
-        }
+    fn with_an_rgba_only_decoder_the_reason_says_why_the_cpu_converts() {
+        let today = choice(PicturePath::CpuConversion, PictureReason::Canvas);
+        assert_eq!(today.for_rgba_only_decoder(), today);
         for chosen in [PicturePath::GpuConversion, PicturePath::NoCopy] {
-            let asked = choice(chosen, PictureReason::Requested);
             assert_eq!(
-                asked.without_tap(avc444),
-                choice(
-                    PicturePath::CpuConversion,
-                    PictureReason::NotBuiltFor(chosen, H264Codec::Avc444)
-                )
-            );
-            assert_eq!(
-                asked.without_tap(TapRefusal::RgbaOnly),
+                choice(chosen, PictureReason::Requested).for_rgba_only_decoder(),
                 choice(PicturePath::CpuConversion, PictureReason::RgbaOnly)
             );
         }
         assert_eq!(
-            choice(PicturePath::NoCopy, PictureReason::Requested)
-                .without_tap(avc444)
-                .to_string(),
-            "conversion on the CPU (no copy is not built yet for AVC444)"
-        );
-        assert_eq!(
             choice(PicturePath::GpuConversion, PictureReason::Requested)
-                .without_tap(TapRefusal::RgbaOnly)
+                .for_rgba_only_decoder()
                 .to_string(),
             "conversion on the CPU (the decoder returns RGBA only)"
         );
