@@ -407,17 +407,36 @@ pub fn choose_picture_path(facts: &PictureFacts) -> PictureChoice;
 ##### Service Interface
 ```rust
 impl GfxTap {
-    // As built in task 2.4: the tap builds the upstream client itself, because the
-    // stand-in decoder must be wired in at that point. The sink arrives with task 3.7.
-    pub fn new(handler: impl FnOnce(UpdateCodec) -> Box<dyn GraphicsPipelineHandler>, decoder: Box<dyn PictureDecoder>) -> Self;
+    // As built in tasks 2.4 and 3.7: the tap builds the upstream client itself, because
+    // the stand-in decoder must be wired in at that point. Without a sink every update
+    // takes the CPU mode.
+    pub fn new(
+        handler: impl FnOnce(UpdateCodec) -> Box<dyn GraphicsPipelineHandler>,
+        decoder: Option<Box<dyn PictureDecoder>>,
+        sink: Option<PictureSink>,
+    ) -> Self;
     /// The upstream client, for `composite_graphics_pipeline`.
     pub fn pipeline_mut(&mut self) -> &mut GraphicsPipelineClient;
+    /// The pictures and the held region of the graphics frames that ended since the
+    /// last call, for the session's one write section per graphics frame.
+    pub fn take_pictures(&mut self) -> Option<StorePictures>;
+    /// The store refused that push: the tap leaves the GPU.
+    pub fn pictures_refused(&mut self, refused: QueueFull) -> PduResult<()>;
     /// Pays back every held pixel; afterwards every update takes the CPU mode.
-    pub fn leave_gpu(&mut self, why: PictureReason) -> Result<(), ReadBackError>;
+    /// Fails only when the pay-back cannot be written into upstream; pixels that
+    /// could not be read back are reported by `take_unpaid`.
+    pub fn leave_gpu(&mut self, why: GpuExit) -> PduResult<()>;
+    /// Held pixels that never reached upstream's image, with the reason (task 3.8
+    /// asks the host to send them again).
+    pub fn take_unpaid(&mut self) -> Vec<Unpaid>;
 }
 enum Disposition { Gpu, Cpu }
 ```
-- `PictureSink` is the session's `SharedFrame` plus the summary counters.
+- `PictureSink` is a weak reference to the session's `SharedFrame` plus the summary counters. A store that is gone makes the tap leave the GPU.
+- As built in task 3.7, an AVC420 update takes the GPU only if all of these hold; otherwise it takes the CPU mode, which is exact: `HeldRegions` finds the surface eligible; the output size is known and equals the store's; no other surface overlaps it on the output; the planes pass upstream's checks with upstream's colour matrix; the picture starts at the surface's corner; the rectangles lie inside the output; the store has room for every picture of the graphics frame so far; the update has at most `MAX_UPDATE_RECTS` (64) region rectangles; holding it keeps the surface within `MAX_HELD_RECTS` (256) and the output within `MAX_OUTPUT_HELD_RECTS` (512) rectangles. Regions over a cap are paid back. The caps bound the cost of hostile rectangle counts on the session thread and the render thread; they are provisional until task 3.9.
+- Hand-over is once per graphics frame (EndFrame), when upstream's compositor commits its output. A pay-back needed before that for a picture that has not reached the store converts that picture on the CPU (newest first) and removes it from the push; a picture already in the store is read back, waiting at most `READ_BACK_WAIT` (250 ms). After a read-back that timed out or failed on the GPU the store is not asked again.
+- A surface that is deleted, re-created or moved to a window keeps its last pixels in upstream's image; its held pixels exist only in the store (orphans). They stay held until an update covers them, and are reported by `take_unpaid` when the tap leaves the GPU or when they pass their cap. A window mapping that upstream refuses leaves the surface on the output.
+- A connection with AVC444 in force gets no sink until task 4.2. On an AVC420 connection an AVC444 update takes the CPU mode and counts as a writer. A graphics frame counts under "conversion on the GPU" only if every H.264 update of it took the GPU.
 - Postcondition of every `process` call: for each surface, the upstream surface holds the true pixels outside the held region.
 - Invariant: updates are decoded in arrival order by one decoder, whatever their disposition.
 

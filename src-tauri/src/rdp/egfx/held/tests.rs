@@ -933,3 +933,117 @@ fn after_leaving_the_gpu_nothing_is_eligible() {
         Eligibility::Ineligible(Ineligible::LeftGpu)
     );
 }
+
+fn out(left: u32, top: u32, right: u32, bottom: u32) -> OutputRect {
+    OutputRect::new(left, top, right, bottom).expect("a valid rectangle")
+}
+
+fn scaled(surface_id: u16, x: u32, y: u32, width: u32, height: u32) -> GfxPdu {
+    GfxPdu::MapSurfaceToScaledOutput(MapSurfaceToScaledOutputPdu {
+        surface_id,
+        output_origin_x: x,
+        output_origin_y: y,
+        target_width: width,
+        target_height: height,
+    })
+}
+
+// Task 3.7: a surface's output area is its rectangle at its origin, or the
+// rectangle it is scaled into; one not on the output has none.
+#[test]
+fn a_surface_on_the_output_has_an_output_area() {
+    let mut held = session();
+    assert_eq!(held.output_area(ONE), Some(out(100, 200, 164, 248)));
+    assert_eq!(held.output_area(TWO), None, "not mapped");
+    assert_eq!(held.output_area(UNKNOWN), None);
+    held.apply(&scaled(2, 10, 20, 50, 60));
+    assert_eq!(held.output_area(TWO), Some(out(10, 20, 60, 80)));
+    held.apply(&GfxPdu::MapSurfaceToWindow(MapSurfaceToWindowPdu {
+        surface_id: 2,
+        window_id: 5,
+        mapped_width: 32,
+        mapped_height: 32,
+    }));
+    assert_eq!(held.output_area(TWO), None, "in a window");
+}
+
+// Task 3.7: surfaces whose output areas share a pixel share the output;
+// touching edges and surfaces off the output do not.
+#[test]
+fn surfaces_whose_output_areas_overlap_share_the_output() {
+    let mut held = session();
+    assert!(!held.shares_output(ONE), "the other surface is not mapped");
+    held.apply(&map(2, 164, 200));
+    assert!(!held.shares_output(ONE), "edges touch");
+    assert!(!held.shares_output(TWO));
+    held.apply(&map(2, 163, 247));
+    assert!(held.shares_output(ONE));
+    assert!(held.shares_output(TWO));
+    held.apply(&scaled(2, 0, 0, 100, 200));
+    assert!(!held.shares_output(ONE), "scaled beside it");
+    held.apply(&scaled(2, 0, 0, 101, 201));
+    assert!(held.shares_output(ONE), "scaled over its corner");
+    assert!(!held.shares_output(UNKNOWN));
+}
+
+// Task 3.7: a mapping gives its surface an output area; the other surfaces
+// whose held pixels lie there are paid back first, those whose held pixels
+// lie elsewhere are not, and the mapped surface itself is a reader of its
+// own (`pay_back_first`).
+#[test]
+fn a_mapping_over_held_pixels_of_another_surface_names_that_surface() {
+    let mut held = session();
+    held.apply(&map(2, 0, 0));
+    held.hold(ONE, &[srect(10, 10, 20, 20)]);
+    held.hold(TWO, &[srect(0, 0, 4, 4)]);
+    // Surface 1's held pixels are at (110, 210)..(120, 220).
+    let over = map(2, 100, 200);
+    assert_eq!(
+        held.mapped_area(&over),
+        Some((TWO, out(100, 200, 132, 232)))
+    );
+    assert_eq!(held.covered_by_mapping(&over), vec![ONE]);
+    assert_eq!(held.covered_by_mapping(&map(2, 120, 220)), Vec::new());
+    assert_eq!(held.covered_by_mapping(&map(2, 89, 179)), vec![ONE]);
+    assert_eq!(held.covered_by_mapping(&map(2, 88, 178)), Vec::new());
+    assert_eq!(
+        held.covered_by_mapping(&scaled(2, 115, 215, 1, 1)),
+        vec![ONE]
+    );
+    assert_eq!(
+        held.mapped_area(&scaled(2, 115, 215, 1, 1)),
+        Some((TWO, out(115, 215, 116, 216)))
+    );
+    // Surface 1 moved over surface 2's held pixels; the mapped surface's own
+    // held pixels never count; an unknown surface, other commands.
+    assert_eq!(held.covered_by_mapping(&map(1, 0, 0)), vec![TWO]);
+    assert_eq!(held.covered_by_mapping(&map(1, 105, 205)), Vec::new());
+    assert_eq!(held.covered_by_mapping(&map(9, 100, 200)), Vec::new());
+    assert_eq!(held.mapped_area(&map(9, 100, 200)), None);
+    assert_eq!(held.covered_by_mapping(&reset()), Vec::new());
+    assert_eq!(held.mapped_area(&delete(1)), None);
+}
+
+// Task 3.7: the held pixels of the output are those of surfaces mapped
+// unscaled, at their origins.
+#[test]
+fn the_placed_held_regions_are_those_of_surfaces_on_the_output() {
+    let mut held = session();
+    held.hold(ONE, &[srect(0, 0, 4, 4)]);
+    held.hold(TWO, &[srect(0, 0, 4, 4)]);
+    let placed: Vec<_> = held
+        .placed()
+        .map(|(surface, origin, region)| (surface, origin, pixels(region.rects())))
+        .collect();
+    assert_eq!(
+        placed,
+        vec![(ONE, ORIGIN, pixels(&[srect(0, 0, 4, 4)]))],
+        "surface 2 is not mapped"
+    );
+    assert_eq!(
+        placed_rect(ORIGIN, srect(1, 2, 3, 4)),
+        Some(out(101, 202, 103, 204))
+    );
+    assert!(meets(out(0, 0, 2, 2), out(1, 1, 3, 3)));
+    assert!(!meets(out(0, 0, 2, 2), out(2, 0, 3, 3)));
+}

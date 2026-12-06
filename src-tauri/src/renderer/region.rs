@@ -28,10 +28,6 @@ pub struct Region {
     rects: Vec<SurfaceRect>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the layer tracks which pixels the GPU holds")
-)]
 impl Region {
     /// Whether the region covers no pixel.
     pub fn is_empty(&self) -> bool {
@@ -117,13 +113,6 @@ pub struct OutputRegion {
     pixels: Region,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the tap and the render thread use it (tasks 3.4, 3.7)"
-    )
-)]
 impl OutputRegion {
     /// The pixels of every surface's region within `frame`, the surface's
     /// pixel (x, y) being the output's pixel `origin` + (x, y). Surfaces may
@@ -191,6 +180,39 @@ impl OutputRegion {
         ];
         pieces.extend(beyond.into_iter().flatten().filter(|p| !p.is_empty()));
         pieces
+    }
+
+    /// Adds the pixels of `other` (spec rdp-h264-zero-copy, task 3.7: the
+    /// graphics tap joins the pixels of surfaces that are gone to the held
+    /// region it hands the store).
+    pub fn add(&mut self, other: &OutputRegion) {
+        for &rect in other.pixels.rects() {
+            self.pixels.add(rect);
+        }
+    }
+
+    /// Removes the pixels of `rect`; a part beyond the held range was never
+    /// held.
+    pub fn subtract(&mut self, rect: OutputRect) {
+        if let Some(within) = in_range(
+            rect.left(),
+            rect.top(),
+            rect.right().min(OUTPUT_RANGE_END),
+            rect.bottom().min(OUTPUT_RANGE_END),
+        ) {
+            self.pixels.subtract(within);
+        }
+    }
+
+    /// Whether any pixel of `rect` is in the region.
+    pub fn intersects(&self, rect: OutputRect) -> bool {
+        in_range(
+            rect.left(),
+            rect.top(),
+            rect.right().min(OUTPUT_RANGE_END),
+            rect.bottom().min(OUTPUT_RANGE_END),
+        )
+        .is_some_and(|within| self.pixels.intersects(within))
     }
 }
 
@@ -535,6 +557,52 @@ mod tests {
         // Wholly past the range: the rectangle itself.
         let far = out(70_000, 0, 70_010, 5);
         assert_eq!(held.outside(far), vec![far]);
+    }
+
+    // Task 3.7: the tap joins regions, takes rectangles out of them and asks
+    // whether a rectangle meets them; past the range nothing is held, so
+    // nothing there meets or is taken.
+    #[test]
+    fn regions_join_lose_rectangles_and_answer_whether_a_rectangle_meets_them() {
+        let a = OutputRegion::from_surfaces(frame(), [(at(0, 0), &region_of(&[rect(0, 0, 4, 4)]))]);
+        let b = OutputRegion::from_surfaces(frame(), [(at(2, 2), &region_of(&[rect(0, 0, 4, 4)]))]);
+        let mut joined = a.clone();
+        joined.add(&b);
+        assert_eq!(held_area(&joined), 16 + 16 - 4);
+        assert!(joined.intersects(out(5, 5, 6, 6)));
+        assert!(!joined.intersects(out(6, 0, 9, 2)));
+        assert!(
+            !joined.intersects(out(3, 3, 3, 9)),
+            "an empty rectangle meets nothing"
+        );
+
+        // Of the 16 pixels of the square, 14 were held: (4, 1) and (1, 4)
+        // were in neither.
+        joined.subtract(out(1, 1, 5, 5));
+        assert_eq!(held_area(&joined), 28 - 14);
+        assert!(!joined.intersects(out(1, 1, 5, 5)));
+        assert!(joined.intersects(out(0, 0, 1, 1)));
+        assert!(joined.intersects(out(5, 5, 6, 6)));
+        joined.subtract(out(0, 0, 0, 9));
+        assert_eq!(held_area(&joined), 14, "an empty rectangle takes nothing");
+
+        let edge = OutputRegion::from_surfaces(
+            out(0, 0, 100_000, 100_000),
+            [(at(65_530, 0), &region_of(&[rect(0, 0, 10, 10)]))],
+        );
+        assert!(!edge.intersects(out(65_535, 0, 70_000, 10)));
+        assert!(edge.intersects(out(65_534, 0, 70_000, 10)));
+        let mut trimmed = edge.clone();
+        trimmed.subtract(out(65_532, 0, 70_000, 100_000));
+        assert!(!trimmed.intersects(out(65_532, 0, 70_000, 10)));
+        assert!(trimmed.intersects(out(65_530, 0, 65_532, 10)));
+        let mut untouched = edge;
+        untouched.subtract(out(70_000, 0, 70_010, 5));
+        assert!(untouched.intersects(out(65_530, 0, 65_535, 10)));
+
+        let mut empty = OutputRegion::default();
+        empty.add(&OutputRegion::default());
+        assert!(empty.is_empty());
     }
 
     impl Rng {

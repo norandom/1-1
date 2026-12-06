@@ -22,10 +22,6 @@ pub enum Picture {
     Planes(YuvFrame),
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the graphics tap hands pictures to the layer")
-)]
 impl Picture {
     /// The picture's size in pixels, which can exceed the rectangles it is
     /// drawn into (decoders work in whole 16x16 macroblocks).
@@ -41,18 +37,22 @@ impl Picture {
 
 /// What an H.264 picture is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the graphics tap names each picture's view")
-)]
 pub enum View {
     /// The one picture of an AVC420 update.
     Avc420,
     /// The main view of an AVC444 update: luma and subsampled chroma.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the tap sends AVC444 views with task 4.2")
+    )]
     Avc444Main,
     /// The auxiliary view of an AVC444 update: the chroma the main view
     /// leaves out. Upstream's layout, so the GPU pass mirrors upstream's
     /// `Yuv444Frame::apply_auxiliary_view` without a mapping.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the tap sends AVC444 views with task 4.2")
+    )]
     Avc444Auxiliary(Avc444Layout),
 }
 

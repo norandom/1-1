@@ -20,20 +20,12 @@ pub use read_back::{ReadBackError, RectPixels};
 /// or a stalled renderer takes nothing, and each picture holds megabytes of
 /// planes or a decoder surface. The writer asks
 /// ([`SharedFrame::has_room_for`]) before it chooses the GPU for an update.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tap queues pictures (task 3.7)")
-)]
 pub const MAX_QUEUED_PICTURES: usize = 16;
 
 /// And at most about this many bytes of them, estimated as 4:2:0 planes of
 /// each picture's size. An empty queue takes one push of any byte size
 /// (within [`MAX_QUEUED_PICTURES`]), so a session with very large pictures
 /// can still use the GPU.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tap queues pictures (task 3.7)")
-)]
 pub const MAX_QUEUED_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Times to the presented picture kept per connection: the latest this
@@ -105,10 +97,6 @@ pub(super) struct Update {
 /// otherwise the render thread keeps those pixels held and never uploads
 /// them.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tap queues pictures (task 3.7)")
-)]
 pub struct QueueFull {
     pub ops: Vec<PictureOp>,
     pub held: OutputRegion,
@@ -460,10 +448,6 @@ impl SharedFrame {
     /// Ask before [`Self::begin_write`], never while a [`WriteGuard`] is
     /// alive: both take the same mutex, so asking under a guard deadlocks.
     /// Ask with every picture the graphics frame will push, not per update.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the tap queues pictures (task 3.7)")
-    )]
     pub fn has_room_for(&self, ops: &[PictureOp]) -> bool {
         fits(&self.inner.lock().unwrap().pictures, ops)
     }
@@ -533,7 +517,6 @@ impl SharedFrame {
         copy_region(&inner, region, true)
     }
 
-    #[allow(dead_code)]
     pub fn dimensions(&self) -> (u32, u32) {
         let inner = self.inner.lock().unwrap();
         (inner.width, inner.height)
@@ -547,10 +530,6 @@ impl SharedFrame {
 
 /// Whether a queue holding `queued` takes `more` as well
 /// ([`MAX_QUEUED_PICTURES`], [`MAX_QUEUED_BYTES`]).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tap queues pictures (task 3.7)")
-)]
 fn fits(queued: &[PictureOp], more: &[PictureOp]) -> bool {
     if more.is_empty() {
         return true;
@@ -561,10 +540,6 @@ fn fits(queued: &[PictureOp], more: &[PictureOp]) -> bool {
 }
 
 /// The bytes of 4:2:0 planes of each picture's size.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tap queues pictures (task 3.7)")
-)]
 fn estimated_bytes(ops: &[PictureOp]) -> u64 {
     ops.iter().fold(0, |sum: u64, op| {
         let size = op.picture.size();

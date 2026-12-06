@@ -154,22 +154,36 @@ impl View {
 /// since the tap last looked: every surface's (on a graphics reset and on a
 /// protocol reset, where upstream resets its decoder) or some surfaces'
 /// (created again or deleted, which upstream's handler is told).
-#[derive(Debug, Default)]
-pub(super) struct Releases {
-    every: bool,
-    surfaces: BTreeSet<u16>,
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Releases {
+    /// The pictures of these surfaces.
+    Surfaces(BTreeSet<u16>),
+    /// Every picture.
+    Every,
+}
+
+impl Default for Releases {
+    fn default() -> Self {
+        Self::Surfaces(BTreeSet::new())
+    }
 }
 
 impl Releases {
     /// Upstream dropped surface `surface_id`'s picture.
     pub(super) fn surface(&mut self, surface_id: u16) {
-        self.surfaces.insert(surface_id);
+        match self {
+            Self::Surfaces(surfaces) => {
+                surfaces.insert(surface_id);
+            }
+            // Every picture is dropped already; the tap creates none
+            // before it follows this release.
+            Self::Every => {}
+        }
     }
 
     /// Upstream dropped every picture.
     pub(super) fn every(&mut self) {
-        self.every = true;
-        self.surfaces.clear();
+        *self = Self::Every;
     }
 }
 
@@ -231,13 +245,17 @@ impl Frames {
 
     /// Drops the pictures upstream dropped.
     pub(super) fn release(&mut self, releases: Releases) {
-        if releases.every {
-            self.frames.clear();
-            self.held = 0;
-        }
-        for surface_id in releases.surfaces {
-            if let Some(held) = self.frames.remove(&surface_id) {
-                self.held = self.held.saturating_sub(held.charge);
+        match releases {
+            Releases::Every => {
+                self.frames.clear();
+                self.held = 0;
+            }
+            Releases::Surfaces(surfaces) => {
+                for surface_id in surfaces {
+                    if let Some(held) = self.frames.remove(&surface_id) {
+                        self.held = self.held.saturating_sub(held.charge);
+                    }
+                }
             }
         }
     }
@@ -303,6 +321,12 @@ mod tests {
         let mut every = Releases::default();
         every.surface(3);
         every.every();
+        every.surface(5);
+        assert_eq!(
+            every,
+            Releases::Every,
+            "every picture includes a later surface's"
+        );
         frames.release(every);
         assert_eq!((frames.held, frames.frames.len()), (0, 0));
     }

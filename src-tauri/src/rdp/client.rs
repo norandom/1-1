@@ -392,6 +392,7 @@ pub async fn attempt_rdp_connection(
         Vec::new(),
         &|| Err(NotOffered::NotInstalled),
         crate::renderer::display_path::Path::Canvas,
+        None,
     )
     .await
 }
@@ -496,7 +497,10 @@ async fn finish_legacy_connection(
 /// asking `find_decoder` for an H.264 decoder when the host is set to H.264
 /// (rdp-terminal-graphics task 8). `display` is the display path the session
 /// is shown by now; the H.264 picture path is chosen for it
-/// (rdp-h264-zero-copy task 1.1).
+/// (rdp-h264-zero-copy task 1.1). `store` is the session's frame store on
+/// the native layer, which the graphics tap sends H.264 pictures to when the
+/// path is conversion on the GPU (task 3.7).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn attempt_rdp_connection_with_share(
     config: &ConnectionConfig,
     password: Option<&str>,
@@ -505,6 +509,7 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     share: Vec<crate::store::share_grants::ShareGrant>,
     find_decoder: &FindDecoder,
     display: crate::renderer::display_path::Path,
+    store: Option<std::sync::Weak<crate::renderer::shared_frame::SharedFrame>>,
 ) -> ConnectionOutcome {
     let password = password.unwrap_or_default();
 
@@ -563,7 +568,7 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     // chosen path asks for it and it can take the pictures (spec
     // rdp-h264-zero-copy, task 2.4); the path in effect says what happens.
     let graphics_channel =
-        crate::rdp::egfx::GraphicsChannel::for_connection(codecs, decoder, picture);
+        crate::rdp::egfx::GraphicsChannel::for_connection(codecs, decoder, picture, store);
     let picture_in_effect = graphics_channel.picture_in_effect();
     if let Some(picture) = picture {
         log::info!("H.264 picture path for this connection: {picture}");

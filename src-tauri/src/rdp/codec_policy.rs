@@ -740,6 +740,20 @@ impl H264Counts {
     }
 }
 
+/// The path of a graphics frame so far (`frame`) with one more H.264 update
+/// that took `update`: the one that cost the CPU more.
+fn costlier(frame: Option<PicturePath>, update: PicturePath) -> PicturePath {
+    let cost = |path| match path {
+        PicturePath::NoCopy => 0,
+        PicturePath::GpuConversion => 1,
+        PicturePath::CpuConversion => 2,
+    };
+    match frame {
+        Some(frame) if cost(frame) > cost(update) => frame,
+        _ => update,
+    }
+}
+
 impl Default for CodecErrorPolicy {
     fn default() -> Self {
         Self::new()
@@ -795,11 +809,18 @@ impl CodecErrorPolicy {
     /// chosen (requirements 5.4 and 6.1).
     pub fn with_picture(self, choice: Option<PictureChoice>) -> Self {
         if let Some(choice) = choice {
-            let mut state = self.state.lock().unwrap();
-            state.observation.picture_path = Some(choice.path);
-            state.observation.picture_path_reason = Some(choice.reason.to_string());
+            self.note_picture_path(choice);
         }
         self
+    }
+
+    /// The picture path in effect changed while the connection runs (the
+    /// graphics tap left the GPU): the details show `choice` from now on
+    /// (requirement 5.4).
+    pub fn note_picture_path(&self, choice: PictureChoice) {
+        let mut state = self.state.lock().unwrap();
+        state.observation.picture_path = Some(choice.path);
+        state.observation.picture_path_reason = Some(choice.reason.to_string());
     }
 
     /// What this connection advertises.
@@ -817,8 +838,8 @@ impl CodecErrorPolicy {
     }
 
     /// A picture was copied from the GPU back into main memory. Nothing
-    /// reads back on today's path; step 1's read-back calls this (task 3.5).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// reads back on today's path; the graphics tap counts each read-back
+    /// that gave pixels (task 3.7).
     pub fn note_read_back(&self) {
         self.state.lock().unwrap().h264.read_backs += 1;
     }
@@ -917,7 +938,39 @@ impl CodecErrorPolicy {
     /// server is violating the negotiated capabilities, and design.md L207
     /// requires a terminal actionable error rather than rendering foreign
     /// pixels (Req 9.6, requirement 4.6).
+    ///
+    /// Every bitmap that reaches the handler went through upstream's surface,
+    /// so H.264 among them was converted on the CPU: by the upstream client,
+    /// or by the graphics tap in its CPU mode. Pictures the tap sends to the
+    /// GPU are reported with [`Self::note_gpu_picture`].
     pub fn note_bitmap_delivered(&self, codec: Codec1Type) {
+        self.note_delivered(codec, PicturePath::CpuConversion);
+    }
+
+    /// The graphics tap sent an H.264 update of `codec` to the GPU (spec
+    /// rdp-h264-zero-copy, task 3.7): what the handler reports for a bitmap
+    /// upstream decoded (the codec for the details and the overlay, the
+    /// decode-success signal, the drawn rectangles `rects` of surface
+    /// `surface_id`), with its graphics frame counted under conversion on
+    /// the GPU.
+    pub fn note_gpu_picture(
+        &self,
+        codec: Codec1Type,
+        surface_id: u16,
+        rects: &[ironrdp_pdu::geometry::ExclusiveRectangle],
+    ) {
+        self.note_delivered(codec, PicturePath::GpuConversion);
+        self.note_surface_draw(surface_id, rects);
+    }
+
+    /// A bitmap of `codec` was delivered; H.264 took `path`.
+    ///
+    /// A graphics frame counts once, under the path that cost the most CPU
+    /// among its H.264 updates: a frame whose pictures all went to the GPU
+    /// counts under conversion on the GPU, one with any picture converted on
+    /// the CPU (a mixed frame included) under conversion on the CPU. Without
+    /// a picture path in force (no H.264 offered) nothing is counted.
+    fn note_delivered(&self, codec: Codec1Type, path: PicturePath) {
         self.note_graphics_channel("egfx");
         let observed = ObservedCodec::from_wire_codec1(codec);
         // Uncompressed is ambiguous: upstream uses it for decoded progressive
@@ -931,8 +984,9 @@ impl CodecErrorPolicy {
         if self.codecs.accepts(observed) {
             let mut state = self.state.lock().unwrap();
             state.delivered_bitmaps_since_sample += 1;
-            if matches!(observed, ObservedCodec::Avc(_)) {
-                state.h264_frame = state.observation.picture_path;
+            if matches!(observed, ObservedCodec::Avc(_)) && state.observation.picture_path.is_some()
+            {
+                state.h264_frame = Some(costlier(state.h264_frame, path));
             }
         } else {
             self.set_terminal(self.unsupported_codec_error(&observed));
@@ -2232,6 +2286,64 @@ mod tests {
         policy.note_read_back();
         policy.note_read_back();
         assert_eq!(policy.h264_counts().read_backs(), 2);
+    }
+
+    // Task 3.7: a frame whose H.264 pictures all went to the GPU counts under
+    // conversion on the GPU; a frame with any picture converted on the CPU,
+    // a mixed one included, under conversion on the CPU. A GPU picture is
+    // reported as a delivered AVC420 bitmap with its drawn rectangles, and
+    // the details follow a change of the path.
+    #[test]
+    fn a_graphics_frame_counts_under_the_path_its_pictures_took() {
+        use crate::rdp::h264::picture::{GpuExit, PictureChoice, PictureReason};
+        use crate::renderer::picture::PicturePath;
+        let rect = ironrdp_pdu::geometry::ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 8,
+        };
+        let policy = CodecErrorPolicy::for_codecs(CodecPolicy::new(GraphicsChoice::Avc420))
+            .with_picture(Some(PictureChoice {
+                path: PicturePath::GpuConversion,
+                reason: PictureReason::Requested,
+            }));
+        // All on the GPU.
+        policy.note_gpu_picture(Codec1Type::Avc420, 1, std::slice::from_ref(&rect));
+        policy.note_gpu_picture(Codec1Type::Avc420, 1, std::slice::from_ref(&rect));
+        policy.note_frame_complete();
+        // Mixed, in both orders.
+        policy.note_gpu_picture(Codec1Type::Avc420, 1, std::slice::from_ref(&rect));
+        policy.note_bitmap_delivered(Codec1Type::Avc420);
+        policy.note_frame_complete();
+        policy.note_bitmap_delivered(Codec1Type::Avc420);
+        policy.note_gpu_picture(Codec1Type::Avc420, 1, std::slice::from_ref(&rect));
+        policy.note_frame_complete();
+        // All on the CPU, and a frame with a GPU picture besides ClearCodec.
+        policy.note_bitmap_delivered(Codec1Type::Avc420);
+        policy.note_frame_complete();
+        policy.note_bitmap_delivered(Codec1Type::ClearCodec);
+        policy.note_gpu_picture(Codec1Type::Avc420, 1, std::slice::from_ref(&rect));
+        policy.note_frame_complete();
+
+        let counts = policy.h264_counts();
+        assert_eq!(counts.frames(PicturePath::GpuConversion), 2);
+        assert_eq!(counts.frames(PicturePath::CpuConversion), 3);
+        assert_eq!(counts.frames(PicturePath::NoCopy), 0);
+        let activity = policy.take_graphics_activity();
+        assert!(
+            activity.bitmap_delivered,
+            "a GPU picture is a decoded update"
+        );
+        assert_eq!(policy.observation().codecs, ["avc420", "clearcodec"]);
+
+        policy.note_picture_path(PictureChoice::left_gpu(GpuExit::TooManyReadBacks));
+        let observation = policy.observation();
+        assert_eq!(observation.picture_path, Some(PicturePath::CpuConversion));
+        assert_eq!(
+            observation.picture_path_reason.as_deref(),
+            Some("left the GPU: too many read-backs")
+        );
     }
 
     #[test]

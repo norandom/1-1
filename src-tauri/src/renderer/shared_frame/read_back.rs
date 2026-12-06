@@ -277,10 +277,6 @@ impl SharedFrame {
     /// [`ReadBackError::TimedOut`] after `wait`;
     /// [`ReadBackError::NoPicture`] and [`ReadBackError::Gpu`] as the render
     /// thread answers them.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the tap reads held pixels back (task 3.7)")
-    )]
     pub fn read_back(
         &self,
         region: &OutputRegion,

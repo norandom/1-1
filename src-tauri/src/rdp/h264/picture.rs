@@ -18,6 +18,7 @@ use crate::rdp::codec_policy::CodecPolicy;
 use crate::rdp::h264::connection::ReadyDecoder;
 use crate::renderer::display_path::{self, Platform};
 use crate::renderer::picture::{Picture, PicturePath};
+use crate::renderer::shared_frame::ReadBackError;
 use crate::renderer::yuv::{Chroma, YuvFrame, YuvMatrix};
 use crate::store::connections::GraphicsChoice;
 
@@ -371,11 +372,19 @@ pub enum PictureReason {
     NoDecoderSurfaces,
     /// The platform's default for this codec.
     PlatformDefault(H264Codec),
-    /// This path was chosen, but 1-1 cannot take it yet: the pictures are
-    /// converted on the CPU.
+    /// This path was chosen, but 1-1 cannot take it yet: the pictures take
+    /// the next path that is built.
     NotBuilt(PicturePath),
+    /// The pictures of this codec are not converted on the GPU yet (AVC444
+    /// until task 4.2): the tap converts them on the CPU.
+    NotBuiltFor(H264Codec),
     /// The decoder returns RGBA, from which no path but today's can start.
     RgbaOnly,
+    /// The session has no frame store on the native layer to send pictures
+    /// to.
+    NoFrameStore,
+    /// The connection left conversion on the GPU for good.
+    LeftGpu(GpuExit),
 }
 
 impl fmt::Display for PictureReason {
@@ -386,7 +395,87 @@ impl fmt::Display for PictureReason {
             Self::NoDecoderSurfaces => f.write_str("the decoder hands over planes in main memory"),
             Self::PlatformDefault(codec) => write!(f, "the default for {codec} on this platform"),
             Self::NotBuilt(chosen) => write!(f, "{chosen} is not built yet"),
+            Self::NotBuiltFor(codec) => write!(f, "{codec} is not converted on the GPU yet"),
             Self::RgbaOnly => f.write_str("the decoder returns RGBA only"),
+            Self::NoFrameStore => f.write_str("the session has no frame store on the native layer"),
+            Self::LeftGpu(exit) => write!(f, "left the GPU: {exit}"),
+        }
+    }
+}
+
+/// Whether the session has a frame store on the native layer, which the
+/// graphics tap sends pictures to (spec rdp-h264-zero-copy, task 3.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameStore {
+    Present,
+    Absent,
+}
+
+/// Why held pixels were not read back, as the details name it: the
+/// renderer's `ReadBackError` without the GPU's own text, which is logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadBackFailure {
+    /// Nothing renders the session's pictures any more.
+    NoRenderer,
+    /// The renderer holds no picture of the session.
+    NoPicture,
+    /// The renderer did not answer in time.
+    TimedOut,
+    /// The GPU failed.
+    Gpu,
+}
+
+impl From<&ReadBackError> for ReadBackFailure {
+    fn from(error: &ReadBackError) -> Self {
+        match error {
+            ReadBackError::NoRenderer => Self::NoRenderer,
+            ReadBackError::NoPicture => Self::NoPicture,
+            ReadBackError::TimedOut => Self::TimedOut,
+            ReadBackError::Gpu(_) => Self::Gpu,
+        }
+    }
+}
+
+impl fmt::Display for ReadBackFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NoRenderer => "nothing renders the session",
+            Self::NoPicture => "the renderer holds no picture of the session",
+            Self::TimedOut => "the renderer did not answer in time",
+            Self::Gpu => "the GPU failed",
+        })
+    }
+}
+
+/// Why a connection left conversion on the GPU (design "Error Handling",
+/// `GfxTap::leave_gpu`). From then on every picture is converted on the CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuExit {
+    /// More read-backs than the limit (requirement 1.4).
+    TooManyReadBacks,
+    /// Held pixels could not be read back (requirement 5.3).
+    ReadBack(ReadBackFailure),
+    /// The frame store refused pictures the tap had asked room for: a broken
+    /// contract, handled without a panic.
+    PicturesRefused,
+    /// The session's frame store is gone: the canvas shows the session.
+    FrameStoreGone,
+    /// The session moves to the canvas (task 3.8 leaves the GPU there first).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "task 3.8 leaves the GPU before the canvas")
+    )]
+    Canvas,
+}
+
+impl fmt::Display for GpuExit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManyReadBacks => f.write_str("too many read-backs"),
+            Self::ReadBack(failure) => write!(f, "a read-back failed ({failure})"),
+            Self::PicturesRefused => f.write_str("the frame store refused pictures"),
+            Self::FrameStoreGone => f.write_str("the session's frame store is gone"),
+            Self::Canvas => f.write_str("the canvas shows the session"),
         }
     }
 }
@@ -399,17 +488,46 @@ pub struct PictureChoice {
 }
 
 impl PictureChoice {
-    /// The path the pictures take while only conversion on the CPU is
-    /// built. The session's details and the summary's counts report this
-    /// path (requirement 6.1); the graphics channel is set up for the path
-    /// chosen (`egfx::GraphicsProcessor::for_picture`).
-    pub fn in_effect(self) -> Self {
-        match self.path {
-            PicturePath::CpuConversion => self,
-            chosen @ (PicturePath::GpuConversion | PicturePath::NoCopy) => Self {
-                path: PicturePath::CpuConversion,
-                reason: PictureReason::NotBuilt(chosen),
+    /// The path the pictures of a connection with `codec` in force take when
+    /// it starts, for the session's details (requirement 6.1); the graphics
+    /// channel is set up for the path chosen
+    /// (`egfx::GraphicsProcessor::for_picture`).
+    ///
+    /// Conversion on the GPU is built for AVC420 (task 3.7): the tap sends
+    /// the pictures to the session's frame store, so the path needs one.
+    /// AVC444 pictures are converted on the CPU until task 4.2, and no copy
+    /// (step 2) is not built: chosen, it falls to conversion on the GPU, the
+    /// next path of requirement 4.1. A connection that leaves the GPU later
+    /// reports [`Self::left_gpu`].
+    pub fn in_effect(self, codec: H264Codec, store: FrameStore) -> Self {
+        let cpu = |reason| Self {
+            path: PicturePath::CpuConversion,
+            reason,
+        };
+        match (self.path, codec, store) {
+            (PicturePath::CpuConversion, _, _) => self,
+            (PicturePath::GpuConversion | PicturePath::NoCopy, H264Codec::Avc444, _) => {
+                cpu(PictureReason::NotBuiltFor(H264Codec::Avc444))
+            }
+            (
+                PicturePath::GpuConversion | PicturePath::NoCopy,
+                H264Codec::Avc420,
+                FrameStore::Absent,
+            ) => cpu(PictureReason::NoFrameStore),
+            (PicturePath::GpuConversion, H264Codec::Avc420, FrameStore::Present) => self,
+            (PicturePath::NoCopy, H264Codec::Avc420, FrameStore::Present) => Self {
+                path: PicturePath::GpuConversion,
+                reason: PictureReason::NotBuilt(PicturePath::NoCopy),
             },
+        }
+    }
+
+    /// The path once a connection left conversion on the GPU for `exit`:
+    /// conversion on the CPU for the rest of the connection.
+    pub fn left_gpu(exit: GpuExit) -> Self {
+        Self {
+            path: PicturePath::CpuConversion,
+            reason: PictureReason::LeftGpu(exit),
         }
     }
 
@@ -748,10 +866,14 @@ mod tests {
         }
     }
 
-    // Requirement 6.1 (task 2.3): until a GPU path is built, every choice
-    // takes conversion on the CPU in effect, and says what was chosen.
+    // Requirement 6.1 (task 3.7): conversion on the GPU is in effect for
+    // AVC420 on a session with a frame store; AVC444 is converted on the CPU
+    // until task 4.2, a session without a store converts on the CPU, no copy
+    // falls to conversion on the GPU, and today's path stays as chosen. Each
+    // says why.
     #[test]
-    fn in_effect_the_pictures_are_converted_on_the_cpu_whatever_was_chosen() {
+    fn in_effect_avc420_with_a_frame_store_is_converted_on_the_gpu() {
+        use FrameStore::{Absent, Present};
         let reasons = [
             PictureReason::Canvas,
             PictureReason::Requested,
@@ -760,27 +882,106 @@ mod tests {
         ];
         for reason in reasons {
             let cpu = choice(PicturePath::CpuConversion, reason);
-            assert_eq!(cpu.in_effect(), cpu, "{cpu}");
-            for chosen in [PicturePath::GpuConversion, PicturePath::NoCopy] {
+            let gpu = choice(PicturePath::GpuConversion, reason);
+            let no_copy = choice(PicturePath::NoCopy, reason);
+            for codec in [H264Codec::Avc420, H264Codec::Avc444] {
+                for store in [Present, Absent] {
+                    assert_eq!(cpu.in_effect(codec, store), cpu, "{cpu}");
+                }
+            }
+            assert_eq!(gpu.in_effect(H264Codec::Avc420, Present), gpu);
+            assert_eq!(
+                no_copy.in_effect(H264Codec::Avc420, Present),
+                choice(
+                    PicturePath::GpuConversion,
+                    PictureReason::NotBuilt(PicturePath::NoCopy)
+                )
+            );
+            for chosen in [gpu, no_copy] {
                 assert_eq!(
-                    choice(chosen, reason).in_effect(),
-                    choice(PicturePath::CpuConversion, PictureReason::NotBuilt(chosen)),
-                    "{chosen} ({reason})"
+                    chosen.in_effect(H264Codec::Avc420, Absent),
+                    choice(PicturePath::CpuConversion, PictureReason::NoFrameStore),
+                    "{chosen}"
                 );
+                for store in [Present, Absent] {
+                    assert_eq!(
+                        chosen.in_effect(H264Codec::Avc444, store),
+                        choice(
+                            PicturePath::CpuConversion,
+                            PictureReason::NotBuiltFor(H264Codec::Avc444)
+                        ),
+                        "{chosen}"
+                    );
+                }
             }
         }
-        assert_eq!(
-            choice(PicturePath::GpuConversion, PictureReason::Requested)
-                .in_effect()
-                .to_string(),
-            "conversion on the CPU (conversion on the GPU is not built yet)"
-        );
-        assert_eq!(
-            choice(PicturePath::NoCopy, PictureReason::Requested)
-                .in_effect()
-                .to_string(),
-            "conversion on the CPU (no copy is not built yet)"
-        );
+        let requested = choice(PicturePath::GpuConversion, PictureReason::Requested);
+        let lines = [
+            (
+                requested.in_effect(H264Codec::Avc420, Present),
+                "conversion on the GPU (chosen with ONE_ONE_H264_PICTURE)",
+            ),
+            (
+                choice(PicturePath::NoCopy, PictureReason::Requested)
+                    .in_effect(H264Codec::Avc420, Present),
+                "conversion on the GPU (no copy is not built yet)",
+            ),
+            (
+                requested.in_effect(H264Codec::Avc444, Present),
+                "conversion on the CPU (AVC444 is not converted on the GPU yet)",
+            ),
+            (
+                requested.in_effect(H264Codec::Avc420, Absent),
+                "conversion on the CPU (the session has no frame store on the native layer)",
+            ),
+        ];
+        for (choice, line) in lines {
+            assert_eq!(choice.to_string(), line);
+        }
+    }
+
+    // Requirement 5.4: a connection that leaves the GPU converts on the CPU
+    // and the details say why.
+    #[test]
+    fn leaving_the_gpu_converts_on_the_cpu_and_says_why() {
+        let lines = [
+            (
+                GpuExit::TooManyReadBacks,
+                "conversion on the CPU (left the GPU: too many read-backs)",
+            ),
+            (
+                GpuExit::ReadBack(ReadBackFailure::TimedOut),
+                "conversion on the CPU (left the GPU: a read-back failed (the renderer did not \
+                 answer in time))",
+            ),
+            (
+                GpuExit::PicturesRefused,
+                "conversion on the CPU (left the GPU: the frame store refused pictures)",
+            ),
+            (
+                GpuExit::FrameStoreGone,
+                "conversion on the CPU (left the GPU: the session's frame store is gone)",
+            ),
+            (
+                GpuExit::Canvas,
+                "conversion on the CPU (left the GPU: the canvas shows the session)",
+            ),
+        ];
+        for (exit, line) in lines {
+            let left = PictureChoice::left_gpu(exit);
+            assert_eq!(left.path, PicturePath::CpuConversion);
+            assert_eq!(left.reason, PictureReason::LeftGpu(exit));
+            assert_eq!(left.to_string(), line);
+        }
+        let failures = [
+            (ReadBackError::NoRenderer, ReadBackFailure::NoRenderer),
+            (ReadBackError::NoPicture, ReadBackFailure::NoPicture),
+            (ReadBackError::TimedOut, ReadBackFailure::TimedOut),
+            (ReadBackError::Gpu("lost".into()), ReadBackFailure::Gpu),
+        ];
+        for (error, failure) in failures {
+            assert_eq!(ReadBackFailure::from(&error), failure);
+        }
     }
 
     // Tasks 2.4 and 2.5: with a decoder that returns RGBA only the tap does

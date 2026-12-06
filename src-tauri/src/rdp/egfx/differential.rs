@@ -607,7 +607,7 @@ impl Differential {
         advertised: Advertised,
     ) -> Self {
         let direct_handler = direct_observed.handler(UpdateCodec::default(), advertised);
-        let tap = GfxTap::new(|codec| tap_observed.handler(codec, advertised), tap);
+        let tap = GfxTap::new(|codec| tap_observed.handler(codec, advertised), tap, None);
         Self {
             direct: GraphicsPipelineClient::new(direct_handler, direct),
             direct_observed,
@@ -727,3 +727,5 @@ impl ServerStream {
         .expect("ZGFX compression")
     }
 }
+
+pub(crate) mod three_way;

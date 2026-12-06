@@ -155,18 +155,87 @@ pub(crate) type ShareSource =
 /// reconnect after the native layer fell back sees the canvas.
 pub(crate) type DisplaySource = Arc<dyn Fn() -> crate::renderer::display_path::Path + Send + Sync>;
 
+/// Writes one section of a session's frame store (spec rdp-native-renderer;
+/// rdp-h264-zero-copy, task 3.7): the damage `plan` gives, from `image` (none
+/// without a plan), with the H.264 pictures and the held region of the same
+/// graphics frames (`pictures`) and the receipt time `received`, then rings
+/// the render thread once. The render thread therefore never sees one
+/// without the others (the frame store's contract (e)).
+///
+/// The store does not refuse a push here: the graphics tap takes a picture
+/// to the GPU only after `SharedFrame::has_room_for` said yes for it and
+/// every picture not pushed yet; the render thread only empties the queue;
+/// this section is the store's one writer of pictures; and `has_room_for`
+/// and `push_pictures` decide by the same rule (`fits`). So a refusal is a
+/// broken contract, asserted in debug builds. In release it is handled: the
+/// push comes back and the section sets the held region `pictures` gave
+/// without the pictures, rather than reduced by the refused pictures' area
+/// (the contract of `QueueFull`), because their pixels are not converted
+/// here: the tap leaves the GPU and pays them back into upstream's surfaces,
+/// and the damage of the next frame's end brings them to the store; until
+/// then the store shows older content there.
+pub(crate) fn write_store_section(
+    store: &SharedFrame,
+    image: &ironrdp_session::image::DecodedImage,
+    plan: Option<&frame_batch::BatchPlan>,
+    received: Option<std::time::Instant>,
+    pictures: Option<crate::rdp::egfx::StorePictures>,
+) -> Option<crate::renderer::shared_frame::QueueFull> {
+    use ironrdp_pdu::geometry::Rectangle as _;
+    let surface = (image.width(), image.height());
+    let mut guard = store.begin_write();
+    if let Some(plan) = plan {
+        if plan.full_refresh
+            || guard.width() != u32::from(surface.0)
+            || guard.height() != u32::from(surface.1)
+        {
+            guard.update_full(u32::from(surface.0), u32::from(surface.1), image.data());
+        } else {
+            guard.update_rect(
+                plan.rect.left,
+                plan.rect.top,
+                plan.rect.width(),
+                plan.rect.height(),
+                image.data_for_rect(&plan.rect),
+                image.stride(),
+            );
+        }
+    }
+    let refused =
+        pictures.and_then(|pictures| guard.push_pictures(pictures.ops, pictures.held).err());
+    debug_assert!(
+        refused.is_none(),
+        "the store refused pictures the graphics tap had asked room for"
+    );
+    if let Some(refused) = &refused {
+        // An empty list always fits.
+        let _ = guard.push_pictures(Vec::new(), refused.held.clone());
+    }
+    if let Some(at) = received {
+        guard.note_received(at);
+    }
+    drop(guard);
+    store.mark_dirty();
+    refused
+}
+
 /// Production connector with the host's shared folder, if one is granted,
-/// the H.264 decoder `h264` finds for a host set to H.264, and the display
-/// path `display` reports for the H.264 picture path.
+/// the H.264 decoder `h264` finds for a host set to H.264, the display path
+/// `display` reports for the H.264 picture path, and the session's frame
+/// store on the native layer, `store`, which the graphics tap sends H.264
+/// pictures to (spec rdp-h264-zero-copy, task 3.7). The store is held
+/// weakly: the session drops it when the canvas takes over.
 pub(crate) fn real_connect_with_shares(
     shares: ShareSource,
     h264: crate::rdp::h264::connection::DecoderSource,
     display: DisplaySource,
+    store: Option<std::sync::Weak<SharedFrame>>,
 ) -> ConnectFn {
     Arc::new(move |config, password, width, height| {
         let share = shares(&config.id);
         let h264 = Arc::clone(&h264);
         let display = display();
+        let store = store.clone();
         Box::pin(async move {
             crate::rdp::client::attempt_rdp_connection_with_share(
                 &config,
@@ -176,6 +245,7 @@ pub(crate) fn real_connect_with_shares(
                 share,
                 &*h264,
                 display,
+                store,
             )
             .await
         })
@@ -257,6 +327,7 @@ mod share_source_tests {
                 shown.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 crate::renderer::display_path::Path::Canvas
             }),
+            None,
         );
         for _ in 0..2 {
             let outcome = connect(config.clone(), None, 800, 600).await;
@@ -303,6 +374,7 @@ mod share_source_tests {
                 Err(crate::rdp::h264::connection::NotOffered::NotInstalled)
             }),
             Arc::new(|| crate::renderer::display_path::Path::Native),
+            None,
         );
         for _ in 0..2 {
             let outcome = connect(config.clone(), None, 800, 600).await;
@@ -806,37 +878,22 @@ impl SessionActor {
     /// native layer times its presented picture from it (spec
     /// rdp-h264-zero-copy, requirement 9.1). `None` for damage the client
     /// drew itself.
+    ///
+    /// `pictures` are the H.264 pictures and the held region of the graphics
+    /// frames whose damage this is (task 3.7): the store gets them in the
+    /// same section. The canvas has no use for them. A push the store
+    /// refused comes back (`Ok(Some(..))`) for the graphics tap.
     fn present_image_update(
         &mut self,
         image: &ironrdp_session::image::DecodedImage,
         plan: frame_batch::BatchPlan,
         received: Option<std::time::Instant>,
-    ) -> Result<(), DisconnectReason> {
-        use ironrdp_pdu::geometry::Rectangle as _;
+        pictures: Option<crate::rdp::egfx::StorePictures>,
+    ) -> Result<Option<crate::renderer::shared_frame::QueueFull>, DisconnectReason> {
         let surface = (image.width(), image.height());
         if let Some(shared) = &self.shared_frame {
             let started = std::time::Instant::now();
-            let mut guard = shared.begin_write();
-            if plan.full_refresh
-                || guard.width() != u32::from(surface.0)
-                || guard.height() != u32::from(surface.1)
-            {
-                guard.update_full(u32::from(surface.0), u32::from(surface.1), image.data());
-            } else {
-                guard.update_rect(
-                    plan.rect.left,
-                    plan.rect.top,
-                    plan.rect.width(),
-                    plan.rect.height(),
-                    image.data_for_rect(&plan.rect),
-                    image.stride(),
-                );
-            }
-            if let Some(at) = received {
-                guard.note_received(at);
-            }
-            drop(guard);
-            shared.mark_dirty();
+            let refused = write_store_section(shared, image, Some(&plan), received, pictures);
             if started.elapsed().as_millis() > 2 {
                 log::debug!(
                     "[Session {}] SharedFrame write: {:.2}ms",
@@ -845,10 +902,24 @@ impl SessionActor {
                 );
             }
             // The native layer reads the store; nothing goes over IPC.
-            return Ok(());
+            return Ok(refused);
         }
         self.delivery.damage(surface, plan);
-        self.flush_image_frame(image)
+        self.flush_image_frame(image).map(|()| None)
+    }
+
+    /// H.264 pictures of graphics frames that changed nothing upstream
+    /// composited (spec rdp-h264-zero-copy, task 3.7): the store gets them
+    /// in a section of their own, as [`Self::present_image_update`] would
+    /// with damage. Without a store they are dropped.
+    fn present_pictures(
+        &mut self,
+        image: &ironrdp_session::image::DecodedImage,
+        received: Option<std::time::Instant>,
+        pictures: crate::rdp::egfx::StorePictures,
+    ) -> Option<crate::renderer::shared_frame::QueueFull> {
+        let shared = self.shared_frame.as_ref()?;
+        write_store_section(shared, image, None, received, Some(pictures))
     }
 
     /// Leave the native layer (requirement 1.3). With a picture at hand, the
@@ -1803,11 +1874,19 @@ impl SessionActor {
                             self.publish_info();
                         }
                     }
+                    // H.264 pictures the graphics tap sent to the GPU go to
+                    // the store in the same section as the damage of their
+                    // graphics frames, or alone when those frames changed
+                    // nothing upstream composited (spec rdp-h264-zero-copy,
+                    // task 3.7). While the previous image is kept, they wait.
+                    let mut refused = None;
                     if let Some(plan) = plan
                         && !retaining_previous_image
                     {
-                        if let Err(reason) = self.present_image_update(&image, plan, Some(process_started)) {
-                            return reason;
+                        let pictures = graphics_drain.pictures_with_damage(&mut active_stage);
+                        match self.present_image_update(&image, plan, Some(process_started), pictures) {
+                            Ok(push) => refused = push,
+                            Err(reason) => return reason,
                         }
                         delivered_surface = Some(surface);
                         if self.shared_frame.is_some() {
@@ -1827,6 +1906,19 @@ impl SessionActor {
                                 );
                             }
                         }
+                    } else if !retaining_previous_image
+                        && let Some(pictures) = graphics_drain.pictures_alone(&mut active_stage)
+                    {
+                        refused = self.present_pictures(&image, Some(process_started), pictures);
+                    }
+                    if let Some(refused) = refused
+                        && let Err(error) = graphics_drain.pictures_refused(&mut active_stage, refused)
+                    {
+                        log::warn!("Session {} graphics pay-back failed: {}", self.id, error);
+                        self.last_error = Some(format!("Session error: {error}"));
+                        self.state = SessionState::Error(format!("Session error: {error}"));
+                        self.publish_info();
+                        return DisconnectReason::ConnectionLost;
                     }
 
                     if self
@@ -1978,7 +2070,9 @@ impl SessionActor {
                                             ActiveStageOutput::GraphicsUpdate(region) if !retaining_previous_image => {
                                                 let surface = (image.width(), image.height());
                                                 if let Some(plan) = frame_batch::plan_batch(&[region], surface, delivered_surface) {
-                                                    if let Err(reason) = self.present_image_update(&image, plan, None) {
+                                                    // A pointer drawn into the image: no graphics frame,
+                                                    // so no pictures, and nothing the store can refuse.
+                                                    if let Err(reason) = self.present_image_update(&image, plan, None, None) {
                                                         return reason;
                                                     }
                                                     delivered_surface = Some(surface);
@@ -3159,6 +3253,7 @@ impl SessionManager {
         h264: crate::rdp::h264::connection::DecoderSource,
         display: DisplaySource,
     ) -> Result<String, String> {
+        let store = shared_frame.as_ref().map(Arc::downgrade);
         self.create_session_with_transport(
             config,
             password,
@@ -3166,7 +3261,7 @@ impl SessionManager {
             SessionEventSink::app(app_handle),
             auto_reconnect,
             shared_frame,
-            real_connect_with_shares(shares, h264, display),
+            real_connect_with_shares(shares, h264, display, store),
         )
         .await
     }
@@ -8053,9 +8148,12 @@ mod tests {
 
             let scripted_once = StdMutex::new(Some((client_end, graphics)));
             let calls = Arc::clone(&connect_calls);
+            // As `create_session`: the tap gets the native store, weakly.
+            let store = native.then(|| Arc::downgrade(&shared_frame));
             let connect: ConnectFn = Arc::new(move |_config, _password, _width, _height| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 let scripted = scripted_once.lock().unwrap().take();
+                let store = store.clone();
                 Box::pin(async move {
                     match scripted {
                         Some((stream, graphics)) => {
@@ -8071,6 +8169,7 @@ mod tests {
                                 graphics.codecs,
                                 graphics.decoder,
                                 graphics.picture,
+                                store,
                             );
                             let codec_policy = Arc::new(
                                 CodecErrorPolicy::for_codecs(graphics.codecs)

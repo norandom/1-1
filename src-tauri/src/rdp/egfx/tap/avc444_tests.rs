@@ -42,7 +42,10 @@ use crate::store::connections::GraphicsChoice;
 const CODECS: [Codec1Type; 2] = [Codec1Type::Avc444, Codec1Type::Avc444v2];
 
 /// A sub-stream of an AVC444 bitmap stream: its rectangles and access unit.
-fn view<'a>(rectangles: &[ExclusiveRectangle], unit: &'a [u8]) -> Avc420BitmapStream<'a> {
+pub(super) fn view<'a>(
+    rectangles: &[ExclusiveRectangle],
+    unit: &'a [u8],
+) -> Avc420BitmapStream<'a> {
     Avc420BitmapStream {
         rectangles: rectangles.to_vec(),
         quant_qual_vals: rectangles
@@ -73,7 +76,7 @@ fn both(
 }
 
 /// The bitmap of a luma-only update: the main view.
-fn luma(rectangles: &[ExclusiveRectangle], unit: &[u8]) -> Vec<u8> {
+pub(super) fn luma(rectangles: &[ExclusiveRectangle], unit: &[u8]) -> Vec<u8> {
     encode_vec(&Avc444BitmapStream {
         encoding: Encoding::LUMA,
         stream1: view(rectangles, unit),
@@ -94,7 +97,7 @@ fn chroma(rectangles: &[ExclusiveRectangle], unit: &[u8]) -> Vec<u8> {
 
 /// A `codec` update of surface `surface_id` with `bitmap`; its destination
 /// is the bounding box the server would send.
-fn avc444_to(surface_id: u16, codec: Codec1Type, bitmap: Vec<u8>) -> GfxPdu {
+pub(super) fn avc444_to(surface_id: u16, codec: Codec1Type, bitmap: Vec<u8>) -> GfxPdu {
     GfxPdu::WireToSurface1(WireToSurface1Pdu {
         surface_id,
         codec_id: codec,
@@ -105,7 +108,7 @@ fn avc444_to(surface_id: u16, codec: Codec1Type, bitmap: Vec<u8>) -> GfxPdu {
 }
 
 /// A `codec` update of surface 1 with `bitmap`.
-fn avc444(codec: Codec1Type, bitmap: Vec<u8>) -> GfxPdu {
+pub(super) fn avc444(codec: Codec1Type, bitmap: Vec<u8>) -> GfxPdu {
     avc444_to(1, codec, bitmap)
 }
 

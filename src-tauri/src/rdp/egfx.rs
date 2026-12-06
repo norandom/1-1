@@ -38,7 +38,7 @@
 //! `ConnectionResult::static_channels` (`ActiveStageBuilder`), which is the
 //! #1435/#1377 shape the 4.1 probe recorded.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_egfx::client::{
@@ -54,16 +54,19 @@ use ironrdp_session::{ActiveStage, ActiveStageOutput, SessionResult};
 use crate::rdp::codec_policy::{AvcVariant, CodecErrorPolicy, CodecPolicy};
 use crate::rdp::h264::connection::ReadyDecoder;
 use crate::rdp::h264::picture::{
-    H264Codec, PictureChoice, PictureDecoder, PlanesDecoder, RgbaOnly,
+    FrameStore, H264Codec, PictureChoice, PictureDecoder, PlanesDecoder, RgbaOnly,
 };
 use crate::renderer::picture::PicturePath;
+use crate::renderer::region::OutputRegion;
+use crate::renderer::shared_frame::{QueueFull, SharedFrame};
 
 #[cfg(test)]
 mod differential;
 mod held;
 mod tap;
 
-use tap::{GfxTap, UpdateCodec};
+pub use tap::StorePictures;
+use tap::{GfxTap, PictureSink, UpdateCodec};
 
 /// Per-session EGFX handler (design "EGFX Session Handler": one instance per
 /// SessionActor, created at connection time).
@@ -258,64 +261,96 @@ enum DecoderOwner {
     /// The upstream client, which `ActiveStage` drains: today's path.
     Upstream(Option<Box<dyn H264Decoder>>),
     /// The tap, in front of an upstream client whose decoder only answers
-    /// the capability filter.
-    Tap(Option<Box<dyn PictureDecoder>>),
+    /// the capability filter. With the session's frame store, it sends
+    /// AVC420 pictures to the GPU (task 3.7).
+    Tap {
+        decoder: Option<Box<dyn PictureDecoder>>,
+        store: Option<Weak<SharedFrame>>,
+    },
 }
 
 impl GraphicsChannel {
     /// The channel of a connection whose graphics are `codecs`, decoded by
-    /// `decoder`, with the picture path `picture` chosen: served by the
+    /// `decoder`, with the picture path `picture` chosen, for a session
+    /// whose frame store on the native layer is `store`: served by the
     /// processor the path asks for ([`GraphicsProcessor::for_picture`]),
     /// where it can be.
     pub fn for_connection(
         codecs: CodecPolicy,
         decoder: Option<ReadyDecoder>,
         picture: Option<PictureChoice>,
+        store: Option<Weak<SharedFrame>>,
     ) -> Self {
         Self::new(
             GraphicsProcessor::for_picture(picture),
             codecs,
             decoder,
             picture,
+            store,
         )
     }
 
     /// The channel when `asked` is asked to serve it. The tap owns the
     /// decoder for either H.264 codec in force, AVC420 and AVC444, when the
-    /// decoder hands over planes (tasks 2.4, 2.5). With an RGBA-only decoder
-    /// the upstream client keeps it as before the tap existed, and the path
-    /// in effect says why the pictures are converted on the CPU. Without a
-    /// decoder the processor asked for serves the channel.
+    /// decoder hands over planes (tasks 2.4, 2.5); it sends AVC420 pictures
+    /// to the GPU when the session has a frame store (`store`, task 3.7).
+    /// With an RGBA-only decoder the upstream client keeps it as before the
+    /// tap existed. Without a decoder the processor asked for serves the
+    /// channel. The path in effect says what the pictures take
+    /// ([`PictureChoice::in_effect`]).
     pub fn new(
         asked: GraphicsProcessor,
         codecs: CodecPolicy,
         decoder: Option<ReadyDecoder>,
         picture: Option<PictureChoice>,
+        store: Option<Weak<SharedFrame>>,
     ) -> Self {
-        let in_effect = picture.map(PictureChoice::in_effect);
+        let codec = H264Codec::in_force(codecs);
+        let in_effect = |store: FrameStore| {
+            picture
+                .zip(codec)
+                .map(|(choice, codec)| choice.in_effect(codec, store))
+        };
+        // Only the tap can send pictures to the store, and only for AVC420.
+        let present = store.as_ref().is_some_and(|store| store.strong_count() > 0);
         let upstream = |decoder: Option<ReadyDecoder>, path: Option<PictureChoice>| Self {
             owner: DecoderOwner::Upstream(decoder.map(|ready| ready.decoder)),
             picture: path,
         };
         let Some(ready) = decoder else {
             return match asked {
-                GraphicsProcessor::Upstream => upstream(None, in_effect),
+                GraphicsProcessor::Upstream => upstream(None, in_effect(FrameStore::Absent)),
                 GraphicsProcessor::Tap => Self {
-                    owner: DecoderOwner::Tap(None),
-                    picture: in_effect,
+                    owner: DecoderOwner::Tap {
+                        decoder: None,
+                        store: None,
+                    },
+                    picture: in_effect(FrameStore::Absent),
                 },
             };
         };
-        match (asked, H264Codec::in_force(codecs)) {
+        match (asked, codec) {
             (GraphicsProcessor::Upstream, _) | (GraphicsProcessor::Tap, None) => {
-                upstream(Some(ready), in_effect)
+                upstream(Some(ready), in_effect(FrameStore::Absent))
             }
-            (GraphicsProcessor::Tap, Some(H264Codec::Avc420 | H264Codec::Avc444)) => {
+            (GraphicsProcessor::Tap, Some(codec @ (H264Codec::Avc420 | H264Codec::Avc444))) => {
                 match PlanesDecoder::new(ready) {
-                    Ok(planes) => Self {
-                        owner: DecoderOwner::Tap(Some(Box::new(planes))),
-                        picture: in_effect,
-                    },
+                    Ok(planes) => {
+                        let frame_store = match (codec, present) {
+                            (H264Codec::Avc420, true) => FrameStore::Present,
+                            (H264Codec::Avc420 | H264Codec::Avc444, _) => FrameStore::Absent,
+                        };
+                        let in_effect = in_effect(frame_store);
+                        let gpu = in_effect
+                            .is_some_and(|choice| choice.path == PicturePath::GpuConversion);
+                        Self {
+                            owner: DecoderOwner::Tap {
+                                decoder: Some(Box::new(planes)),
+                                store: store.filter(|_| gpu),
+                            },
+                            picture: in_effect,
+                        }
+                    }
                     Err(RgbaOnly(ready)) => upstream(
                         Some(ready),
                         picture.map(PictureChoice::for_rgba_only_decoder),
@@ -330,7 +365,7 @@ impl GraphicsChannel {
     pub fn processor(&self) -> GraphicsProcessor {
         match self.owner {
             DecoderOwner::Upstream(_) => GraphicsProcessor::Upstream,
-            DecoderOwner::Tap(_) => GraphicsProcessor::Tap,
+            DecoderOwner::Tap { .. } => GraphicsProcessor::Tap,
         }
     }
 
@@ -363,6 +398,20 @@ impl GraphicsChannel {
 #[derive(Debug, Default)]
 pub struct GraphicsDrain {
     repaint: Repaint,
+    held: HeldSync,
+}
+
+/// Whether the session's frame store has this connection's held region
+/// (spec rdp-h264-zero-copy, task 3.7). A store outlives a connection, and
+/// keeps the held region the last section gave it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum HeldSync {
+    /// Not yet: the first section of the connection sets it, empty when the
+    /// tap has nothing held, so pixels an earlier connection held are
+    /// uploaded again.
+    #[default]
+    Unset,
+    Set,
 }
 
 /// What the next graphics update must cover (upstream's
@@ -437,6 +486,62 @@ impl GraphicsDrain {
             ));
         }
         Ok(())
+    }
+
+    /// The pictures and held region the session writes into its frame store
+    /// with the damage that presents what [`Self::process`] composited (spec
+    /// rdp-h264-zero-copy, task 3.7): those of the graphics frames completed
+    /// since the last take. Call it only for a section that is written. The
+    /// first such section of a connection always carries a held region:
+    /// empty, unless the tap holds pixels by then. `None` while nothing
+    /// changed.
+    pub fn pictures_with_damage(&mut self, stage: &mut ActiveStage) -> Option<StorePictures> {
+        let pictures = Self::tap_pictures(stage);
+        let first = std::mem::replace(&mut self.held, HeldSync::Set) == HeldSync::Unset;
+        match pictures {
+            Some(pictures) => Some(pictures),
+            None if first => Some(StorePictures {
+                ops: Vec::new(),
+                held: OutputRegion::default(),
+            }),
+            None => None,
+        }
+    }
+
+    /// As [`Self::pictures_with_damage`], for graphics frames that changed
+    /// nothing upstream composited (their pictures all went to the GPU): the
+    /// session writes them in a section of their own. `None` while the tap
+    /// has none, or without the tap.
+    pub fn pictures_alone(&mut self, stage: &mut ActiveStage) -> Option<StorePictures> {
+        let pictures = Self::tap_pictures(stage)?;
+        self.held = HeldSync::Set;
+        Some(pictures)
+    }
+
+    fn tap_pictures(stage: &mut ActiveStage) -> Option<StorePictures> {
+        stage
+            .get_dvc_mut::<GfxTap>()
+            .and_then(|mut tap| tap.processor_mut().take_pictures())
+    }
+
+    /// The frame store refused the pictures [`Self::pictures_with_damage`]
+    /// or [`Self::pictures_alone`] gave last: the tap leaves the GPU.
+    ///
+    /// # Errors
+    ///
+    /// The upstream client refused the pay-back the tap wrote into it.
+    pub fn pictures_refused(
+        &mut self,
+        stage: &mut ActiveStage,
+        refused: QueueFull,
+    ) -> SessionResult<()> {
+        use ironrdp_session::SessionErrorExt as _;
+        let Some(mut tap) = stage.get_dvc_mut::<GfxTap>() else {
+            return Ok(());
+        };
+        tap.processor_mut()
+            .pictures_refused(refused)
+            .map_err(ironrdp_session::SessionError::pdu)
     }
 
     /// The stage's `widen_to_full_refresh`: after a graphics reset, the
@@ -538,15 +643,17 @@ fn drdynvc_with_display_channels(
             DecoderOwner::Upstream(decoder) => {
                 drdynvc.with_dynamic_channel(graphics_pipeline(policy, decoder))
             }
-            DecoderOwner::Tap(decoder) => {
+            DecoderOwner::Tap { decoder, store } => {
                 debug_assert!(
                     decoder.is_none() || policy.codecs().advertises_avc(AvcVariant::Avc420),
                     "a decoder goes only to a connection that offers H.264"
                 );
+                let sink = store.map(|store| PictureSink::new(store, Arc::clone(policy)));
                 let policy = Arc::clone(policy);
                 drdynvc.with_dynamic_channel(GfxTap::new(
                     |codec| Box::new(DriftGfxHandler::behind_tap(policy, codec)),
                     decoder,
+                    sink,
                 ))
             }
         };
@@ -593,7 +700,7 @@ pub(crate) fn attach_to_stage_channels(
         static_channels,
         drdynvc_channel_id,
         policy,
-        GraphicsChannel::new(processor, policy.codecs(), None, None),
+        GraphicsChannel::new(processor, policy.codecs(), None, None, None),
     );
 }
 
@@ -1154,14 +1261,16 @@ mod tests {
         }
     }
 
-    // Spec rdp-h264-zero-copy, tasks 2.4 and 2.5: the tap owns the
+    // Spec rdp-h264-zero-copy, tasks 2.4, 2.5 and 3.7: the tap owns the
     // connection's decoder for either H.264 codec in force, AVC420 and
-    // AVC444, from a decoder that hands over planes. With an RGBA-only
-    // decoder the upstream client keeps the decoder as before the tap, and
-    // the path in effect says why the CPU converts the pictures.
+    // AVC444, from a decoder that hands over planes; with the session's
+    // frame store it sends AVC420 pictures to the GPU, and the path in
+    // effect is conversion on the GPU. Without a store, and for AVC444, it
+    // converts on the CPU and says why. With an RGBA-only decoder the
+    // upstream client keeps the decoder as before the tap.
     #[test]
     fn the_tap_owns_a_decoder_with_planes_for_either_h264_codec() {
-        use crate::rdp::h264::picture::{PictureChoice, PictureOverride, PictureReason};
+        use crate::rdp::h264::picture::{H264Codec, PictureChoice, PictureOverride, PictureReason};
         use crate::renderer::display_path::Path;
         use crate::renderer::picture::PicturePath;
 
@@ -1170,24 +1279,38 @@ mod tests {
             requested,
             ..PictureConditions::canvas()
         };
-        let channel = |host, decoder: Result<ReadyDecoder, NotOffered>, requested| {
+        let store = SharedFrame::new(u32::from(W), u32::from(H));
+        let channel_for = |host,
+                           decoder: Result<ReadyDecoder, NotOffered>,
+                           requested,
+                           store: Option<&Arc<SharedFrame>>| {
             let in_force = graphics_in_force(host, || decoder, asking(requested));
             super::GraphicsChannel::for_connection(
                 in_force.codecs,
                 in_force.decoder,
                 in_force.picture,
+                store.map(Arc::downgrade),
             )
         };
+        let channel =
+            |host, decoder, requested| channel_for(host, decoder, requested, Some(&store));
         let cpu = |reason| PictureChoice {
             path: PicturePath::CpuConversion,
             reason,
         };
         let owns_decoder = |channel: &super::GraphicsChannel| match &channel.owner {
             super::DecoderOwner::Upstream(decoder) => decoder.is_some(),
-            super::DecoderOwner::Tap(decoder) => decoder.is_some(),
+            super::DecoderOwner::Tap { decoder, .. } => decoder.is_some(),
+        };
+        let sends_to_store = |channel: &super::GraphicsChannel| match &channel.owner {
+            super::DecoderOwner::Upstream(_) => false,
+            super::DecoderOwner::Tap { store, .. } => store.is_some(),
         };
 
-        for requested in [PictureOverride::Convert, PictureOverride::NoCopy] {
+        for (requested, reason) in [
+            (PictureOverride::Convert, PictureReason::Requested),
+            (PictureOverride::NoCopy, PictureReason::NoDecoderSurfaces),
+        ] {
             let tap = channel(
                 GraphicsChoice::Avc420,
                 ready(PatternPlanesDecoder),
@@ -1195,22 +1318,61 @@ mod tests {
             );
             assert_eq!(tap.processor(), GraphicsProcessor::Tap, "{requested:?}");
             assert!(owns_decoder(&tap));
+            assert!(sends_to_store(&tap));
             assert_eq!(
                 tap.picture_in_effect(),
-                Some(cpu(PictureReason::NotBuilt(PicturePath::GpuConversion)))
+                Some(PictureChoice {
+                    path: PicturePath::GpuConversion,
+                    reason
+                })
+            );
+
+            let storeless = channel_for(
+                GraphicsChoice::Avc420,
+                ready(PatternPlanesDecoder),
+                requested,
+                None,
+            );
+            assert_eq!(storeless.processor(), GraphicsProcessor::Tap);
+            assert!(owns_decoder(&storeless) && !sends_to_store(&storeless));
+            assert_eq!(
+                storeless.picture_in_effect(),
+                Some(cpu(PictureReason::NoFrameStore))
+            );
+            let gone = {
+                let dropped = SharedFrame::new(1, 1);
+                let weak = Arc::downgrade(&dropped);
+                drop(dropped);
+                let in_force = graphics_in_force(
+                    GraphicsChoice::Avc420,
+                    || ready(PatternPlanesDecoder),
+                    asking(requested),
+                );
+                super::GraphicsChannel::for_connection(
+                    in_force.codecs,
+                    in_force.decoder,
+                    in_force.picture,
+                    Some(weak),
+                )
+            };
+            assert!(!sends_to_store(&gone), "a store that is gone");
+            assert_eq!(
+                gone.picture_in_effect(),
+                Some(cpu(PictureReason::NoFrameStore))
             );
 
             let avc444 = channel(GraphicsChoice::Avc444, ready(GrayPlanesDecoder), requested);
             assert_eq!(avc444.processor(), GraphicsProcessor::Tap, "{requested:?}");
             assert!(owns_decoder(&avc444), "the tap owns the decoder");
+            assert!(!sends_to_store(&avc444), "AVC444 stays on the CPU");
             let in_effect = avc444.picture_in_effect().expect("H.264 in force");
             assert_eq!(
                 in_effect,
-                cpu(PictureReason::NotBuilt(PicturePath::GpuConversion))
+                cpu(PictureReason::NotBuiltFor(H264Codec::Avc444))
             );
             assert_eq!(
                 in_effect.reason.to_string(),
-                "conversion on the GPU is not built yet"
+                "AVC444 is not converted on the GPU yet"
             );
 
             let rgba = channel(GraphicsChoice::Avc420, ready(RgbaPictureDecoder), requested);
@@ -1297,7 +1459,7 @@ mod tests {
         crate::rdp::egfx::attach_to_connector(
             &mut connector,
             &policy,
-            crate::rdp::egfx::GraphicsChannel::new(processor, policy.codecs(), None, None),
+            crate::rdp::egfx::GraphicsChannel::new(processor, policy.codecs(), None, None, None),
         );
         let drdynvc = connector
             .static_channels
@@ -1695,6 +1857,7 @@ mod tests {
             in_force.codecs,
             in_force.decoder,
             in_force.picture,
+            None,
         )
     }
 
@@ -1733,9 +1896,10 @@ mod tests {
             super::DecoderOwner::Upstream(decoder) => {
                 super::graphics_pipeline(&policy, decoder).start(GFX_DVC_CHANNEL_ID)
             }
-            super::DecoderOwner::Tap(decoder) => GfxTap::new(
+            super::DecoderOwner::Tap { decoder, .. } => GfxTap::new(
                 |codec| Box::new(super::DriftGfxHandler::behind_tap(policy, codec)),
                 decoder,
+                None,
             )
             .start(GFX_DVC_CHANNEL_ID),
         };

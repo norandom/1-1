@@ -98,13 +98,33 @@ struct Connection {
 
 impl Connection {
     /// A connection whose graphics are `graphics`, served by `processor`, as
-    /// `attempt_rdp_connection_with_share` sets it up.
+    /// `attempt_rdp_connection_with_share` sets it up for a session without
+    /// a frame store.
     fn new(graphics: GraphicsInForce, processor: GraphicsProcessor) -> Self {
+        Self::with_store(graphics, processor, None)
+    }
+
+    /// The connection of a session on the native layer with the frame store
+    /// `store`, which the tap sends AVC420 pictures to (task 3.7).
+    fn on_store(graphics: GraphicsInForce, store: &Arc<SharedFrame>) -> Self {
+        Self::with_store(
+            graphics,
+            GraphicsProcessor::Tap,
+            Some(Arc::downgrade(store)),
+        )
+    }
+
+    fn with_store(
+        graphics: GraphicsInForce,
+        processor: GraphicsProcessor,
+        store: Option<std::sync::Weak<SharedFrame>>,
+    ) -> Self {
         let channel = GraphicsChannel::new(
             processor,
             graphics.codecs,
             graphics.decoder,
             graphics.picture,
+            store,
         );
         assert_eq!(
             channel.processor(),
@@ -196,6 +216,42 @@ impl Connection {
             size: surface,
             image: Pixels(self.image.data().to_vec()),
             plan,
+        }
+    }
+
+    /// What the loop writes into the session's frame store after a PDU
+    /// whose plan is `plan` (without keeping a previous image): the damage
+    /// with the pictures and held region of the same graphics frames, or
+    /// the pictures alone (task 3.7).
+    fn present(&mut self, store: &SharedFrame, plan: Option<&frame_batch::BatchPlan>) {
+        let refused = match plan {
+            Some(plan) => {
+                let pictures = self.drain.pictures_with_damage(&mut self.stage);
+                crate::rdp::session::write_store_section(
+                    store,
+                    &self.image,
+                    Some(plan),
+                    None,
+                    pictures,
+                )
+            }
+            None => self
+                .drain
+                .pictures_alone(&mut self.stage)
+                .and_then(|pictures| {
+                    crate::rdp::session::write_store_section(
+                        store,
+                        &self.image,
+                        None,
+                        None,
+                        Some(pictures),
+                    )
+                }),
+        };
+        if let Some(refused) = refused {
+            self.drain
+                .pictures_refused(&mut self.stage, refused)
+                .expect("the pay-back reaches upstream");
         }
     }
 }
@@ -699,7 +755,7 @@ fn an_avc420_stream_acts_the_same_with_and_without_the_tap() {
     );
     assert_eq!(
         first.observation.picture_path_reason.as_deref(),
-        Some("conversion on the GPU is not built yet")
+        Some("the session has no frame store on the native layer")
     );
     assert_eq!(first.h264.frames(PicturePath::CpuConversion), 1);
     assert_eq!(first.h264.frames(PicturePath::GpuConversion), 0);
@@ -877,7 +933,7 @@ fn an_avc444_stream_acts_the_same_with_and_without_the_tap() {
     );
     assert_eq!(
         first.observation.picture_path_reason.as_deref(),
-        Some("conversion on the GPU is not built yet")
+        Some("AVC444 is not converted on the GPU yet")
     );
     assert_eq!(first.h264.frames(PicturePath::CpuConversion), 1);
     assert!(first.activity.bitmap_delivered);
@@ -1076,27 +1132,32 @@ async fn the_canvas_and_the_native_layer_show_the_same_with_and_without_the_tap(
     }
 }
 
-// The production rule end to end: a host asking for conversion on the GPU is
-// served by the tap, its pictures reach the native layer, and the details
-// say that the CPU converts them and why.
+// The production rule end to end (task 3.7): a host asking for conversion
+// on the GPU, on a session with a frame store on the native layer, is served
+// by the tap, which sends its AVC420 pictures to the store; what the session
+// shows (the render side's picture) is the decoded picture, and the details
+// name conversion on the GPU. Without a store (the canvas) the same host
+// converts on the CPU, and the details say why.
 #[tokio::test(start_paused = true)]
-async fn a_host_asking_for_the_gpu_is_served_by_the_tap_and_the_details_name_the_cpu() {
-    let manager = SessionManager::new();
-    let graphics = graphics_in_force(
-        GraphicsChoice::Avc420,
-        || {
-            Ok(ReadyDecoder {
-                name: "Cisco OpenH264 2.7.0".into(),
-                decoder: Box::new(FixtureDecoder),
-            })
-        },
-        PictureConditions {
-            display: crate::renderer::display_path::Path::Native,
-            requested: PictureOverride::Convert,
-            ..PictureConditions::canvas()
-        },
-    );
-    let processor = GraphicsProcessor::for_picture(graphics.picture);
+async fn a_host_asking_for_the_gpu_on_the_native_layer_is_converted_on_the_gpu() {
+    use crate::renderer::session_picture::model::ModelServer;
+    let graphics = || {
+        graphics_in_force(
+            GraphicsChoice::Avc420,
+            || {
+                Ok(ReadyDecoder {
+                    name: "Cisco OpenH264 2.7.0".into(),
+                    decoder: Box::new(FixtureDecoder),
+                })
+            },
+            PictureConditions {
+                display: crate::renderer::display_path::Path::Native,
+                requested: PictureOverride::Convert,
+                ..PictureConditions::canvas()
+            },
+        )
+    };
+    let processor = GraphicsProcessor::for_picture(graphics().picture);
     assert_eq!(processor, GraphicsProcessor::Tap);
     let wire = WireToSurface1Pdu {
         surface_id: 1,
@@ -1108,27 +1169,369 @@ async fn a_host_asking_for_the_gpu_is_served_by_the_tap_and_the_details_name_the
             &[0, 0, 0, 1, 0x65],
         ),
     };
+
+    let manager = SessionManager::new();
+    let store = SharedFrame::new(u32::from(W), u32::from(H));
+    let render = ModelServer::start(&store);
     let native = create_egfx_session_on(
         &manager,
         "tap-avc420",
-        egfx_server_frames_drawing(wire),
-        SharedFrame::new(u32::from(W), u32::from(H)),
+        egfx_server_frames_drawing(wire.clone()),
+        Arc::clone(&store),
         true,
         true,
-        graphics,
+        graphics(),
         processor,
     )
     .await;
-    wait_for_store(&native, 1).await;
-    let snapshot = native.shared_frame.publish().expect("the picture");
-    assert_eq!(snapshot.data, fixture_rgba());
+    // The reset's section, then the frame's damage with its picture.
+    wait_for_store(&native, 2).await;
     let details = graphics_with_codecs(&manager, &native).await;
     assert_eq!(details.codecs, ["avc420"]);
     assert_eq!(details.decoder.as_deref(), Some("Cisco OpenH264 2.7.0"));
+    assert_eq!(details.picture_path, Some(PicturePath::GpuConversion));
+    assert_eq!(
+        details.picture_path_reason.as_deref(),
+        Some("chosen with ONE_ONE_H264_PICTURE")
+    );
+    disconnect_and_wait(&native).await;
+    let shown = render.stop().expect("the model takes AVC420");
+    let picture = shown.picture().expect("the session's GPU picture");
+    assert_eq!(
+        picture.rgba(),
+        fixture_rgba(),
+        "the decoded picture is shown"
+    );
+    assert_ne!(
+        store.take_full().data,
+        fixture_rgba(),
+        "not converted on the CPU into the store's image"
+    );
+
+    let canvas = create_egfx_session_on(
+        &manager,
+        "tap-avc420-canvas",
+        egfx_server_frames_drawing(wire),
+        SharedFrame::new(u32::from(W), u32::from(H)),
+        true,
+        false,
+        graphics(),
+        processor,
+    )
+    .await;
+    wait_for_packets(&canvas, |n| n >= 1).await;
+    let packets = canvas.packets.lock().unwrap().clone();
+    assert_eq!(parse_packet(&packets[0]).pixels, fixture_rgba());
+    let details = graphics_with_codecs(&manager, &canvas).await;
     assert_eq!(details.picture_path, Some(PicturePath::CpuConversion));
     assert_eq!(
         details.picture_path_reason.as_deref(),
-        Some("conversion on the GPU is not built yet")
+        Some("the session has no frame store on the native layer")
     );
-    disconnect_and_wait(&native).await;
+    disconnect_and_wait(&canvas).await;
+}
+
+/// The render side of a session's store for the synchronous GPU test: the
+/// CPU model, taking on every ring of the store's wake on a thread of its
+/// own and answering read-backs, and checking after every take that it
+/// shows `expected`, the image upstream alone shows for what the store was
+/// given so far.
+struct CheckedModel {
+    state: Arc<StdMutex<Checked>>,
+    wake: Arc<crate::renderer::native_layer::Wake>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct Checked {
+    session: crate::renderer::session_picture::model::ModelSession,
+    expected: Vec<u8>,
+    takes: usize,
+    /// The takes that showed something else.
+    mismatches: Vec<usize>,
+}
+
+impl Checked {
+    fn take(&mut self, store: &SharedFrame) {
+        self.session.take(store).expect("the model takes AVC420");
+        self.takes += 1;
+        let shown = match self.session.picture() {
+            Some(picture) => picture.rgba().to_vec(),
+            None => store.take_full().data,
+        };
+        if shown != self.expected {
+            self.mismatches.push(self.takes);
+        }
+    }
+}
+
+impl CheckedModel {
+    fn start(store: &Arc<SharedFrame>, expected: Vec<u8>) -> Self {
+        let wake = Arc::new(crate::renderer::native_layer::Wake::default());
+        store.set_wake(Arc::clone(&wake));
+        let state = Arc::new(StdMutex::new(Checked {
+            session: Default::default(),
+            expected,
+            takes: 0,
+            mismatches: Vec::new(),
+        }));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread = {
+            let (store, wake, stop, state) = (
+                Arc::clone(store),
+                Arc::clone(&wake),
+                Arc::clone(&stop),
+                Arc::clone(&state),
+            );
+            std::thread::spawn(move || {
+                let mut seen = 0;
+                while !stop.load(Ordering::Acquire) {
+                    state.lock().unwrap().take(&store);
+                    seen = wake.wait(seen, std::time::Duration::from_millis(20));
+                }
+            })
+        };
+        Self {
+            state,
+            wake,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.wake.notify();
+        if let Some(thread) = self.thread.take() {
+            thread.join().expect("the model's thread does not panic");
+        }
+    }
+}
+
+impl Drop for CheckedModel {
+    fn drop(&mut self) {
+        if self.thread.is_some() && !std::thread::panicking() {
+            self.stop();
+        }
+    }
+}
+
+/// A connection whose upstream client serves the graphics channel and one of
+/// a session on the native layer whose tap sends AVC420 pictures to its
+/// frame store, rendered by [`CheckedModel`].
+struct GpuPair {
+    upstream: Connection,
+    gpu: Connection,
+    store: Arc<SharedFrame>,
+    model: CheckedModel,
+    compressor: Compressor,
+}
+
+impl GpuPair {
+    fn new(graphics: impl Fn() -> GraphicsInForce) -> Self {
+        let store = SharedFrame::new(u32::from(W), u32::from(H));
+        let upstream = Connection::new(graphics(), GraphicsProcessor::Upstream);
+        let model = CheckedModel::start(&store, store.take_full().data);
+        Self {
+            upstream,
+            gpu: Connection::on_store(graphics(), &store),
+            store,
+            model,
+            compressor: Compressor::new(),
+        }
+    }
+
+    /// Both connections process `frame`; the native session writes its
+    /// store as the loop does, and the render side, taking now and whenever
+    /// it is woken, shows upstream's image. The replies are the same.
+    #[track_caller]
+    fn send(&mut self, action: Action, frame: &[u8]) -> (Step, Step) {
+        let upstream = self.upstream.process(action, frame);
+        let gpu = self.gpu.process(action, frame);
+        let replies = |step: &Step| -> Vec<String> {
+            step.outputs
+                .iter()
+                .filter(|output| output.starts_with("ResponseFrame"))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(replies(&upstream), replies(&gpu));
+        assert_eq!(upstream.dropped, gpu.dropped);
+        // No take between the section and the image it must show.
+        let mut checked = self.model.state.lock().unwrap();
+        self.gpu.present(&self.store, gpu.plan.as_ref());
+        checked.expected = upstream.image.0.clone();
+        checked.take(&self.store);
+        assert_eq!(
+            checked.mismatches,
+            Vec::<usize>::new(),
+            "the session shows upstream's image after every take"
+        );
+        drop(checked);
+        (upstream, gpu)
+    }
+
+    #[track_caller]
+    fn gfx(&mut self, pdus: &[GfxPdu]) -> (Step, Step) {
+        let mut buf = WriteBuf::new();
+        for pdu in pdus {
+            encode_buf(pdu, &mut buf).expect("GfxPdu encodes");
+        }
+        let wrapped =
+            compress_and_wrap_egfx(buf.filled(), &mut self.compressor, CompressionMode::Auto)
+                .expect("zgfx wrap");
+        let frame = dvc_frame(&DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(
+            GFX_DVC_CHANNEL_ID,
+            wrapped,
+        ))));
+        self.send(Action::X224, &frame)
+    }
+
+    #[track_caller]
+    fn frame(&mut self, frame_id: u32, commands: Vec<GfxPdu>) -> (Step, Step) {
+        self.gfx(&framed(frame_id, commands))
+    }
+
+    #[track_caller]
+    fn open(&mut self, confirm: &ironrdp_egfx::pdu::CapabilitySet) {
+        self.send(
+            Action::X224,
+            &dvc_frame(&DrdynvcServerPdu::Create(CreateRequestPdu::new(
+                GFX_DVC_CHANNEL_ID,
+                CHANNEL_NAME.to_owned(),
+            ))),
+        );
+        self.gfx(&[GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu(
+            RawCapabilitySet::from(confirm),
+        ))]);
+    }
+}
+
+// Task 3.7 at the session: on the native layer with `convert`, AVC420
+// pictures go to the GPU. After every PDU, and at every take of the render
+// side in between, the session shows upstream alone's image: the store got
+// each graphics frame's damage, pictures and held region in one section.
+// The details name conversion on the GPU; the summary counts the frames
+// under the path they took and the read-backs; after a reader paid the
+// pixels back, the session's own image is upstream's.
+#[test]
+fn an_avc420_stream_on_the_native_layer_is_shown_from_the_gpu_as_upstream_shows_it() {
+    use ironrdp_egfx::pdu::Avc420Region;
+    let mut pair = GpuPair::new(|| avc420_asking_for_the_gpu(StreamDecoder { pictures: 0 }));
+    assert_eq!(
+        pair.gpu.policy.observation().picture_path,
+        Some(PicturePath::GpuConversion)
+    );
+    assert_eq!(
+        pair.upstream.policy.observation().picture_path,
+        Some(PicturePath::CpuConversion)
+    );
+    pair.open(&ironrdp_egfx::pdu::CapabilitySet::V8_1 {
+        flags: ironrdp_egfx::pdu::CapabilitiesV81Flags::AVC420_ENABLED
+            | ironrdp_egfx::pdu::CapabilitiesV81Flags::SMALL_CACHE,
+    });
+    pair.gfx(&[reset(W, H), create_surface(1, W, H), map_to_output(1)]);
+    let unit = |n: u8| vec![0, 0, 0, 1, 0x65, n];
+
+    let (upstream, gpu) = pair.frame(
+        1,
+        vec![avc420_wire(&[Avc420Region::full_frame(W, H, 22)], &unit(1))],
+    );
+    assert_eq!(upstream.regions, vec![whole(W, H)]);
+    assert_eq!(gpu.observation.codecs, ["avc420"]);
+    assert_eq!(gpu.h264.frames(PicturePath::GpuConversion), 1);
+    assert_eq!(gpu.h264.frames(PicturePath::CpuConversion), 0);
+    assert!(gpu.activity.bitmap_delivered, "a decoded picture");
+    assert!(gpu.activity.completed_paint, "the desktop painted");
+
+    // Other codecs over and beside the pictures, one frame.
+    pair.frame(
+        2,
+        vec![
+            GfxPdu::WireToSurface1(sub_rect_clearcodec_wire([5, 6, 7], 0, 0, 16, 16)),
+            avc420_wire(
+                &[
+                    Avc420Region::new(8, 8, 40, 30, 22, 100),
+                    Avc420Region::new(40, 40, 64, 64, 22, 100),
+                ],
+                &unit(2),
+            ),
+            uncompressed_wire(1, &solid_rgba(8, 8, [240, 9, 130]), rect(36, 36, 8, 8)),
+        ],
+    );
+    // A frame with pictures only: no damage, a section of its own.
+    let (_, gpu) = pair.frame(
+        3,
+        vec![avc420_wire(
+            &[Avc420Region::new(0, 0, 32, 32, 22, 100)],
+            &unit(3),
+        )],
+    );
+    assert_eq!(gpu.plan, None, "nothing upstream composited");
+    assert_eq!(gpu.h264.frames(PicturePath::GpuConversion), 3);
+
+    // A reader of pictures the store has: read back, counted, and the
+    // session's own image is upstream's once the frame ends.
+    let (upstream, gpu) = pair.frame(
+        4,
+        vec![GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+            source_surface_id: 1,
+            destination_surface_id: 1,
+            source_rectangle: rect(8, 8, 16, 16),
+            destination_points: vec![Point { x: 44, y: 2 }],
+        })],
+    );
+    assert_eq!(gpu.h264.read_backs(), 1);
+    assert_eq!(gpu.image, upstream.image, "every held pixel was paid back");
+
+    // A picture read by the cache in its own frame: converted on the CPU for
+    // the pay-back, nothing read back.
+    let (_, gpu) = pair.frame(
+        5,
+        vec![
+            avc420_wire(&[Avc420Region::full_frame(W, H, 22)], &unit(4)),
+            GfxPdu::SurfaceToCache(SurfaceToCachePdu {
+                surface_id: 1,
+                cache_key: 0x1111_2222_3333_4444,
+                cache_slot: 4,
+                source_rectangle: rect(40, 40, 16, 16),
+            }),
+            GfxPdu::CacheToSurface(CacheToSurfacePdu {
+                cache_slot: 4,
+                surface_id: 1,
+                destination_points: vec![Point { x: 0, y: 46 }],
+            }),
+        ],
+    );
+    assert_eq!(gpu.h264.read_backs(), 1);
+    assert_eq!(gpu.h264.frames(PicturePath::GpuConversion), 4);
+
+    // A frame with a picture that does not decode, and a reset.
+    pair.frame(
+        6,
+        vec![
+            avc420_wire(&[Avc420Region::full_frame(W, H, 22)], &[FAILING, 0, 0, 1]),
+            avc420_wire(&[Avc420Region::new(16, 16, 48, 48, 22, 100)], &unit(5)),
+        ],
+    );
+    let mut message = vec![reset(W, H), create_surface(1, W, H), map_to_output(1)];
+    message.extend(framed(7, vec![avc420_wire(&[], &unit(6))]));
+    pair.gfx(&message);
+    let (_, gpu) = pair.frame(
+        8,
+        vec![avc420_wire(&[Avc420Region::full_frame(W, H, 22)], &unit(7))],
+    );
+    assert_eq!(gpu.dropped, Some(1));
+    assert_eq!(gpu.h264.frames(PicturePath::GpuConversion), 7);
+    assert_eq!(gpu.h264.frames(PicturePath::CpuConversion), 0);
+    assert_eq!(
+        gpu.observation.picture_path,
+        Some(PicturePath::GpuConversion),
+        "still on the GPU"
+    );
+
+    pair.model.stop();
+    let checked = pair.model.state.lock().unwrap();
+    assert!(checked.takes >= 10, "{} takes", checked.takes);
+    assert_eq!(checked.mismatches, Vec::<usize>::new());
 }

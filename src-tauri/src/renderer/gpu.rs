@@ -1212,3 +1212,6 @@ mod tests {
 
 #[cfg(test)]
 mod frames_tests;
+
+#[cfg(test)]
+pub(crate) mod stand_in;

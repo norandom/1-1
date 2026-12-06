@@ -99,6 +99,55 @@ pub(super) fn upstream_frame(picture: Picture) -> DecoderResult<Yuv420Frame> {
     }
 }
 
+/// Whether [`upstream_frame`] takes `frame`, by the same checks and without
+/// copying its planes (spec rdp-h264-zero-copy, task 3.7). The GPU mode
+/// sends only such pictures, so every later conversion on the CPU (a
+/// pay-back, the CPU model of the render side) succeeds.
+pub(super) fn check_planes(frame: &YuvFrame) -> DecoderResult<()> {
+    let size = |value: u32| {
+        u16::try_from(value).map_err(|_| DecoderError::msg("picture larger than 65535 pixels"))
+    };
+    let (width, height) = (size(frame.width)?, size(frame.height)?);
+    let stride = |value: u32| {
+        usize::try_from(value).map_err(|_| DecoderError::msg("plane stride out of range"))
+    };
+    let (y_stride, chroma_stride) = (stride(frame.y_stride)?, stride(frame.chroma_stride)?);
+    let chroma_width = usize::from(width.div_ceil(2));
+    let chroma_rows = usize::from(height.div_ceil(2));
+    let fits = |plane: &[u8], stride: usize, rows: usize| {
+        stride
+            .checked_mul(rows)
+            .is_some_and(|size| size <= plane.len())
+    };
+    // `Yuv420Frame::new`'s checks; NV12 is split into planes `chroma_width`
+    // wide first, which fit by construction.
+    let chroma_fits = match &frame.chroma {
+        Chroma::Planar { u, v } => {
+            if chroma_width > chroma_stride {
+                return Err(DecoderError::msg(
+                    "YUV 4:2:0 stride narrower than its plane",
+                ));
+            }
+            fits(u, chroma_stride, chroma_rows) && fits(v, chroma_stride, chroma_rows)
+        }
+        // `split_chroma` reads `2 * chroma_width` bytes of every row.
+        Chroma::Interleaved(uv) => chroma_rows.checked_sub(1).is_none_or(|last| {
+            last.checked_mul(chroma_stride)
+                .and_then(|start| start.checked_add(chroma_width.checked_mul(2)?))
+                .is_some_and(|end| end <= uv.len())
+        }),
+    };
+    if usize::from(width) > y_stride {
+        return Err(DecoderError::msg(
+            "YUV 4:2:0 stride narrower than its plane",
+        ));
+    }
+    if !(fits(&frame.y, y_stride, usize::from(height)) && chroma_fits) {
+        return Err(DecoderError::msg("YUV 4:2:0 plane shorter than its rows"));
+    }
+    Ok(())
+}
+
 /// The U and V planes of NV12 chroma with `stride`-byte rows, each plane
 /// `width` samples wide; `None` when a row is missing.
 fn split_chroma(uv: &[u8], stride: usize, width: usize, rows: usize) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -570,5 +619,72 @@ mod tests {
             matrix: YuvMatrix::Bt709FullRdpegfx,
         });
         assert!(upstream_frame(short).is_err());
+    }
+
+    // Task 3.7: the GPU mode's check of a picture's planes accepts exactly
+    // what `upstream_frame` accepts, for I420 and NV12, odd sizes, padded
+    // rows, a stride narrower than its plane and planes one byte short.
+    #[test]
+    fn the_planes_check_accepts_what_upstream_frame_accepts() {
+        let i420 = |width: u32, height: u32, y_stride: u32, chroma_stride: u32, short: usize| {
+            let rows = height.div_ceil(2) as usize;
+            let plane =
+                |stride: u32, rows: usize| vec![7; (stride as usize * rows).saturating_sub(short)];
+            YuvFrame {
+                width,
+                height,
+                y: plane(y_stride, height as usize),
+                y_stride,
+                chroma: Chroma::Planar {
+                    u: plane(chroma_stride, rows),
+                    v: plane(chroma_stride, rows),
+                },
+                chroma_stride,
+                matrix: YuvMatrix::Bt709FullRdpegfx,
+            }
+        };
+        let nv12 = |width: u32, height: u32, stride: u32, short: usize| {
+            let rows = height.div_ceil(2) as usize;
+            let len = if rows == 0 {
+                0
+            } else {
+                (rows - 1) * stride as usize + width.div_ceil(2) as usize * 2
+            };
+            YuvFrame {
+                width,
+                height,
+                y: vec![3; (width * height) as usize],
+                y_stride: width,
+                chroma: Chroma::Interleaved(vec![9; len.saturating_sub(short)]),
+                chroma_stride: stride,
+                matrix: YuvMatrix::Bt709FullRdpegfx,
+            }
+        };
+        let frames = [
+            i420(16, 8, 16, 8, 0),
+            i420(17, 9, 24, 12, 0),
+            i420(17, 9, 17, 9, 0),
+            i420(17, 9, 16, 9, 0),
+            i420(17, 9, 17, 8, 0),
+            i420(17, 9, 17, 9, 1),
+            i420(70_000, 1, 70_000, 35_000, 0),
+            i420(0, 0, 0, 0, 0),
+            nv12(17, 9, 18, 0),
+            nv12(17, 9, 20, 0),
+            nv12(17, 9, 20, 1),
+            nv12(16, 1, 16, 0),
+            nv12(17, 9, 10, 0),
+        ];
+        for frame in frames {
+            assert_eq!(
+                check_planes(&frame).is_ok(),
+                upstream_frame(Picture::Planes(frame.clone())).is_ok(),
+                "{}x{}, strides {} and {}",
+                frame.width,
+                frame.height,
+                frame.y_stride,
+                frame.chroma_stride
+            );
+        }
     }
 }
