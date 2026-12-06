@@ -68,10 +68,6 @@ pub struct PictureOp {
 /// A rectangle in a surface's coordinates, right and bottom exclusive, as
 /// MS-RDPEGFX sends them (`RDPGFX_RECT16`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the graphics tap takes the update's rectangles")
-)]
 pub struct SurfaceRect {
     left: u16,
     top: u16,
@@ -140,13 +136,71 @@ impl SurfaceRect {
 
 /// A point in the session's output (the desktop the host draws).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the graphics tap places surfaces in the output")
-)]
 pub struct OutputPoint {
     pub x: u32,
     pub y: u32,
+}
+
+/// A rectangle in the session's output, right and bottom exclusive: the
+/// space of the frame store's damage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the render thread clips damage to it (task 3.4)")
+)]
+pub struct OutputRect {
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the render thread clips damage to it (task 3.4)")
+)]
+impl OutputRect {
+    /// The rectangle from `left`, `top` up to `right`, `bottom`; `None` when
+    /// it is inverted. A rectangle without area is valid and empty.
+    pub fn new(left: u32, top: u32, right: u32, bottom: u32) -> Option<Self> {
+        (left <= right && top <= bottom).then_some(Self {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+
+    pub fn left(self) -> u32 {
+        self.left
+    }
+
+    pub fn top(self) -> u32 {
+        self.top
+    }
+
+    /// The first column right of the rectangle.
+    pub fn right(self) -> u32 {
+        self.right
+    }
+
+    /// The first row below the rectangle.
+    pub fn bottom(self) -> u32 {
+        self.bottom
+    }
+
+    pub fn width(self) -> u32 {
+        self.right - self.left
+    }
+
+    pub fn height(self) -> u32 {
+        self.bottom - self.top
+    }
+
+    /// Whether the rectangle covers no pixel.
+    pub fn is_empty(self) -> bool {
+        self.width() == 0 || self.height() == 0
+    }
 }
 
 /// A picture's size in pixels.
@@ -216,6 +270,31 @@ mod tests {
     assert_no_conversion!(OutputPoint => PictureSize);
     assert_no_conversion!(PictureSize => SurfaceRect);
     assert_no_conversion!(PictureSize => OutputPoint);
+    assert_no_conversion!(SurfaceRect => OutputRect);
+    assert_no_conversion!(OutputRect => SurfaceRect);
+    assert_no_conversion!(OutputPoint => OutputRect);
+    assert_no_conversion!(PictureSize => OutputRect);
+
+    #[test]
+    fn an_output_rect_keeps_its_edges_and_knows_its_size() {
+        let rect = OutputRect::new(3, 4, 70_000, 6).expect("a valid rectangle");
+        assert_eq!(
+            (rect.left(), rect.top(), rect.right(), rect.bottom()),
+            (3, 4, 70_000, 6)
+        );
+        assert_eq!((rect.width(), rect.height()), (69_997, 2));
+        assert!(!rect.is_empty());
+    }
+
+    #[test]
+    fn an_output_rect_without_area_is_empty_and_an_inverted_one_is_refused() {
+        for (left, top, right, bottom) in [(5, 5, 5, 9), (5, 5, 9, 5), (0, 0, 0, 0)] {
+            let rect = OutputRect::new(left, top, right, bottom).expect("a valid rectangle");
+            assert!(rect.is_empty(), "{rect:?}");
+        }
+        assert_eq!(OutputRect::new(6, 0, 5, 1), None);
+        assert_eq!(OutputRect::new(0, 6, 1, 5), None);
+    }
 
     #[test]
     fn a_surface_rect_keeps_its_edges_and_knows_its_size() {

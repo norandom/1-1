@@ -8,7 +8,12 @@
 //! Upstream's `ironrdp_graphics::Region` only unions and intersects, and
 //! uses inclusive rectangles; it cannot subtract, so this one is built.
 
-use super::picture::SurfaceRect;
+use super::picture::{OutputPoint, OutputRect, SurfaceRect};
+
+/// The output column and row, exclusive, up to which an [`OutputRegion`]
+/// holds pixels: a [`Region`] has 16-bit edges. RDP desktops are far
+/// smaller.
+const OUTPUT_RANGE_END: u32 = u16::MAX as u32;
 
 /// Pixels as non-empty, pairwise disjoint rectangles.
 ///
@@ -101,6 +106,125 @@ fn cut_all(rects: &[SurfaceRect], hole: SurfaceRect) -> Vec<SurfaceRect> {
         );
     }
     kept
+}
+
+/// Pixels of the session's output: surface regions placed at their origins
+/// in the output and clipped to the frame. The render thread uploads RGBA
+/// damage only for `outside(damage)` (design "SessionPicture").
+///
+/// Kept as a [`Region`] whose rectangles are output pixels: its arithmetic
+/// does not depend on the space, and those rectangles never leave this type
+/// as `SurfaceRect`s. Output pixels from [`OUTPUT_RANGE_END`] on are never
+/// held.
+#[derive(Debug, Clone, Default)]
+pub struct OutputRegion {
+    pixels: Region,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the tap and the render thread use it (tasks 3.4, 3.7)"
+    )
+)]
+impl OutputRegion {
+    /// The pixels of every surface's region within `frame`, the surface's
+    /// pixel (x, y) being the output's pixel `origin` + (x, y). Surfaces may
+    /// overlap; one partly outside `frame` adds its visible part only.
+    pub fn from_surfaces<'a>(
+        frame: OutputRect,
+        surfaces: impl IntoIterator<Item = (OutputPoint, &'a Region)>,
+    ) -> Self {
+        let mut pixels = Region::default();
+        for (origin, region) in surfaces {
+            for &rect in region.rects() {
+                if let Some(placed) = place(origin, rect, frame) {
+                    pixels.add(placed);
+                }
+            }
+        }
+        Self { pixels }
+    }
+
+    /// Whether the region covers no pixel.
+    pub fn is_empty(&self) -> bool {
+        self.pixels.is_empty()
+    }
+
+    /// The parts of `rect` that are not in the region, as disjoint, non-empty
+    /// rectangles.
+    pub fn outside(&self, rect: OutputRect) -> Vec<OutputRect> {
+        if rect.is_empty() {
+            return Vec::new();
+        }
+        let right = rect.right().min(OUTPUT_RANGE_END);
+        let bottom = rect.bottom().min(OUTPUT_RANGE_END);
+        let mut pieces: Vec<OutputRect> = in_range(rect.left(), rect.top(), right, bottom)
+            .map(|within| {
+                self.pixels
+                    .outside(within)
+                    .into_iter()
+                    .filter_map(to_output)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Beyond the range nothing is held: right of it, then below it.
+        let beyond = [
+            OutputRect::new(
+                rect.left().max(OUTPUT_RANGE_END),
+                rect.top(),
+                rect.right(),
+                rect.bottom(),
+            ),
+            OutputRect::new(
+                rect.left(),
+                rect.top().max(OUTPUT_RANGE_END),
+                right,
+                rect.bottom(),
+            ),
+        ];
+        pieces.extend(beyond.into_iter().flatten().filter(|p| !p.is_empty()));
+        pieces
+    }
+}
+
+/// `rect` of a surface at `origin`, in output pixels, clipped to `frame` and
+/// to the range a [`Region`] holds; `None` when nothing is left. Saturating
+/// sums are exact here: a sum past `u32::MAX` is past every frame edge too.
+fn place(origin: OutputPoint, rect: SurfaceRect, frame: OutputRect) -> Option<SurfaceRect> {
+    let left = origin.x.saturating_add(u32::from(rect.left()));
+    let top = origin.y.saturating_add(u32::from(rect.top()));
+    let right = origin.x.saturating_add(u32::from(rect.right()));
+    let bottom = origin.y.saturating_add(u32::from(rect.bottom()));
+    in_range(
+        left.max(frame.left()),
+        top.max(frame.top()),
+        right.min(frame.right()).min(OUTPUT_RANGE_END),
+        bottom.min(frame.bottom()).min(OUTPUT_RANGE_END),
+    )
+    .filter(|placed| !placed.is_empty())
+}
+
+/// Output edges as a rectangle a [`Region`] can hold; `None` when inverted
+/// or past its range.
+fn in_range(left: u32, top: u32, right: u32, bottom: u32) -> Option<SurfaceRect> {
+    SurfaceRect::new(
+        u16::try_from(left).ok()?,
+        u16::try_from(top).ok()?,
+        u16::try_from(right).ok()?,
+        u16::try_from(bottom).ok()?,
+    )
+}
+
+/// A rectangle of an [`OutputRegion`]'s pixels as the output rectangle it is.
+fn to_output(rect: SurfaceRect) -> Option<OutputRect> {
+    OutputRect::new(
+        u32::from(rect.left()),
+        u32::from(rect.top()),
+        u32::from(rect.right()),
+        u32::from(rect.bottom()),
+    )
 }
 
 #[cfg(test)]
@@ -264,6 +388,217 @@ mod tests {
                         }
                     }
                     assert_eq!(region.intersects(q), has, "{context} {q:?}");
+                }
+            }
+        }
+    }
+
+    // Output regions: surface regions placed in the output.
+
+    /// The output grid of the model; the frame is smaller, so surfaces and
+    /// queries reach past it.
+    const OW: u32 = 20;
+    const OH: u32 = 16;
+    const FRAME_W: u32 = 14;
+    const FRAME_H: u32 = 10;
+
+    type OutputModel = [[bool; OW as usize]; OH as usize];
+
+    fn out(left: u32, top: u32, right: u32, bottom: u32) -> OutputRect {
+        OutputRect::new(left, top, right, bottom).expect("a valid rectangle")
+    }
+
+    fn at(x: u32, y: u32) -> OutputPoint {
+        OutputPoint { x, y }
+    }
+
+    fn frame() -> OutputRect {
+        out(0, 0, FRAME_W, FRAME_H)
+    }
+
+    fn region_of(rects: &[SurfaceRect]) -> Region {
+        let mut region = Region::default();
+        for &r in rects {
+            region.add(r);
+        }
+        region
+    }
+
+    fn out_contains(rect: OutputRect, x: u32, y: u32) -> bool {
+        (rect.left()..rect.right()).contains(&x) && (rect.top()..rect.bottom()).contains(&y)
+    }
+
+    fn out_count(rects: &[OutputRect], x: u32, y: u32) -> usize {
+        rects.iter().filter(|r| out_contains(**r, x, y)).count()
+    }
+
+    fn out_area(rects: &[OutputRect]) -> u64 {
+        rects
+            .iter()
+            .map(|r| u64::from(r.width()) * u64::from(r.height()))
+            .sum()
+    }
+
+    fn overlap(a: OutputRect, b: OutputRect) -> bool {
+        a.left().max(b.left()) < a.right().min(b.right())
+            && a.top().max(b.top()) < a.bottom().min(b.bottom())
+    }
+
+    /// The pixels of the frame the region holds.
+    fn held_area(held: &OutputRegion) -> u64 {
+        u64::from(FRAME_W * FRAME_H) - out_area(&held.outside(frame()))
+    }
+
+    #[test]
+    fn surface_regions_are_placed_at_their_origins() {
+        let a = region_of(&[rect(0, 0, 2, 2)]);
+        let b = region_of(&[rect(1, 1, 3, 2)]);
+        let held = OutputRegion::from_surfaces(frame(), [(at(1, 1), &a), (at(6, 4), &b)]);
+        assert!(!held.is_empty());
+        assert_eq!(held_area(&held), 4 + 2);
+        assert!(held.outside(out(1, 1, 3, 3)).is_empty(), "a at (1, 1)");
+        assert!(held.outside(out(7, 5, 9, 6)).is_empty(), "b at (7, 5)");
+        assert_eq!(held.outside(out(0, 0, 1, 1)), vec![out(0, 0, 1, 1)]);
+        assert_eq!(held.outside(out(6, 5, 7, 6)), vec![out(6, 5, 7, 6)]);
+    }
+
+    #[test]
+    fn a_surface_partly_outside_the_frame_holds_only_its_visible_part() {
+        let s = region_of(&[rect(0, 0, 6, 6)]);
+        let held = OutputRegion::from_surfaces(frame(), [(at(11, 7), &s)]);
+        assert_eq!(held_area(&held), 3 * 3);
+        assert!(held.outside(out(11, 7, 14, 10)).is_empty());
+        let beyond = out(14, 10, 17, 13);
+        assert_eq!(held.outside(beyond), vec![beyond], "nothing past the frame");
+    }
+
+    #[test]
+    fn surfaces_outside_the_frame_or_past_the_coordinate_range_hold_nothing() {
+        let s = region_of(&[rect(0, 0, 6, 6)]);
+        let held = OutputRegion::from_surfaces(
+            frame(),
+            [
+                (at(FRAME_W, 0), &s),
+                (at(0, FRAME_H), &s),
+                (at(u32::MAX - 2, 0), &s),
+                (at(0, u32::MAX), &s),
+            ],
+        );
+        assert!(held.is_empty());
+        assert_eq!(held.outside(frame()), vec![frame()]);
+    }
+
+    #[test]
+    fn overlapping_surfaces_hold_their_union_and_empty_regions_nothing() {
+        let a = region_of(&[rect(0, 0, 4, 4)]);
+        let b = region_of(&[rect(0, 0, 4, 4)]);
+        let empty = Region::default();
+        let held = OutputRegion::from_surfaces(
+            frame(),
+            [(at(0, 0), &a), (at(2, 2), &b), (at(5, 5), &empty)],
+        );
+        assert_eq!(held_area(&held), 16 + 16 - 4);
+
+        let none = OutputRegion::from_surfaces(frame(), [(at(3, 3), &empty)]);
+        assert!(none.is_empty());
+        assert!(OutputRegion::default().is_empty());
+        assert!(OutputRegion::default().outside(out(2, 2, 2, 5)).is_empty());
+    }
+
+    #[test]
+    fn output_past_the_surface_coordinate_range_is_never_held() {
+        let s = region_of(&[rect(0, 0, 10, 10)]);
+        let big = out(0, 0, 100_000, 100_000);
+        let held = OutputRegion::from_surfaces(big, [(at(65_530, 65_530), &s)]);
+        assert!(!held.is_empty());
+        // Held: the 5x5 pixels from 65530 below the range's end, 65535.
+        let q = out(65_528, 65_528, 70_000, 65_536);
+        let outside = held.outside(q);
+        assert_eq!(out_area(&outside), out_area(&[q]) - 25);
+        assert!(outside.iter().all(|r| !r.is_empty()));
+        assert!(outside.iter().all(|r| r.left() >= q.left()
+            && r.right() <= q.right()
+            && r.top() >= q.top()
+            && r.bottom() <= q.bottom()));
+        let hole = out(65_530, 65_530, 65_535, 65_535);
+        assert!(outside.iter().all(|r| !overlap(*r, hole)));
+        for (i, a) in outside.iter().enumerate() {
+            for b in &outside[i + 1..] {
+                assert!(!overlap(*a, *b), "{a:?} {b:?}");
+            }
+        }
+        // Wholly past the range: the rectangle itself.
+        let far = out(70_000, 0, 70_010, 5);
+        assert_eq!(held.outside(far), vec![far]);
+    }
+
+    impl Rng {
+        /// Any output rectangle on the model's grid, empty ones included.
+        fn out_rect(&mut self) -> OutputRect {
+            let (a, b) = (self.out_upto(OW), self.out_upto(OW));
+            let (c, d) = (self.out_upto(OH), self.out_upto(OH));
+            out(a.min(b), c.min(d), a.max(b), c.max(d))
+        }
+
+        fn out_upto(&mut self, max: u32) -> u32 {
+            u32::from(self.upto(u16::try_from(max).expect("a small grid")))
+        }
+    }
+
+    #[test]
+    fn outside_matches_a_bitmap_model_of_placed_surfaces() {
+        for seed in 1..=60_u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let count = rng.upto(3);
+            let mut surfaces = Vec::new();
+            for _ in 0..count {
+                let origin = at(rng.out_upto(OW - 2), rng.out_upto(OH - 2));
+                let mut region = Region::default();
+                for _ in 0..rng.upto(4) {
+                    let r = rng.rect();
+                    if rng.next().is_multiple_of(3) {
+                        region.subtract(r);
+                    } else {
+                        region.add(r);
+                    }
+                }
+                surfaces.push((origin, region));
+            }
+            let held = OutputRegion::from_surfaces(
+                frame(),
+                surfaces.iter().map(|(origin, region)| (*origin, region)),
+            );
+
+            let mut model: OutputModel = [[false; OW as usize]; OH as usize];
+            for (origin, region) in &surfaces {
+                for r in region.rects() {
+                    for y in r.top()..r.bottom() {
+                        for x in r.left()..r.right() {
+                            let (ox, oy) = (origin.x + u32::from(x), origin.y + u32::from(y));
+                            if ox < FRAME_W && oy < FRAME_H {
+                                model[oy as usize][ox as usize] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let any = model.iter().flatten().any(|&held| held);
+            assert_eq!(held.is_empty(), !any, "seed {seed}");
+
+            for _ in 0..20 {
+                let q = rng.out_rect();
+                let outside = held.outside(q);
+                assert!(outside.iter().all(|r| !r.is_empty()), "seed {seed} {q:?}");
+                for y in 0..OH {
+                    for x in 0..OW {
+                        let expected =
+                            usize::from(out_contains(q, x, y) && !model[y as usize][x as usize]);
+                        assert_eq!(
+                            out_count(&outside, x, y),
+                            expected,
+                            "seed {seed} {q:?} at ({x}, {y})"
+                        );
+                    }
                 }
             }
         }

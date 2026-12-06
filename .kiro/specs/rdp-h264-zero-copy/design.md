@@ -303,9 +303,15 @@ impl Region {
 
 ##### Service Interface (session side, on `SharedFrame`)
 ```rust
+// As built in task 3.3: the push is on the write guard, so damage, pictures and held
+// region of one graphics frame are written in one locked section. The held region is in
+// output coordinates (`OutputRegion`). The queue is bounded (16 pictures, about 64 MiB):
+// a push goes through whole or hands everything back, and the writer asks first with
+// `SharedFrame::has_room_for`. `Update` also carries the receipt time of task 1.3.
+impl WriteGuard<'_> {
+    pub fn push_pictures(&mut self, ops: Vec<PictureOp>, held: OutputRegion) -> Result<(), QueueFull>;
+}
 impl SharedFrame {
-    /// Queues pictures and replaces the held region, atomically with the pending damage.
-    pub fn push_pictures(&self, ops: Vec<PictureOp>, held: Region);
     /// The pixels of `region` as shown, RGBA. Blocks until the render thread answers.
     pub fn read_back(&self, region: &Region, wait: Duration) -> Result<Vec<RectPixels>, ReadBackError>;
 }

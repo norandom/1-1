@@ -4,6 +4,30 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
+use std::{fmt, mem};
+
+use super::picture::PictureOp;
+use super::region::OutputRegion;
+
+/// At most this many pictures wait for the render thread. A minimized window
+/// or a stalled renderer takes nothing, and each picture holds megabytes of
+/// planes or a decoder surface. The writer asks
+/// ([`SharedFrame::has_room_for`]) before it chooses the GPU for an update.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tap queues pictures (task 3.7)")
+)]
+pub const MAX_QUEUED_PICTURES: usize = 16;
+
+/// And at most about this many bytes of them, estimated as 4:2:0 planes of
+/// each picture's size. An empty queue takes one push of any byte size
+/// (within [`MAX_QUEUED_PICTURES`]), so a session with very large pictures
+/// can still use the GPU.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tap queues pictures (task 3.7)")
+)]
+pub const MAX_QUEUED_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Times to the presented picture kept per connection: the latest this
 /// many, at most 256 KiB, about four and a half minutes at 60 presents a
@@ -49,6 +73,51 @@ pub struct Damage {
     pub data: Vec<u8>,
 }
 
+/// What the render thread takes in one step ([`SharedFrame::take_update`]):
+/// all three as of the same moment of the writer's sections.
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the render thread takes updates (task 3.4)")
+)]
+pub(super) struct Update {
+    /// The RGBA damage since the last take, as
+    /// [`SharedFrame::take_damage_received`] gives it.
+    pub damage: Option<Damage>,
+    /// When the oldest data of the damage or of the pictures was received.
+    pub received: Option<Instant>,
+    /// The pictures queued since the last take, in arrival order.
+    pub pictures: Vec<PictureOp>,
+    /// The output pixels whose newest content is a picture, as the last
+    /// section included here left them. Damage is uploaded outside it.
+    pub held: OutputRegion,
+}
+
+/// A push the picture queue cannot take ([`MAX_QUEUED_PICTURES`],
+/// [`MAX_QUEUED_BYTES`]). Nothing changed: the pictures and the held region
+/// come back, and the writer converts those pictures on the CPU instead.
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tap queues pictures (task 3.7)")
+)]
+pub struct QueueFull {
+    pub ops: Vec<PictureOp>,
+    pub held: OutputRegion,
+}
+
+impl fmt::Display for QueueFull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the session's picture queue cannot take {} more pictures",
+            self.ops.len()
+        )
+    }
+}
+
+impl std::error::Error for QueueFull {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Region {
     x0: u32,
@@ -77,8 +146,18 @@ struct SharedFrameInner {
     damage: Option<Region>,
     /// The frame was replaced (first frame, resize, reactivation).
     full: bool,
-    /// When the data of the oldest damage not yet taken was received.
+    /// When the data of the oldest damage or picture not yet taken was
+    /// received.
     received: Option<Instant>,
+    /// Pictures pushed since the last `take_update`, in arrival order.
+    pictures: Vec<PictureOp>,
+    /// The output pixels whose newest content is a picture, as the writer
+    /// last set them; replaced, never merged.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the render thread takes it (task 3.4)")
+    )]
+    held: OutputRegion,
 }
 
 /// A session's picture on the native path: written by the session actor,
@@ -88,6 +167,11 @@ struct SharedFrameInner {
 /// under one lock (`begin_write`), and the render thread copies only the
 /// damaged rectangle (`take_damage`). Every change rings the render thread's
 /// `Wake` once the store is registered.
+///
+/// A session with H.264 pictures on the GPU also queues them, with the held
+/// region, in the same locked section as its damage
+/// ([`WriteGuard::push_pictures`]); the render thread takes all three in
+/// one step (`take_update`, spec rdp-h264-zero-copy, requirement 1.3).
 pub struct SharedFrame {
     /// Also rung on every change: the native layer's render thread.
     wake: std::sync::OnceLock<Arc<super::native_layer::Wake>>,
@@ -172,13 +256,38 @@ impl WriteGuard<'_> {
         true
     }
 
-    /// The data of the damage written so far under this guard was received
-    /// at `at`. The oldest time of damage not yet taken is kept; without
-    /// pending damage there is nothing to time and `at` is dropped.
+    /// The data of the damage and pictures written so far under this guard
+    /// was received at `at`. The oldest time of what is not yet taken is
+    /// kept; without pending damage or pictures there is nothing to time and
+    /// `at` is dropped.
     pub fn note_received(&mut self, at: Instant) {
-        if self.inner.damage.is_some() {
+        if self.inner.damage.is_some() || !self.inner.pictures.is_empty() {
             self.inner.received = Some(self.inner.received.map_or(at, |kept| kept.min(at)));
         }
+    }
+
+    /// Queues `ops` behind the pictures not yet taken and replaces the held
+    /// region with `held`: the output pixels whose newest content is a
+    /// picture once this section's writes are done. The render thread takes
+    /// them together with this section's damage
+    /// ([`SharedFrame::take_update`]).
+    ///
+    /// All or nothing: when the queue cannot take `ops`, nothing changes and
+    /// both come back in [`QueueFull`], so the store never holds pixels for
+    /// a picture it did not queue. An empty `ops` always fits and replaces
+    /// the held region alone. Like damage, the pictures are announced by the
+    /// section's one [`SharedFrame::mark_dirty`] after the guard is dropped.
+    pub fn push_pictures(
+        &mut self,
+        ops: Vec<PictureOp>,
+        held: OutputRegion,
+    ) -> Result<(), QueueFull> {
+        if !fits(&self.inner.pictures, &ops) {
+            return Err(QueueFull { ops, held });
+        }
+        self.inner.pictures.extend(ops);
+        self.inner.held = held;
+        Ok(())
     }
 
     pub fn width(&self) -> u32 {
@@ -201,6 +310,8 @@ impl SharedFrame {
                 damage: None,
                 full: false,
                 received: None,
+                pictures: Vec::new(),
+                held: OutputRegion::default(),
             }),
             dirty: AtomicBool::new(false),
             version: AtomicU64::new(0),
@@ -275,12 +386,55 @@ impl SharedFrame {
 
     /// [`Self::take_damage`] with the time its oldest data was received,
     /// `None` when the writer gave none. Taking ends that time.
+    ///
+    /// Like [`Self::take_damage`] and [`Self::take_full`], it leaves queued
+    /// pictures and the held region for [`Self::take_update`], and the
+    /// receipt time too when there is no damage to take it with.
     pub fn take_damage_received(&self) -> Option<(Damage, Option<Instant>)> {
         let mut inner = self.inner.lock().unwrap();
-        let received = inner.received.take();
         let region = inner.damage.take()?;
-        let full = std::mem::take(&mut inner.full);
+        let received = inner.received.take();
+        let full = mem::take(&mut inner.full);
         Some((copy_region(&inner, region, full), received))
+    }
+
+    /// The damage, the pictures and the held region in one step, as of one
+    /// moment of the writer's sections: the damage as
+    /// [`Self::take_damage_received`] gives it, the pictures queued since
+    /// the last take in arrival order, and the held region as the last of
+    /// those sections left it. The held region is state, not a queue: every
+    /// take returns it, changed or not (empty until a writer sets one).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the render thread takes updates (task 3.4)")
+    )]
+    pub(super) fn take_update(&self) -> Update {
+        let mut inner = self.inner.lock().unwrap();
+        let damage = match inner.damage.take() {
+            Some(region) => {
+                let full = mem::take(&mut inner.full);
+                Some(copy_region(&inner, region, full))
+            }
+            None => None,
+        };
+        Update {
+            damage,
+            received: inner.received.take(),
+            pictures: mem::take(&mut inner.pictures),
+            held: inner.held.clone(),
+        }
+    }
+
+    /// Whether the picture queue would take `ops` now. The writer asks
+    /// before it chooses the GPU for an update and converts on the CPU when
+    /// not. The render thread only empties the queue, so the answer holds
+    /// until the one writer pushes.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the tap queues pictures (task 3.7)")
+    )]
+    pub fn has_room_for(&self, ops: &[PictureOp]) -> bool {
+        fits(&self.inner.lock().unwrap().pictures, ops)
     }
 
     /// The picture with damage received at `received` was presented now.
@@ -329,6 +483,34 @@ impl SharedFrame {
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::Relaxed)
     }
+}
+
+/// Whether a queue holding `queued` takes `more` as well
+/// ([`MAX_QUEUED_PICTURES`], [`MAX_QUEUED_BYTES`]).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tap queues pictures (task 3.7)")
+)]
+fn fits(queued: &[PictureOp], more: &[PictureOp]) -> bool {
+    if more.is_empty() {
+        return true;
+    }
+    let count = queued.len().saturating_add(more.len());
+    let bytes = estimated_bytes(queued).saturating_add(estimated_bytes(more));
+    count <= MAX_QUEUED_PICTURES && (queued.is_empty() || bytes <= MAX_QUEUED_BYTES)
+}
+
+/// The bytes of 4:2:0 planes of each picture's size.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tap queues pictures (task 3.7)")
+)]
+fn estimated_bytes(ops: &[PictureOp]) -> u64 {
+    ops.iter().fold(0, |sum: u64, op| {
+        let size = op.picture.size();
+        let luma = u64::from(size.width) * u64::from(size.height);
+        sum.saturating_add(luma.saturating_add(luma / 2))
+    })
 }
 
 fn copy_region(inner: &SharedFrameInner, region: Region, full: bool) -> Damage {
@@ -679,3 +861,6 @@ mod tests {
 // Tests written to protect this file before it is reduced live in a file of their own.
 #[cfg(test)]
 mod protect;
+
+#[cfg(test)]
+mod picture_tests;

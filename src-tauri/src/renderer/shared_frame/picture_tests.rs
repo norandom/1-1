@@ -1,0 +1,470 @@
+//! Pictures and the held region in the frame store (spec rdp-h264-zero-copy,
+//! task 3.3): written with the pending damage in one section, taken with it
+//! in one step.
+
+use std::thread;
+
+use super::*;
+use crate::renderer::native_layer::Wake;
+use crate::renderer::picture::{OutputPoint, OutputRect, Picture, PictureOp, SurfaceRect, View};
+use crate::renderer::region::{OutputRegion, Region};
+use crate::renderer::yuv::{Chroma, YuvFrame, YuvMatrix};
+
+/// A picture of `width` x `height` pixels whose planes are not filled: the
+/// frame store looks at the size only.
+fn picture(width: u32, height: u32) -> Arc<Picture> {
+    Arc::new(Picture::Planes(YuvFrame {
+        width,
+        height,
+        y: Vec::new(),
+        y_stride: width,
+        chroma: Chroma::Planar {
+            u: Vec::new(),
+            v: Vec::new(),
+        },
+        chroma_stride: width.div_ceil(2),
+        matrix: YuvMatrix::Bt709FullRdpegfx,
+    }))
+}
+
+/// An operation tagged with `seq` (its one rectangle's left edge).
+fn op_with(seq: u16, picture: Arc<Picture>) -> PictureOp {
+    PictureOp {
+        picture,
+        view: View::Avc420,
+        surface_origin: OutputPoint { x: 0, y: 0 },
+        rects: vec![SurfaceRect::new(seq, 0, seq + 1, 1).expect("a valid rectangle")],
+    }
+}
+
+fn op(seq: u16) -> PictureOp {
+    op_with(seq, picture(2, 2))
+}
+
+fn seqs(update: &Update) -> Vec<u16> {
+    update
+        .pictures
+        .iter()
+        .map(|op| op.rects[0].left())
+        .collect()
+}
+
+/// The whole frame of a store made `width` x `height`. Not asked of the
+/// store: tests call it while they hold the write guard.
+fn frame(width: u32, height: u32) -> OutputRect {
+    OutputRect::new(0, 0, width, height).expect("a valid rectangle")
+}
+
+/// The frame of the 4 x 2 stores most tests use.
+fn small() -> OutputRect {
+    frame(4, 2)
+}
+
+/// The held region of the one output pixel (`x`, `y`).
+fn held_pixel(frame: OutputRect, x: u32, y: u32) -> OutputRegion {
+    let mut one = Region::default();
+    one.add(SurfaceRect::new(0, 0, 1, 1).expect("a valid rectangle"));
+    OutputRegion::from_surfaces(frame, [(OutputPoint { x, y }, &one)])
+}
+
+fn holds(held: &OutputRegion, x: u32, y: u32) -> bool {
+    let pixel = OutputRect::new(x, y, x + 1, y + 1).expect("a valid rectangle");
+    held.outside(pixel).is_empty()
+}
+
+/// How many pixels of the frame the region holds.
+fn held_area(frame: OutputRect, held: &OutputRegion) -> u64 {
+    let area = |r: &OutputRect| u64::from(r.width()) * u64::from(r.height());
+    area(&frame) - held.outside(frame).iter().map(area).sum::<u64>()
+}
+
+fn generation(wake: &Wake) -> u64 {
+    // Returns at once: the generation is never `u64::MAX` here.
+    wake.wait(u64::MAX, Duration::ZERO)
+}
+
+#[test]
+fn take_update_gives_damage_pictures_and_held_region_in_one_step() {
+    let sf = SharedFrame::new(4, 2);
+    let at = Instant::now();
+    let mut guard = sf.begin_write();
+    guard.update_rect(1, 0, 2, 1, &[7; 8], 8);
+    guard
+        .push_pictures(vec![op(1), op(2)], held_pixel(small(), 3, 1))
+        .expect("room");
+    guard.note_received(at);
+    drop(guard);
+    sf.mark_dirty();
+
+    let update = sf.take_update();
+    let damage = update.damage.as_ref().expect("damage");
+    assert_eq!(
+        (damage.x, damage.y, damage.width, damage.height),
+        (1, 0, 2, 1)
+    );
+    assert_eq!(damage.data, vec![7; 8]);
+    assert_eq!(update.received, Some(at));
+    assert_eq!(seqs(&update), vec![1, 2], "arrival order");
+    assert!(holds(&update.held, 3, 1));
+    assert_eq!(held_area(small(), &update.held), 1);
+
+    // Taken: the held region stays, the rest is gone.
+    let again = sf.take_update();
+    assert!(again.damage.is_none());
+    assert!(again.received.is_none());
+    assert!(again.pictures.is_empty());
+    assert!(holds(&again.held, 3, 1));
+}
+
+#[test]
+fn take_update_with_only_damage_keeps_the_held_region() {
+    let sf = SharedFrame::new(4, 2);
+    let mut guard = sf.begin_write();
+    guard
+        .push_pictures(Vec::new(), held_pixel(small(), 0, 1))
+        .expect("an empty push always fits");
+    drop(guard);
+    let _ = sf.take_update();
+
+    let mut guard = sf.begin_write();
+    guard.update_rect(2, 0, 2, 1, &[3; 8], 8);
+    drop(guard);
+    sf.mark_dirty();
+
+    let update = sf.take_update();
+    let damage = update.damage.expect("damage");
+    assert_eq!((damage.x, damage.width), (2, 2));
+    assert!(update.pictures.is_empty());
+    assert!(holds(&update.held, 0, 1));
+    assert_eq!(held_area(small(), &update.held), 1);
+}
+
+#[test]
+fn take_update_with_only_pictures_has_no_damage() {
+    let sf = SharedFrame::new(4, 2);
+    let mut guard = sf.begin_write();
+    guard
+        .push_pictures(vec![op(5)], held_pixel(small(), 2, 0))
+        .expect("room");
+    drop(guard);
+    sf.mark_dirty();
+
+    let update = sf.take_update();
+    assert!(update.damage.is_none());
+    assert_eq!(seqs(&update), vec![5]);
+    assert!(holds(&update.held, 2, 0));
+}
+
+#[test]
+fn take_update_with_only_a_changed_held_region() {
+    let sf = SharedFrame::new(4, 2);
+    let mut guard = sf.begin_write();
+    guard
+        .push_pictures(vec![op(1)], held_pixel(small(), 2, 0))
+        .expect("room");
+    drop(guard);
+    let _ = sf.take_update();
+
+    let mut guard = sf.begin_write();
+    guard
+        .push_pictures(Vec::new(), held_pixel(small(), 3, 1))
+        .expect("an empty push always fits");
+    drop(guard);
+
+    let update = sf.take_update();
+    assert!(update.damage.is_none());
+    assert!(update.pictures.is_empty());
+    assert!(holds(&update.held, 3, 1));
+    assert!(!holds(&update.held, 2, 0), "replaced, not added");
+}
+
+#[test]
+fn take_update_with_nothing_pending() {
+    let sf = SharedFrame::new(4, 2);
+    let update = sf.take_update();
+    assert!(update.damage.is_none());
+    assert!(update.received.is_none());
+    assert!(update.pictures.is_empty());
+    assert!(update.held.is_empty());
+}
+
+#[test]
+fn take_update_takes_the_same_damage_and_time_as_take_damage_received() {
+    let write = |sf: &SharedFrame, at: Instant| {
+        let mut guard = sf.begin_write();
+        guard.update_rect(0, 0, 2, 1, &[1; 8], 8);
+        guard.update_rect(1, 1, 2, 1, &[2; 8], 8);
+        guard.note_received(at);
+        drop(guard);
+        sf.mark_dirty();
+    };
+    let at = Instant::now();
+    let (old, new) = (SharedFrame::new(4, 2), SharedFrame::new(4, 2));
+    write(&old, at);
+    write(&new, at);
+    let (damage, received) = old.take_damage_received().expect("damage");
+    let update = new.take_update();
+    assert_eq!(update.damage, Some(damage));
+    assert_eq!(update.received, received);
+    assert_eq!(received, Some(at));
+}
+
+#[test]
+fn the_older_calls_leave_pictures_and_held_region_for_take_update() {
+    let sf = SharedFrame::new(4, 2);
+    let mut guard = sf.begin_write();
+    guard.update_rect(0, 0, 2, 1, &[9; 8], 8);
+    guard
+        .push_pictures(vec![op(1), op(2)], held_pixel(small(), 1, 1))
+        .expect("room");
+    drop(guard);
+    sf.mark_dirty();
+
+    let full = sf.take_full();
+    assert!(full.full);
+    let damage = sf.take_damage().expect("the damage is still pending");
+    assert_eq!((damage.x, damage.width), (0, 2));
+    assert_eq!(sf.take_damage(), None);
+
+    let update = sf.take_update();
+    assert!(update.damage.is_none(), "taken by take_damage");
+    assert_eq!(seqs(&update), vec![1, 2], "not dropped");
+    assert!(holds(&update.held, 1, 1));
+}
+
+#[test]
+fn a_picture_only_update_keeps_its_receipt_time_for_take_update() {
+    let sf = SharedFrame::new(4, 2);
+    let at = Instant::now();
+    let mut guard = sf.begin_write();
+    guard
+        .push_pictures(vec![op(1)], held_pixel(small(), 0, 0))
+        .expect("room");
+    guard.note_received(at);
+    drop(guard);
+    sf.mark_dirty();
+
+    assert_eq!(sf.take_damage_received(), None, "no damage");
+    let update = sf.take_update();
+    assert_eq!(
+        update.received,
+        Some(at),
+        "the time stayed with the picture"
+    );
+    assert_eq!(seqs(&update), vec![1]);
+}
+
+#[test]
+fn the_writer_asks_before_pushing_and_the_queue_takes_more_after_a_take() {
+    let sf = SharedFrame::new(4, 2);
+    let mut seq = 0;
+    while sf.has_room_for(&[op(seq)]) {
+        let mut guard = sf.begin_write();
+        guard
+            .push_pictures(vec![op(seq)], held_pixel(small(), 0, 0))
+            .expect("the frame said there was room");
+        seq += 1;
+        assert!(usize::from(seq) <= MAX_QUEUED_PICTURES, "bounded");
+    }
+    assert_eq!(usize::from(seq), MAX_QUEUED_PICTURES);
+
+    // At the bound: refused as a whole, nothing changes, all comes back.
+    let mut guard = sf.begin_write();
+    let refused = guard
+        .push_pictures(vec![op(100)], held_pixel(small(), 3, 1))
+        .expect_err("full");
+    assert_eq!(refused.ops.len(), 1);
+    assert_eq!(refused.ops[0].rects[0].left(), 100);
+    assert!(holds(&refused.held, 3, 1));
+    // An empty push still replaces the held region.
+    guard
+        .push_pictures(Vec::new(), held_pixel(small(), 2, 1))
+        .expect("an empty push always fits");
+    drop(guard);
+
+    let update = sf.take_update();
+    assert_eq!(update.pictures.len(), MAX_QUEUED_PICTURES);
+    assert!(holds(&update.held, 2, 1));
+    assert!(
+        !holds(&update.held, 3, 1),
+        "the refused region was not kept"
+    );
+
+    assert!(sf.has_room_for(&[op(101)]));
+    let mut guard = sf.begin_write();
+    guard
+        .push_pictures(vec![op(101)], held_pixel(small(), 0, 0))
+        .expect("room again");
+}
+
+#[test]
+fn the_byte_bound_refuses_large_pictures_once_the_queue_holds_any() {
+    let sf = SharedFrame::new(4, 2);
+    // About 96 MiB of planes: above the byte bound, yet an empty queue
+    // takes it, or such a session could never use the GPU.
+    let huge = || op_with(1, picture(8192, 8192));
+    assert!(sf.has_room_for(&[huge()]));
+    let mut guard = sf.begin_write();
+    guard
+        .push_pictures(vec![huge()], held_pixel(small(), 0, 0))
+        .expect("an empty queue takes one large update");
+    assert!(
+        guard
+            .push_pictures(vec![op(2)], OutputRegion::default())
+            .is_err()
+    );
+    drop(guard);
+    assert!(!sf.has_room_for(&[op(2)]));
+
+    let _ = sf.take_update();
+    // Two pictures that fit alone but not together.
+    let half = || op_with(3, picture(4096, 4096)); // about 24 MiB each
+    let mut guard = sf.begin_write();
+    guard
+        .push_pictures(vec![half(), half()], OutputRegion::default())
+        .expect("48 MiB fit");
+    assert!(
+        guard
+            .push_pictures(vec![half()], OutputRegion::default())
+            .is_err()
+    );
+}
+
+#[test]
+fn a_write_section_wakes_the_render_thread_once() {
+    let sf = SharedFrame::new(4, 2);
+    let wake = Arc::new(Wake::default());
+    sf.set_wake(Arc::clone(&wake));
+    let before = generation(&wake);
+
+    let mut guard = sf.begin_write();
+    guard.update_rect(0, 0, 2, 1, &[1; 8], 8);
+    guard
+        .push_pictures(vec![op(1), op(2), op(3)], held_pixel(small(), 0, 0))
+        .expect("room");
+    drop(guard);
+    assert_eq!(generation(&wake), before, "pushing alone does not wake");
+    sf.mark_dirty();
+    assert_eq!(generation(&wake), before + 1, "one wake for the section");
+}
+
+#[test]
+fn queued_pictures_are_released_with_the_frame() {
+    let sf = SharedFrame::new(4, 2);
+    let shared = picture(2, 2);
+    let mut guard = sf.begin_write();
+    guard
+        .push_pictures(
+            vec![op_with(1, Arc::clone(&shared))],
+            OutputRegion::default(),
+        )
+        .expect("room");
+    drop(guard);
+    assert_eq!(Arc::strong_count(&shared), 2);
+    drop(sf);
+    assert_eq!(Arc::strong_count(&shared), 1);
+}
+
+/// Damage, pictures and the held region are always taken as of one point
+/// in the writer's sections. Section `seq` writes pixel `seq` (row-major)
+/// with a value of its own, queues a picture tagged `seq` and holds exactly
+/// that pixel.
+#[test]
+fn damage_pictures_and_held_region_are_taken_consistently_under_concurrent_writes() {
+    const SIDE: u32 = 64;
+    const SECTIONS: u16 = 3000; // below SIDE * SIDE: every section has its pixel
+    let pixel = |seq: u16| (u32::from(seq) % SIDE, u32::from(seq) / SIDE);
+    let value = |seq: u16| (u32::from(seq) + 1).to_le_bytes();
+
+    let sf = SharedFrame::new(SIDE, SIDE);
+    let writer = {
+        let sf = Arc::clone(&sf);
+        thread::spawn(move || {
+            let mut refusals = 0_u32;
+            for seq in 0..SECTIONS {
+                let (x, y) = pixel(seq);
+                loop {
+                    let mut guard = sf.begin_write();
+                    match guard.push_pictures(vec![op(seq)], held_pixel(frame(SIDE, SIDE), x, y)) {
+                        Ok(()) => {
+                            let (x16, y16) = (
+                                u16::try_from(x).expect("small"),
+                                u16::try_from(y).expect("small"),
+                            );
+                            guard.update_rect(x16, y16, 1, 1, &value(seq), 4);
+                            break;
+                        }
+                        Err(_) => {
+                            drop(guard);
+                            refusals += 1;
+                            thread::yield_now();
+                        }
+                    }
+                }
+                sf.mark_dirty();
+            }
+            refusals
+        })
+    };
+
+    let mut next: u16 = 0;
+    let mut last: Option<u16> = None;
+    let mut takes = 0_u32;
+    while next < SECTIONS {
+        let update = sf.take_update();
+        takes += 1;
+        let got = seqs(&update);
+        let expected: Vec<u16> = (next..next + u16::try_from(got.len()).expect("few")).collect();
+        assert_eq!(got, expected, "in order, no gaps, no duplicates");
+
+        if let Some(&newest) = got.last() {
+            last = Some(newest);
+            let damage = update.damage.as_ref().expect("a section left damage");
+            for seq in next..=newest {
+                let (x, y) = pixel(seq);
+                assert!(
+                    (damage.x..damage.x + damage.width).contains(&x)
+                        && (damage.y..damage.y + damage.height).contains(&y),
+                    "section {seq} is in the damage {damage:?}"
+                );
+            }
+            for dy in 0..damage.height {
+                for dx in 0..damage.width {
+                    let (x, y) = (damage.x + dx, damage.y + dy);
+                    let seq = y * SIDE + x;
+                    let at = ((dy * damage.width + dx) * 4) as usize;
+                    let shown = &damage.data[at..at + 4];
+                    if seq <= u32::from(newest) {
+                        let seq = u16::try_from(seq).expect("small");
+                        assert_eq!(shown, value(seq), "section {seq} written");
+                    } else {
+                        assert_eq!(shown, [0; 4], "pixel {seq} from a later section");
+                    }
+                }
+            }
+            next = newest + 1;
+        } else {
+            assert!(update.damage.is_none(), "damage without its picture");
+        }
+
+        match last {
+            Some(newest) => {
+                let (x, y) = pixel(newest);
+                assert!(holds(&update.held, x, y), "held region of section {newest}");
+                assert_eq!(held_area(frame(SIDE, SIDE), &update.held), 1);
+            }
+            None => assert!(update.held.is_empty()),
+        }
+    }
+    let refusals = writer.join().expect("the writer finishes");
+
+    let rest = sf.take_update();
+    assert!(
+        rest.damage.is_none() && rest.pictures.is_empty(),
+        "nothing lost"
+    );
+    let (x, y) = pixel(SECTIONS - 1);
+    assert!(holds(&rest.held, x, y));
+    // Not an assertion (scheduling decides): shows whether the bound was hit.
+    println!("{takes} takes, {refusals} refused pushes");
+}
