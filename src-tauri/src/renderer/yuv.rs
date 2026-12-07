@@ -399,6 +399,7 @@ impl Plane {
             format: format.texture_format(),
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&Default::default());
         Self {
@@ -467,6 +468,11 @@ struct RowUpload {
 /// gets exactly `bytes_per_row * rows` bytes: a plane whose last row is cut
 /// at the visible width (as decoders may hand it) has that row uploaded on
 /// its own, with `row_bytes` as its pitch.
+///
+/// wgpu-core 31.0.1 copies only `row_bytes` of each row (`write_texture_inner`
+/// in `device/queue.rs`), so one upload of the whole plane would do now; the
+/// split is kept so that the upgrade to 31 changes nothing here, and can go
+/// together with `session_picture::piece_uploads`.
 ///
 /// `len` must hold the rows and `stride` must be at least `row_bytes` (see
 /// `check_planes`); otherwise the rows that are missing get no upload.
@@ -664,8 +670,8 @@ impl YuvConverter {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("yuv-convert"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("yuv-convert"),
@@ -689,7 +695,7 @@ impl YuvConverter {
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
@@ -721,12 +727,12 @@ impl YuvConverter {
     ///
     /// `target` must have the converter's format and allow rendering; the
     /// views must be at least as large as `planes.visible` (chroma: halved,
-    /// rounded up). This call cannot check the views' sizes, because a wgpu
-    /// 24 view does not expose its size: the caller that makes the views
-    /// (the import of a decoder's surface) must check them against the
-    /// textures it creates. The work is submitted before this returns, so
-    /// the next call may change the converter's uniforms and the views'
-    /// contents.
+    /// rounded up). This call does not check the views' sizes (wgpu 24 gave
+    /// no way to; since wgpu 26 `TextureView::texture` does): the caller
+    /// that makes the views (the import of a decoder's surface) must check
+    /// them against the textures it creates. The work is submitted before
+    /// this returns, so the next call may change the converter's uniforms
+    /// and the views' contents.
     pub fn convert_views(
         &self,
         device: &wgpu::Device,
@@ -779,6 +785,7 @@ impl YuvConverter {
                 label: Some("yuv-convert"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -944,20 +951,17 @@ mod tests {
     /// (CI) skip it with a note instead of failing.
     #[test]
     fn the_gpu_conversion_matches_the_reference() {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN
+        let instance = wgpu::Instance::new(crate::renderer::display_path::instance_descriptor(
+            wgpu::Backends::VULKAN
                 | wgpu::Backends::GL
                 | wgpu::Backends::METAL
                 | wgpu::Backends::DX12,
-            ..Default::default()
-        });
-        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
-        else {
+        ));
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
             eprintln!("skipped: no GPU adapter");
             return;
         };
-        let Ok((device, queue)) =
-            pollster::block_on(adapter.request_device(&Default::default(), None))
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
         else {
             eprintln!("skipped: no GPU device");
             return;
@@ -979,6 +983,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             converter.convert(&device, &queue, &frame, &target);
             let readback = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1002,8 +1007,14 @@ mod tests {
             );
             queue.submit([encoder.finish()]);
             readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-            device.poll(wgpu::Maintain::Wait);
-            let gpu = readback.slice(..).get_mapped_range().to_vec();
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("the GPU finishes the copy");
+            let gpu = readback
+                .slice(..)
+                .get_mapped_range()
+                .expect("the read-back is mapped")
+                .to_vec();
             let reference = frame.reference_rgba();
             let worst = gpu
                 .iter()

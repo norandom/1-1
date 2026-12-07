@@ -286,6 +286,7 @@ fn create_texture(
             | wgpu::TextureUsages::COPY_DST
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     }))
 }
 
@@ -306,7 +307,8 @@ struct TexelUpload {
 /// past the damage's data.
 ///
 /// wgpu 24 copies `min(staging pitch, bytes_per_row)` bytes of every row,
-/// the last one too, without a bounds check (see `yuv::row_uploads`). A
+/// the last one too, without a bounds check (see `yuv::row_uploads`, which
+/// also says why the split stays with wgpu 31, which no longer needs it). A
 /// piece narrower than the damage has rows `area.width() * 4` bytes apart,
 /// so its last row alone is uploaded with its own width as the pitch, and
 /// every upload gets exactly `bytes_per_row * rows` bytes.

@@ -298,8 +298,8 @@ enum Window {
     Minimized,
 }
 
-/// A device lost while a read-back waits for the GPU (wgpu 24.0.x panics in
-/// `Device::poll`; here the seam panics instead): the read-back is answered
+/// A device lost while a read-back waits for the GPU (wgpu 24.0.x to 31.0.1
+/// panic in `Device::poll`; here the seam panics instead): the read-back is answered
 /// with the reason and the pass fails, shown or minimized, so `run` returns
 /// the failure. Once the render thread has ended, later read-backs of the
 /// store fail at once.

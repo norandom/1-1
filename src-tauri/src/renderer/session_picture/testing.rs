@@ -22,7 +22,7 @@ pub(crate) fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
 /// wgpu's GL backend too.
 ///
 /// The present shader samples one texture with two samplers (nearest and
-/// linear), which wgpu 24's GL backend cannot express ("A image was used
+/// linear), which wgpu's GL backend (24 to 31) cannot express ("A image was used
 /// with multiple samplers"), and a Linux container offers only a software GL
 /// adapter (llvmpipe). The shader and the pipeline stay as they are; tests
 /// that only convert, upload or read back use [`gpu`] and keep running on
@@ -50,18 +50,16 @@ pub(crate) fn present_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
 
 /// The first adapter of the layer's backends, named on stderr.
 fn adapter() -> Option<wgpu::Adapter> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: crate::renderer::display_path::layer_backends(),
-        ..Default::default()
-    });
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    use crate::renderer::display_path::{instance_descriptor, layer_backends};
+    let instance = wgpu::Instance::new(instance_descriptor(layer_backends()));
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
     let info = adapter.get_info();
     eprintln!("GPU: {} ({:?})", info.name, info.backend);
     Some(adapter)
 }
 
 fn device(adapter: &wgpu::Adapter) -> Option<(wgpu::Device, wgpu::Queue)> {
-    pollster::block_on(adapter.request_device(&Default::default(), None)).ok()
+    pollster::block_on(adapter.request_device(&Default::default())).ok()
 }
 
 /// An RGBA8 texture read back as tight rows. The texture must allow
@@ -96,8 +94,13 @@ pub(crate) fn read_back(
     );
     queue.submit([encoder.finish()]);
     buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::Maintain::Wait);
-    let mapped = buffer.slice(..).get_mapped_range();
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("the GPU finishes the copy");
+    let mapped = buffer
+        .slice(..)
+        .get_mapped_range()
+        .expect("the read-back is mapped");
     mapped
         .chunks(pitch as usize)
         .flat_map(|line| &line[..row as usize])

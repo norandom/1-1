@@ -168,19 +168,15 @@ struct Gpu {
 /// A device on a real GPU, or none on a machine without one. Names the
 /// adapter, so a run shows whether the GPU tests ran.
 fn gpu() -> Option<Gpu> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN
-            | wgpu::Backends::GL
-            | wgpu::Backends::METAL
-            | wgpu::Backends::DX12,
-        ..Default::default()
-    });
-    let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+    let instance = wgpu::Instance::new(crate::renderer::display_path::instance_descriptor(
+        wgpu::Backends::VULKAN | wgpu::Backends::GL | wgpu::Backends::METAL | wgpu::Backends::DX12,
+    ));
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
         eprintln!("skipped: no GPU adapter");
         return None;
     };
     let info = adapter.get_info();
-    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default(), None))
+    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
     else {
         eprintln!("skipped: no GPU device on {}", info.name);
         return None;
@@ -212,6 +208,7 @@ impl Gpu {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         self.queue.write_texture(
             texture.as_image_copy(),
@@ -248,6 +245,7 @@ impl Gpu {
             format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         self.queue.write_texture(
             texture.as_image_copy(),
@@ -288,8 +286,13 @@ impl Gpu {
         );
         self.queue.submit([encoder.finish()]);
         buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::Maintain::Wait);
-        let mapped = buffer.slice(..).get_mapped_range();
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("the GPU finishes the copy");
+        let mapped = buffer
+            .slice(..)
+            .get_mapped_range()
+            .expect("the read-back is mapped");
         mapped
             .chunks(padded as usize)
             .flat_map(|line| &line[..row as usize])
@@ -652,7 +655,8 @@ fn single_and_zero_row_planes_are_uploaded_within_their_bytes() {
 }
 
 /// wgpu-core 24 may read `bytes_per_row` bytes of every row of an upload,
-/// the last one included, so no upload may need more bytes than it gets.
+/// the last one included, so no upload may need more bytes than it gets
+/// (31 reads only the row's width; see `row_uploads`).
 #[test]
 fn no_upload_can_be_read_past_its_plane() {
     for row_bytes in [1, 2, 37, 256] {

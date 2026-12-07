@@ -643,19 +643,28 @@ pub fn layer_backends() -> wgpu::Backends {
     }
 }
 
+/// The instance options of the layer and of the GPU tests: `backends`, no
+/// display handle, and FXC for DX12 shaders as in wgpu 24. wgpu 31's default
+/// compiler (`Auto`) loads a `dxcompiler.dll` found on the DLL search path,
+/// PATH included, and fails the DX12 instance when that DLL cannot make a
+/// compiler.
+pub fn instance_descriptor(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = backends;
+    descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+    descriptor
+}
+
 /// An adapter exists. The surface itself is checked when the layer is built
 /// (spec task 3.1); a failure there falls back like a runtime failure.
 fn try_gpu() -> Result<(), GpuFailure> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: layer_backends(),
-        ..Default::default()
-    });
+    let instance = wgpu::Instance::new(instance_descriptor(layer_backends()));
     pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         ..Default::default()
     }))
     .map(drop)
-    .ok_or(GpuFailure::NoAdapter)
+    .map_err(|_| GpuFailure::NoAdapter)
 }
 
 #[cfg(target_os = "linux")]

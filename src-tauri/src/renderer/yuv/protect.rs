@@ -23,15 +23,11 @@ fn nv12(width: u32, height: u32, matrix: YuvMatrix) -> YuvFrame {
 
 /// A device and its queue on a real GPU, or none on a machine without one.
 fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN
-            | wgpu::Backends::GL
-            | wgpu::Backends::METAL
-            | wgpu::Backends::DX12,
-        ..Default::default()
-    });
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-    pollster::block_on(adapter.request_device(&Default::default(), None)).ok()
+    let instance = wgpu::Instance::new(crate::renderer::display_path::instance_descriptor(
+        wgpu::Backends::VULKAN | wgpu::Backends::GL | wgpu::Backends::METAL | wgpu::Backends::DX12,
+    ));
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+    pollster::block_on(adapter.request_device(&Default::default())).ok()
 }
 
 /// What `converter` draws for `frame`, read back as tight RGBA.
@@ -55,6 +51,7 @@ fn converted(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     converter.convert(device, queue, frame, &target);
     let row = frame.width * 4;
@@ -79,8 +76,14 @@ fn converted(
     );
     queue.submit([encoder.finish()]);
     readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::Maintain::Wait);
-    readback.slice(..).get_mapped_range().to_vec()
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("the GPU finishes the copy");
+    readback
+        .slice(..)
+        .get_mapped_range()
+        .expect("the read-back is mapped")
+        .to_vec()
 }
 
 /// The shader is told when U and V are interleaved (NV12); without that it

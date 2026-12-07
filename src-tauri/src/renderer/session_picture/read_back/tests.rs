@@ -254,7 +254,7 @@ fn a_copy_the_gpu_refuses_is_refused_not_a_lost_device() {
     );
 }
 
-/// A wait that panics, as wgpu 24's `Device::poll` does on a lost device,
+/// A wait that panics, as wgpu's `Device::poll` does on a lost device (24 to 31),
 /// is contained and named a lost device, with the panic's message; one
 /// that returns is fine.
 #[test]

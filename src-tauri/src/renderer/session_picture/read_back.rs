@@ -4,6 +4,7 @@
 
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc;
+use std::time::Duration;
 
 use super::SessionPicture;
 use crate::renderer::picture::OutputRect;
@@ -33,20 +34,33 @@ pub(in crate::renderer) enum ReadFailure {
 /// panic as a lost device does.
 pub(in crate::renderer) type GpuWait = fn(&wgpu::Device);
 
-/// `Device::poll` until every submission is done.
+/// The longest [`wait_for_gpu`] waits: wgpu 24 waited this long for a
+/// submission on every wait; wgpu 31 waits as long as it is told.
+const GPU_WAIT: Duration = Duration::from_secs(60);
+
+/// `Device::poll` until every submission is done, or [`GPU_WAIT`] has passed.
 pub(in crate::renderer) fn wait_for_gpu(device: &wgpu::Device) {
-    device.poll(wgpu::Maintain::Wait);
+    // A wait that times out leaves the map's callback uncalled, which
+    // `map` answers as an unfinished copy, as with wgpu 24. The other
+    // `PollError`s cannot happen here: no submission index is named, and a
+    // native backend can wait.
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(GPU_WAIT),
+    });
 }
 
 /// Runs `poll`, a wait on the GPU (`Device::poll`), and turns a panic of it
 /// into [`ReadFailure::DeviceLost`].
 ///
-/// Why a catch: in wgpu 24.0.x, `Device::poll` hands an error of the device
-/// (a lost device) to wgpu's fatal error handler, which panics. There is no
-/// poll that returns the error (wgpu 25 adds one), and a device-lost
-/// callback runs but does not stop that panic. Uncaught, it would end the
-/// render thread without its failure path, and the window would keep its
-/// last picture.
+/// Why a catch: `Device::poll` hands an error of the device (a lost device)
+/// to wgpu's fatal error handler, which panics. That holds for wgpu 24.0.x
+/// and still for 31.0.1: `poll` returns a `Result` since wgpu 25, but its
+/// `PollError` has no variant for a device error (only a timeout, a wrong
+/// submission index, a backend that cannot wait), so wgpu still panics on
+/// one. A device-lost callback runs but does not stop that panic. Uncaught,
+/// it would end the render thread without its failure path, and the window
+/// would keep its last picture.
 ///
 /// What follows: the device is taken as lost, also because a panic from
 /// elsewhere inside `poll` could leave wgpu's state half updated. Nothing
@@ -80,9 +94,8 @@ impl SessionPicture {
     /// is never larger than the bounding box, at most the frame.
     ///
     /// Blocks the calling (render) thread until the GPU has finished the
-    /// copy (`wait`, [`wait_for_gpu`] in production), at most as long as
-    /// wgpu waits for a submission (60 s in wgpu 24); a map that never
-    /// completes is an error, not a hang.
+    /// copy (`wait`, [`wait_for_gpu`] in production), at most [`GPU_WAIT`]
+    /// (60 s); a map that never completes is an error, not a hang.
     ///
     /// # Errors
     ///
@@ -119,9 +132,13 @@ impl SessionPicture {
         }
         let buffer = copy_to_buffer(device, queue, &self.texture, &plan)?;
         map(device, &buffer, wait)?;
-        let pixels = plan.crop(&buffer.slice(..).get_mapped_range(), rects);
+        // The mapped view ends inside the closure, before the unmap.
+        let pixels = buffer
+            .slice(..)
+            .get_mapped_range()
+            .map(|mapped| plan.crop(&mapped, rects));
         buffer.unmap();
-        Ok(pixels)
+        pixels.map_err(|error| ReadFailure::Refused(error.to_string()))
     }
 }
 
@@ -134,8 +151,10 @@ fn copy_to_buffer(
     texture: &wgpu::Texture,
     plan: &CopyPlan,
 ) -> Result<wgpu::Buffer, ReadFailure> {
-    device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    // Error scopes belong to the thread since wgpu 28; every call below runs
+    // on this one.
+    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("read-back"),
         size: plan.size,
@@ -173,8 +192,8 @@ fn copy_to_buffer(
         );
     }
     queue.submit([encoder.finish()]);
-    let validation = pollster::block_on(device.pop_error_scope());
-    let memory = pollster::block_on(device.pop_error_scope());
+    let validation = pollster::block_on(validation.pop());
+    let memory = pollster::block_on(memory.pop());
     match validation.or(memory) {
         Some(error) => Err(ReadFailure::Refused(error.to_string())),
         None => Ok(buffer),

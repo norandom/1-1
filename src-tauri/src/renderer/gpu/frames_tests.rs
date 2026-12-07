@@ -61,6 +61,7 @@ impl Layer {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let whole = rect(0.0, 0.0, f64::from(width), f64::from(height));
         let view = View {

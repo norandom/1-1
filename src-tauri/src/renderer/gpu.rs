@@ -405,10 +405,19 @@ const FAILURES_BEFORE_FALLBACK: u32 = 3;
 
 impl Renderer {
     fn new(target: &LayerTarget) -> Result<Self, String> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: super::display_path::layer_backends(),
-            ..Default::default()
-        });
+        let descriptor =
+            super::display_path::instance_descriptor(super::display_path::layer_backends());
+        // A match, not an `if let`: on Linux `Raw` is the only variant.
+        let descriptor = match &target.surface {
+            SurfaceSource::Raw(display, _) => {
+                descriptor.with_display_handle(Box::new(LayerDisplay(*display)))
+            }
+            #[cfg(windows)]
+            SurfaceSource::Composition(_) => descriptor,
+            #[cfg(target_os = "macos")]
+            SurfaceSource::Metal(_) => descriptor,
+        };
+        let instance = wgpu::Instance::new(descriptor);
         // SAFETY: the layer keeps the Wayland objects, the visual and the
         // Metal layer alive for the window's lifetime; wgpu takes its own
         // reference to the visual and to the Metal layer.
@@ -416,7 +425,7 @@ impl Renderer {
             match &target.surface {
                 SurfaceSource::Raw(display, window) => {
                     instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                        raw_display_handle: *display,
+                        raw_display_handle: Some(*display),
                         raw_window_handle: *window,
                     })
                 }
@@ -435,17 +444,15 @@ impl Renderer {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
+            ..Default::default()
         }))
-        .ok_or("no GPU adapter for the layer")?;
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("native-layer"),
-                ..Default::default()
-            },
-            None,
-        ))
+        .map_err(|_| "no GPU adapter for the layer")?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("native-layer"),
+            ..Default::default()
+        }))
         .map_err(|e| format!("device: {e}"))?;
-        device.on_uncaptured_error(Box::new(|error| {
+        device.on_uncaptured_error(Arc::new(|error| {
             log::error!("Native layer GPU error: {error}")
         }));
         let caps = surface.get_capabilities(&adapter);
@@ -534,23 +541,21 @@ impl Renderer {
                     }
                     drawn_view = Some(view);
                 }
-                Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                Err(NoFrame::Reconfigure) => {
                     self.configure(geometry);
                     drawn_view = None;
                     wake.notify();
                 }
-                Err(wgpu::SurfaceError::Timeout) => {
+                Err(NoFrame::NotShown) => {
                     // The window is not shown; try again on the next change.
                     drawn_view = None;
                     clock.discard();
                 }
-                Err(error) => {
+                Err(error @ NoFrame::Failed) => {
                     failures += 1;
                     drawn_view = None;
                     log::warn!("Native layer frame failed ({failures}): {error}");
-                    if failures >= FAILURES_BEFORE_FALLBACK
-                        || matches!(error, wgpu::SurfaceError::OutOfMemory)
-                    {
+                    if failures >= FAILURES_BEFORE_FALLBACK {
                         return Err(error.to_string());
                     }
                 }
@@ -562,6 +567,7 @@ impl Renderer {
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: self.format,
+            color_space: LAYER_COLOR_SPACE,
             width: geometry.buffer_width,
             height: geometry.buffer_height,
             present_mode: wgpu::PresentMode::Fifo,
@@ -580,13 +586,20 @@ impl Renderer {
         self.configured = geometry;
     }
 
-    fn draw(
-        &mut self,
-        view: &View,
-        geometry: Geometry,
-        shown: Shown,
-    ) -> Result<(), wgpu::SurfaceError> {
-        let frame = self.surface.get_current_texture()?;
+    fn draw(&mut self, view: &View, geometry: Geometry, shown: Shown) -> Result<(), NoFrame> {
+        // A suboptimal texture is drawn as a good one; the next geometry
+        // change configures the surface again.
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                return Err(NoFrame::Reconfigure);
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Err(NoFrame::NotShown);
+            }
+            wgpu::CurrentSurfaceTexture::Validation => return Err(NoFrame::Failed),
+        };
         let target = frame.texture.create_view(&Default::default());
         self.frames.draw(
             &target,
@@ -594,8 +607,65 @@ impl Renderer {
             (geometry.logical_width, geometry.logical_height),
             shown,
         );
-        frame.present();
+        self.frames.queue.present(frame);
         Ok(())
+    }
+}
+
+/// The surface gave no texture to draw into ([`Renderer::draw`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoFrame {
+    /// Lost or outdated: configure the surface again and draw once more.
+    Reconfigure,
+    /// Timed out or occluded: the window is not shown.
+    NotShown,
+    /// wgpu reported an error to the uncaptured-error handler, which logs
+    /// it; three in a row end the layer (wgpu 24 called this `Other`).
+    Failed,
+}
+
+impl fmt::Display for NoFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Reconfigure => "the surface is lost or outdated",
+            Self::NotShown => "the window is not shown",
+            Self::Failed => {
+                "acquiring a surface texture failed with an error; see the native layer GPU error"
+            }
+        })
+    }
+}
+
+/// The layer's color space as wgpu 24 left it. On Metal 24 never set the
+/// `CAMetalLayer`'s `colorspace` (nil: no color matching), which wgpu 31
+/// calls `PassThrough`; its `Auto` would set sRGB there. Elsewhere `Auto`
+/// gives sRGB, which 24 used too.
+const LAYER_COLOR_SPACE: wgpu::SurfaceColorSpace = if cfg!(target_os = "macos") {
+    wgpu::SurfaceColorSpace::PassThrough
+} else {
+    wgpu::SurfaceColorSpace::Auto
+};
+
+/// GDK's `wl_display`, given to wgpu when the instance is made: wgpu 31's GL
+/// backend presents on Wayland only on the display it was made with (24 made
+/// its EGL display again for the first Wayland window). Vulkan, DX12 and
+/// Metal do not use it. Only Linux builds a [`SurfaceSource::Raw`].
+#[derive(Debug)]
+struct LayerDisplay(raw_window_handle::RawDisplayHandle);
+
+// SAFETY: the handle names GDK's `wl_display`, which outlives the render
+// thread and its wgpu instance, and libwayland's display may be used from any
+// thread (the same reasoning as `LayerTarget`'s `Send`).
+unsafe impl Send for LayerDisplay {}
+// SAFETY: as for `Send`; the handle itself is never changed.
+unsafe impl Sync for LayerDisplay {}
+
+impl raw_window_handle::HasDisplayHandle for LayerDisplay {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+        // SAFETY: the display stays valid while `self` lives (see `Send`).
+        Ok(unsafe { raw_window_handle::DisplayHandle::borrow_raw(self.0) })
     }
 }
 
@@ -642,8 +712,8 @@ impl Frames {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("native-layer"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("native-layer"),
@@ -670,7 +740,7 @@ impl Frames {
             },
             depth_stencil: None,
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
         let sampler = |filter| {
@@ -936,6 +1006,7 @@ impl Frames {
                 label: Some("native-layer"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
@@ -1018,6 +1089,7 @@ impl Frames {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let bind_group = self.bind(&texture);
         SharedTexture {

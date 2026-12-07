@@ -113,7 +113,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 # Cisco ships OpenH264 as .bz2; the default backend is libbz2-rs-sys, a
 # pure-Rust libbzip2 (no C toolchain, no system library).
 bzip2 = "0.6"
-wgpu = "24"
+wgpu = "31.0.1"
 pollster = "0.4"
 raw-window-handle = "0.6"
 # Task 6.2 (design "CI ownership and reuse decisions"): tempfile promoted
