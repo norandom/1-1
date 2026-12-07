@@ -1,0 +1,49 @@
+# Probe for task 8.1 of spec rdp-h264-zero-copy: the Windows system H.264
+# decoder (Media Foundation, DXVA on a D3D11 device of a chosen adapter),
+# one picture per access unit, both planes copied on the GPU into a
+# shareable NV12 texture, that texture opened on wgpu's D3D12 device and
+# sampled through two plane views, and whether the decoder is D3D12-aware.
+#
+# Not part of the app: its own workspace and lock file, built with its own
+# target directory (see README.md). `windows` is on the app's line (=0.62.2,
+# the line wgpu-hal 31 uses); wgpu is the version task 6.2 moves to.
+
+[package]
+name = "probe-windows-mf-h264"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+log = "0.4"
+pollster = "0.4"
+# Cisco's OpenH264 loaded at run time from the app's data folder, through
+# the same checked loader the app uses (`OpenH264API::from_blob_path`).
+openh264 = { version = "=0.9.10", default-features = false, features = ["libloading"] }
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "=31.0.1", default-features = false, features = ["std", "dx12", "wgsl"] }
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_System_Threading",
+    "Win32_Media_MediaFoundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+windows-core = "0.62"
+
+# As the app's package: no debug info and no incremental state in dev builds.
+[profile.dev]
+debug = 0
+incremental = false
