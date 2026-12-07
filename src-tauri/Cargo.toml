@@ -167,6 +167,11 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSGraphics", "NSResponder", "NSView", "NSWindow", "objc2-quartz-core"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString", "NSValue"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer"] }
+# The handle of a VideoToolbox picture, a retained IOSurface (spec
+# rdp-h264-zero-copy, task 7.1; `renderer/import/metal.rs`). Already in the
+# lock through tauri's stack; `objc2` gives the IOSurface class, which is
+# Send and Sync.
+objc2-io-surface = { version = "0.3", default-features = false, features = ["std", "objc2"] }
 
 [target.'cfg(windows)'.dependencies]
 # The shell's IFileOpenDialog with FOS_PICKFOLDERS supplies the native folder picker;

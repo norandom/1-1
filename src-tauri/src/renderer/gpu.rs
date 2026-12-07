@@ -19,6 +19,11 @@
 //! taken before the session's update and answered from its picture after
 //! it. When this thread ends, by any path, the stores' read-backs end too
 //! (`RendererEnd`).
+//!
+//! A hardware decoder's surface (task 7.1) is imported, converted and
+//! released in the pass that takes it, hidden sessions included, so no
+//! decoder waits for a session to come on screen; one whose import fails is
+//! drawn from its download, and the session's store hears of the failure.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -28,8 +33,11 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use super::display_path::*;
+use super::import::Import;
 use super::native_layer::{Geometry, LayerTarget, SurfaceSource, Wake};
-use super::session_picture::{self, GpuWait, ReadFailure, SessionPicture, SessionPictureError};
+use super::session_picture::{
+    self, GpuWait, Imports, ReadFailure, SessionPicture, SessionPictureError,
+};
 use super::shared_frame::{Damage, ReadBackError, ReadBackRequest, SharedFrame, Update};
 use super::yuv::YuvConverter;
 
@@ -387,6 +395,9 @@ struct Frames {
     /// How a read-back waits for the GPU: [`session_picture::wait_for_gpu`];
     /// a seam for tests, which make it panic as a lost device does.
     wait_for_gpu: GpuWait,
+    /// How a decoder's surface is imported: [`super::import::import`]; a
+    /// seam for tests, which import by upload where no platform can yet.
+    import: Import,
 }
 
 struct Renderer {
@@ -773,6 +784,7 @@ impl Frames {
             converter: None,
             sessions: HashMap::new(),
             wait_for_gpu: session_picture::wait_for_gpu,
+            import: super::import::import,
         }
     }
 
@@ -906,13 +918,20 @@ impl Frames {
                 session: id.clone(),
                 error,
             };
+            let imports = Imports {
+                import: self.import,
+                store: &store,
+            };
+            // The update's pictures, decoder surfaces among them, are dropped
+            // at the end of each arm: a surface goes back to its decoder in
+            // the pass that drew it.
             let taken = match self.sessions.get_mut(&id) {
                 Some(session) => {
                     let update = store.take_update();
                     let converter = converter(&mut self.converter, &self.device);
                     session
                         .picture
-                        .apply(&self.device, &self.queue, converter, &update)
+                        .apply(&self.device, &self.queue, converter, imports, &update)
                         .map_err(failed)?;
                     Some(Taken::of(&update))
                 }
@@ -920,9 +939,15 @@ impl Frames {
                     let full = store.take_full();
                     let update = store.take_update();
                     let converter = converter(&mut self.converter, &self.device);
-                    let picture =
-                        SessionPicture::start(&self.device, &self.queue, converter, &full, &update)
-                            .map_err(failed)?;
+                    let picture = SessionPicture::start(
+                        &self.device,
+                        &self.queue,
+                        converter,
+                        imports,
+                        &full,
+                        &update,
+                    )
+                    .map_err(failed)?;
                     let session = Session {
                         store: Arc::downgrade(&store),
                         picture,

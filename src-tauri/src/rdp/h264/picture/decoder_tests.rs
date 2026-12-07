@@ -107,7 +107,9 @@ fn the_adapters_planes_convert_to_upstreams_rgba() {
                 height: u32::from(height),
             }
         );
-        let Picture::Planes(frame) = &picture;
+        let Picture::Planes(frame) = &picture else {
+            panic!("the adapter hands over planes");
+        };
         assert_eq!(frame.matrix, YuvMatrix::Bt709FullRdpegfx);
         assert!(matches!(frame.chroma, Chroma::Planar { .. }));
         assert_eq!(
@@ -138,7 +140,9 @@ fn the_adapter_keeps_the_name_and_hands_over_planes() {
     assert_eq!(adapter.output(), PictureOutput::Planes);
     adapter.use_planes();
     assert_eq!(adapter.output(), PictureOutput::Planes);
-    let Picture::Planes(frame) = adapter.decode(&access_units()[0]).expect("decodes");
+    let Picture::Planes(frame) = adapter.decode(&access_units()[0]).expect("decodes") else {
+        panic!("the adapter hands over planes");
+    };
     assert_eq!((frame.width, frame.height), (64, 32));
 }
 

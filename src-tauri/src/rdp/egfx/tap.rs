@@ -959,10 +959,10 @@ impl GfxTap {
                     (picture, pay_first)
                 }
             },
-            None => (picture, Vec::new()),
+            None => (Arc::new(picture), Vec::new()),
         };
         self.pay_back_surfaces(channel_id, &pay_first, replies)?;
-        let frame = match cpu::upstream_frame(picture) {
+        let frame = match cpu::unshared(picture).and_then(cpu::upstream_frame) {
             Ok(frame) => frame.to_rgba(),
             Err(error) => {
                 self.drop_update(pdu, &cpu::Dropped::Decoder(error));

@@ -3,9 +3,14 @@
 //! the frame store's contracts as the tap will (task 3.7).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use crate::renderer::picture::{OutputPoint, OutputRect, Picture, PictureOp, SurfaceRect, View};
+use crate::renderer::import::{ImportError, ImportedPlanes};
+use crate::renderer::picture::{
+    DecoderSurface, OutputPoint, OutputRect, Picture, PictureError, PictureOp, PictureSize,
+    SurfaceHandle, SurfaceRect, View,
+};
 use crate::renderer::region::{OutputRegion, Region};
 use crate::renderer::shared_frame::{RectPixels, SharedFrame};
 use crate::renderer::yuv::{Chroma, YuvFrame, YuvMatrix};
@@ -172,6 +177,174 @@ pub(crate) fn op(frame: YuvFrame, origin: (u32, u32), rects: &[SurfaceRect]) -> 
         },
         rects: rects.to_vec(),
     }
+}
+
+/// What a [`FakeSurface`]'s download does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Download {
+    /// Gives the surface's planes.
+    Works,
+    /// Fails, as a decoder whose device was lost.
+    Fails,
+}
+
+/// A decoder's surface without a decoder (task 7.1). It has no handle unless
+/// given one, so every import fails; its download gives its planes, or
+/// fails. It counts its downloads.
+#[derive(Debug)]
+pub(crate) struct FakeSurface {
+    frame: YuvFrame,
+    handle: Option<SurfaceHandle>,
+    download: Download,
+    downloads: Arc<AtomicUsize>,
+}
+
+impl FakeSurface {
+    /// A surface whose download gives `frame`.
+    pub(crate) fn new(frame: YuvFrame) -> Self {
+        Self {
+            frame,
+            handle: None,
+            download: Download::Works,
+            downloads: Arc::default(),
+        }
+    }
+
+    pub(crate) fn with_download(self, download: Download) -> Self {
+        Self { download, ..self }
+    }
+
+    /// Only Windows and Linux tests can make a handle without a decoder.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn with_handle(self, handle: SurfaceHandle) -> Self {
+        Self {
+            handle: Some(handle),
+            ..self
+        }
+    }
+
+    /// The count of its downloads, which outlives the surface.
+    pub(crate) fn downloads(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.downloads)
+    }
+}
+
+impl DecoderSurface for FakeSurface {
+    fn handle(&self) -> Option<&SurfaceHandle> {
+        self.handle.as_ref()
+    }
+
+    fn visible_size(&self) -> PictureSize {
+        self.frame.visible()
+    }
+
+    fn matrix(&self) -> YuvMatrix {
+        self.frame.matrix
+    }
+
+    fn download(&self) -> Result<YuvFrame, PictureError> {
+        self.downloads.fetch_add(1, Ordering::SeqCst);
+        match self.download {
+            Download::Works => Ok(self.frame.clone()),
+            Download::Fails => Err(PictureError::Download("failure forced by a test".into())),
+        }
+    }
+}
+
+/// An AVC420 operation drawing `surface` with its top-left pixel at
+/// `origin`.
+pub(crate) fn surface_op(
+    surface: FakeSurface,
+    origin: (u32, u32),
+    rects: &[SurfaceRect],
+) -> PictureOp {
+    PictureOp {
+        picture: Arc::new(Picture::Surface(Box::new(surface))),
+        view: View::Avc420,
+        surface_origin: OutputPoint {
+            x: origin.0,
+            y: origin.1,
+        },
+        rects: rects.to_vec(),
+    }
+}
+
+/// A stand-in for a platform's import where none works yet: the surface's
+/// download, which must be NV12, uploaded into an `R8Unorm` and an
+/// `Rg8Unorm` texture of the even size above its visible size, as a
+/// decoder's NV12 texture is. The extra column or row stays zero; nothing
+/// reads it.
+pub(crate) fn import_by_upload(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    surface: &dyn DecoderSurface,
+) -> Result<ImportedPlanes, ImportError> {
+    let frame = surface.download().expect("a stand-in surface downloads");
+    let Chroma::Interleaved(uv) = &frame.chroma else {
+        panic!("a decoder's picture is NV12");
+    };
+    let even = |side: u32| side + side % 2;
+    let size = (even(frame.width), even(frame.height));
+    let luma = plane_texture(
+        device,
+        queue,
+        (wgpu::TextureFormat::R8Unorm, size),
+        (&frame.y, frame.y_stride),
+        (frame.width, frame.height),
+    );
+    let chroma = plane_texture(
+        device,
+        queue,
+        (wgpu::TextureFormat::Rg8Unorm, (size.0 / 2, size.1 / 2)),
+        (uv, frame.chroma_stride),
+        frame.chroma_size(),
+    );
+    ImportedPlanes::new(
+        luma.create_view(&Default::default()),
+        chroma.create_view(&Default::default()),
+        frame.visible(),
+    )
+}
+
+/// A plane texture of `format` and `size` with `written` texels at its
+/// corner from `data`, whose rows are `stride` bytes apart.
+fn plane_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    (format, size): (wgpu::TextureFormat, (u32, u32)),
+    (data, stride): (&[u8], u32),
+    written: (u32, u32),
+) -> wgpu::Texture {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("stand-in-import"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    queue.write_texture(
+        texture.as_image_copy(),
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(stride),
+            rows_per_image: Some(written.1),
+        },
+        wgpu::Extent3d {
+            width: written.0,
+            height: written.1,
+            depth_or_array_layers: 1,
+        },
+    );
+    texture
 }
 
 /// The RGBA a writer puts at output pixel (`x`, `y`) for `seed`; alpha is

@@ -160,9 +160,13 @@ fn shown() -> Option<Shown> {
     );
     let full = store.take_full();
     let update = store.take_update();
-    let picture = SessionPicture::start(&device, &queue, &mut converter, &full, &update)
+    let imports = super::super::Imports {
+        import: crate::renderer::import::import,
+        store: &store,
+    };
+    let picture = SessionPicture::start(&device, &queue, &mut converter, imports, &full, &update)
         .expect("the GPU starts the picture");
-    let model = PictureModel::start(&full, &update).expect("the model starts");
+    let model = PictureModel::start(&store, &full, &update).expect("the model starts");
     Some(Shown {
         device,
         queue,

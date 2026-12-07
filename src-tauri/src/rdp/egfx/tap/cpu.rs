@@ -8,13 +8,14 @@
 //! written the same way, one piece per painted rectangle.
 
 use std::fmt;
+use std::sync::Arc;
 
 use ironrdp_core::DecodeError;
 use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, Yuv420Frame};
 use ironrdp_egfx::pdu::{Codec1Type, GfxPdu, PixelFormat, WireToSurface1Pdu};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 
-use crate::renderer::picture::Picture;
+use crate::renderer::picture::{DecoderSurface, Picture};
 use crate::renderer::yuv::{Chroma, YuvFrame};
 
 const BYTES_PER_PIXEL: usize = 4;
@@ -67,8 +68,10 @@ impl fmt::Display for Dropped {
 /// BT.709, whatever matrix the decoder would use; so does the CPU mode, so
 /// the frame's matrix is not read. NV12 chroma is split into its two planes,
 /// which changes no sample.
+///
+/// A hardware decoder's surface is downloaded first.
 pub(super) fn upstream_frame(picture: Picture) -> DecoderResult<Yuv420Frame> {
-    let Picture::Planes(YuvFrame {
+    let YuvFrame {
         width,
         height,
         y,
@@ -76,7 +79,10 @@ pub(super) fn upstream_frame(picture: Picture) -> DecoderResult<Yuv420Frame> {
         chroma,
         chroma_stride,
         matrix: _,
-    }) = picture;
+    } = match picture {
+        Picture::Planes(frame) => frame,
+        Picture::Surface(surface) => download(surface.as_ref())?,
+    };
     let size = |value: u32| {
         u16::try_from(value).map_err(|_| DecoderError::msg("picture larger than 65535 pixels"))
     };
@@ -97,6 +103,29 @@ pub(super) fn upstream_frame(picture: Picture) -> DecoderResult<Yuv420Frame> {
             Yuv420Frame::new(width, height, y, y_stride, u, v, chroma_width)
         }
     }
+}
+
+/// A hardware decoder's surface in main memory, for the CPU mode (spec
+/// rdp-h264-zero-copy, task 7.1). Task 7.2 asks the decoder for planes
+/// instead where the tap converts on the CPU.
+fn download(surface: &dyn DecoderSurface) -> DecoderResult<YuvFrame> {
+    surface
+        .download()
+        .map_err(|error| DecoderError::new("the decoder's picture was not downloaded", error))
+}
+
+/// A copy of `picture`'s planes; a decoder's surface is downloaded.
+pub(super) fn copy_planes(picture: &Picture) -> DecoderResult<YuvFrame> {
+    match picture {
+        Picture::Planes(frame) => Ok(frame.clone()),
+        Picture::Surface(surface) => download(surface.as_ref()),
+    }
+}
+
+/// `picture` for [`upstream_frame`]: itself when nothing else holds it,
+/// otherwise a copy of its planes.
+pub(super) fn unshared(picture: Arc<Picture>) -> DecoderResult<Picture> {
+    Arc::try_unwrap(picture).or_else(|shared| copy_planes(&shared).map(Picture::Planes))
 }
 
 /// Whether [`upstream_frame`] takes `frame`, by the same checks and without
@@ -619,6 +648,39 @@ mod tests {
             matrix: YuvMatrix::Bt709FullRdpegfx,
         });
         assert!(upstream_frame(short).is_err());
+    }
+
+    // Task 7.1: a hardware decoder's surface takes the CPU mode as its
+    // download; shared or not, it converts as its planes do, and a failed
+    // download fails the conversion instead of painting.
+    #[test]
+    fn a_decoder_surface_converts_as_its_download() {
+        use crate::renderer::session_picture::testing::{Download, FakeSurface, i420, nv12};
+
+        let frame = nv12(&i420(37, 21, 5));
+        let expected = upstream_frame(Picture::Planes(frame.clone()))
+            .unwrap()
+            .to_rgba();
+        let surface = || Picture::Surface(Box::new(FakeSurface::new(frame.clone())));
+        assert_eq!(
+            upstream_frame(surface()).unwrap().to_rgba().data(),
+            expected.data()
+        );
+        let shared = Arc::new(surface());
+        let _other_holder = Arc::clone(&shared);
+        let unshared = unshared(shared).expect("downloaded");
+        assert!(matches!(unshared, Picture::Planes(_)), "a copy of planes");
+        assert_eq!(
+            upstream_frame(unshared).unwrap().to_rgba().data(),
+            expected.data()
+        );
+        let failing = Picture::Surface(Box::new(
+            FakeSurface::new(frame).with_download(Download::Fails),
+        ));
+        let Err(error) = upstream_frame(failing) else {
+            panic!("a failed download gives no planes");
+        };
+        assert!(error.to_string().contains("not downloaded"), "{error}");
     }
 
     // Task 3.7: the GPU mode's check of a picture's planes accepts exactly

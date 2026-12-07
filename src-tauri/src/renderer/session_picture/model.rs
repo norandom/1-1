@@ -9,7 +9,14 @@
 //! BT.709 and ignores a frame's matrix; the GPU converts with the frame's
 //! matrix. They agree for every picture the decoders make, whose matrix is
 //! that one.
+//!
+//! A decoder's surface (task 7.1) is drawn from its download, as the render
+//! thread draws it when the import fails, and the failure is reported to
+//! the store as the render thread reports it. The model has no device, so
+//! it imports nothing: it stands for a layer on which every import fails,
+//! which every platform is until tasks 8.3, 9.3 and 10.2.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,8 +25,9 @@ use std::time::Duration;
 
 use ironrdp_egfx::decode::Yuv420Frame;
 
+use crate::renderer::import::ImportError;
 use crate::renderer::native_layer::Wake;
-use crate::renderer::picture::{OutputRect, Picture, PictureOp, View};
+use crate::renderer::picture::{DecoderSurface, OutputRect, Picture, PictureOp, View};
 use crate::renderer::region::OutputRegion;
 use crate::renderer::shared_frame::{
     Damage, ReadBackAnswer, ReadBackError, RectPixels, SharedFrame, Update,
@@ -35,6 +43,8 @@ pub(crate) enum ModelError {
     PartialResize,
     #[error("upstream refuses the planes: {0}")]
     Planes(String),
+    #[error("a decoder's picture was neither imported nor downloaded: {0}")]
+    Download(String),
 }
 
 /// A session's picture as shown, on the CPU: tight RGBA rows.
@@ -65,23 +75,32 @@ impl PictureModel {
     }
 
     /// The picture of a session's first take: `full` taken right before
-    /// `update` from the same store. Sized as the update's whole frame, or
-    /// else as `full`; then the pictures, `full` outside the held region,
-    /// and the update's damage outside it.
-    pub(in crate::renderer) fn start(full: &Damage, update: &Update) -> Result<Self, ModelError> {
+    /// `update` from `store`. Sized as the update's whole frame, or else as
+    /// `full`; then the pictures, `full` outside the held region, and the
+    /// update's damage outside it. Failed imports are reported to `store`.
+    pub(in crate::renderer) fn start(
+        store: &SharedFrame,
+        full: &Damage,
+        update: &Update,
+    ) -> Result<Self, ModelError> {
         let mut model = match &update.damage {
             Some(damage) if damage.full => Self::blank(damage.frame_width, damage.frame_height),
             _ => Self::blank(full.frame_width, full.frame_height),
         };
-        model.apply_with(update, Some(full))?;
+        model.apply_with(store, update, Some(full))?;
         Ok(model)
     }
 
     /// The next take: the pictures in arrival order, each clipped to its
     /// rectangles, then the damage outside the held region. A whole frame at
-    /// a new size first replaces the picture.
-    pub(in crate::renderer) fn apply(&mut self, update: &Update) -> Result<(), ModelError> {
-        self.apply_with(update, None)
+    /// a new size first replaces the picture. Failed imports are reported to
+    /// `store`, the store `update` was taken from.
+    pub(in crate::renderer) fn apply(
+        &mut self,
+        store: &SharedFrame,
+        update: &Update,
+    ) -> Result<(), ModelError> {
+        self.apply_with(store, update, None)
     }
 
     pub(crate) fn size(&self) -> (u32, u32) {
@@ -128,7 +147,12 @@ impl PictureModel {
     /// The rules, with the whole frame `base` written outside the held
     /// region before the damage. Nothing changes when the update is refused,
     /// except for pictures before a refused picture's planes.
-    fn apply_with(&mut self, update: &Update, base: Option<&Damage>) -> Result<(), ModelError> {
+    fn apply_with(
+        &mut self,
+        store: &SharedFrame,
+        update: &Update,
+        base: Option<&Damage>,
+    ) -> Result<(), ModelError> {
         for op in &update.pictures {
             match op.view {
                 View::Avc420 => {}
@@ -146,7 +170,7 @@ impl PictureModel {
             *self = Self::blank(damage.frame_width, damage.frame_height);
         }
         for op in &update.pictures {
-            self.paint_picture(op)?;
+            self.paint_picture(store, op)?;
         }
         let held = self.held_pixels(&update.held);
         for damage in base.into_iter().chain(&update.damage) {
@@ -158,9 +182,20 @@ impl PictureModel {
     }
 
     /// Every pixel of `op`'s rectangles that lies in the visible picture
-    /// and, moved to the surface origin, in the frame.
-    fn paint_picture(&mut self, op: &PictureOp) -> Result<(), ModelError> {
-        let Picture::Planes(frame) = &*op.picture;
+    /// and, moved to the surface origin, in the frame. A decoder's surface
+    /// is reported to `store` as not imported and painted from its download.
+    fn paint_picture(&mut self, store: &SharedFrame, op: &PictureOp) -> Result<(), ModelError> {
+        let frame = match &*op.picture {
+            Picture::Planes(frame) => Cow::Borrowed(frame),
+            Picture::Surface(surface) => {
+                store.report_import_failure(import_failure(surface.as_ref()));
+                let frame = surface
+                    .download()
+                    .map_err(|error| ModelError::Download(error.to_string()))?;
+                Cow::Owned(frame)
+            }
+        };
+        let frame = frame.as_ref();
         let rgba = upstream_rgba(frame)?;
         for rect in &op.rects {
             for y in u32::from(rect.top())..u32::from(rect.bottom()) {
@@ -270,11 +305,11 @@ impl ModelSession {
     pub(crate) fn take(&mut self, store: &SharedFrame) -> Result<(), ModelError> {
         let read_back = store.take_read_back();
         match &mut self.picture {
-            Some(picture) => picture.apply(&store.take_update())?,
+            Some(picture) => picture.apply(store, &store.take_update())?,
             None if store.has_queued_pictures() => {
                 let full = store.take_full();
                 let update = store.take_update();
-                self.picture = Some(PictureModel::start(&full, &update)?);
+                self.picture = Some(PictureModel::start(store, &full, &update)?);
             }
             None => {}
         }
@@ -378,6 +413,16 @@ impl Drop for ModelServer {
             // A model error is for `stop` to report; dropped, it is moot.
             let _ = ended.expect("the stand-in does not panic");
         }
+    }
+}
+
+/// What the render thread reports when it cannot import `surface`, on a
+/// layer whose import is the platform's stub: every one is until tasks 8.3,
+/// 9.3 and 10.2 ([`crate::renderer::import::import`]).
+fn import_failure(surface: &dyn DecoderSurface) -> ImportError {
+    match surface.handle() {
+        None => ImportError::NoHandle,
+        Some(_) => ImportError::NotSupported,
     }
 }
 

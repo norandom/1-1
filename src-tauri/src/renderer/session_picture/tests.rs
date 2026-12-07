@@ -79,6 +79,14 @@ fn setup() -> Option<Gpu> {
     })
 }
 
+/// The platform's import, reporting to `store`.
+fn imports(store: &SharedFrame) -> Imports<'_> {
+    Imports {
+        import: crate::renderer::import::import,
+        store,
+    }
+}
+
 /// The picture's texture equals the model, pixel for pixel.
 fn assert_matches(gpu: &Gpu, picture: &SessionPicture, model: &PictureModel, step: &str) {
     assert_eq!(picture.size(), model.size(), "{step}: size");
@@ -109,9 +117,17 @@ fn take_and_apply(
 ) {
     let update = store.take_update();
     picture
-        .apply(&gpu.device, &gpu.queue, &mut gpu.converter, &update)
+        .apply(
+            &gpu.device,
+            &gpu.queue,
+            &mut gpu.converter,
+            imports(store),
+            &update,
+        )
         .expect("the GPU takes the update");
-    model.apply(&update).expect("the model takes the update");
+    model
+        .apply(store, &update)
+        .expect("the model takes the update");
     assert_matches(gpu, picture, model, step);
 }
 
@@ -166,10 +182,16 @@ fn a_session_picture_equals_the_model_over_a_scripted_sequence() {
         (50, 2, 5, 4),
         "the RGBA over the picture is not in the first take's damage"
     );
-    let mut picture =
-        SessionPicture::start(&gpu.device, &gpu.queue, &mut gpu.converter, &full, &update)
-            .expect("the GPU starts the picture");
-    let mut model = PictureModel::start(&full, &update).expect("the model starts");
+    let mut picture = SessionPicture::start(
+        &gpu.device,
+        &gpu.queue,
+        &mut gpu.converter,
+        imports(&store),
+        &full,
+        &update,
+    )
+    .expect("the GPU starts the picture");
+    let mut model = PictureModel::start(&store, &full, &update).expect("the model starts");
     assert_ne!(model.rgba(), full.data, "the pictures show");
     assert_eq!(
         model.pixels(output_rect(69, 0, 70, 1)),
@@ -277,9 +299,15 @@ fn an_avc444_view_fails_and_nothing_is_drawn() {
     );
     let full = store.take_full();
     let update = store.take_update();
-    let mut picture =
-        SessionPicture::start(&gpu.device, &gpu.queue, &mut gpu.converter, &full, &update)
-            .expect("an AVC420 picture");
+    let mut picture = SessionPicture::start(
+        &gpu.device,
+        &gpu.queue,
+        &mut gpu.converter,
+        imports(&store),
+        &full,
+        &update,
+    )
+    .expect("an AVC420 picture");
     let before = read_back(&gpu.device, &gpu.queue, picture.texture());
     for view in [
         View::Avc444Main,
@@ -297,7 +325,13 @@ fn an_avc444_view_fails_and_nothing_is_drawn() {
         );
         let update = store.take_update();
         assert_eq!(
-            picture.apply(&gpu.device, &gpu.queue, &mut gpu.converter, &update),
+            picture.apply(
+                &gpu.device,
+                &gpu.queue,
+                &mut gpu.converter,
+                imports(&store),
+                &update
+            ),
             Err(SessionPictureError::View(view))
         );
         assert_eq!(
@@ -322,8 +356,14 @@ fn frames_and_planes_no_texture_takes_fail_without_a_panic() {
         ))],
     );
     let (full, update) = (empty.take_full(), empty.take_update());
-    let refused =
-        SessionPicture::start(&gpu.device, &gpu.queue, &mut gpu.converter, &full, &update);
+    let refused = SessionPicture::start(
+        &gpu.device,
+        &gpu.queue,
+        &mut gpu.converter,
+        imports(&empty),
+        &full,
+        &update,
+    );
     assert!(
         matches!(
             refused,
@@ -351,7 +391,15 @@ fn frames_and_planes_no_texture_takes_fail_without_a_panic() {
     );
     let (full, update) = (store.take_full(), store.take_update());
     assert_eq!(
-        SessionPicture::start(&gpu.device, &gpu.queue, &mut gpu.converter, &full, &update).err(),
+        SessionPicture::start(
+            &gpu.device,
+            &gpu.queue,
+            &mut gpu.converter,
+            imports(&store),
+            &full,
+            &update
+        )
+        .err(),
         Some(SessionPictureError::Planes(PlaneError::Malformed {
             plane: "Y"
         }))
@@ -366,9 +414,15 @@ fn frames_and_planes_no_texture_takes_fail_without_a_panic() {
         ))],
     );
     let (full, update) = (store.take_full(), store.take_update());
-    let mut picture =
-        SessionPicture::start(&gpu.device, &gpu.queue, &mut gpu.converter, &full, &update)
-            .expect("an AVC420 picture");
+    let mut picture = SessionPicture::start(
+        &gpu.device,
+        &gpu.queue,
+        &mut gpu.converter,
+        imports(&store),
+        &full,
+        &update,
+    )
+    .expect("an AVC420 picture");
     let resized = Update {
         damage: Some(Damage {
             frame_width: 9,
@@ -385,7 +439,13 @@ fn frames_and_planes_no_texture_takes_fail_without_a_panic() {
         held: OutputRegion::default(),
     };
     assert_eq!(
-        picture.apply(&gpu.device, &gpu.queue, &mut gpu.converter, &resized),
+        picture.apply(
+            &gpu.device,
+            &gpu.queue,
+            &mut gpu.converter,
+            imports(&store),
+            &resized
+        ),
         Err(SessionPictureError::PartialResize {
             width: 8,
             height: 8,

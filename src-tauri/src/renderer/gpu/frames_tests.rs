@@ -504,3 +504,5 @@ fn an_avc444_view_fails_the_pass_and_draws_nothing() {
 }
 
 mod read_backs;
+
+mod surfaces;

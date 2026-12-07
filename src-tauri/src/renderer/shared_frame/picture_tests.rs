@@ -8,12 +8,24 @@ use super::*;
 use crate::renderer::native_layer::Wake;
 use crate::renderer::picture::{OutputPoint, OutputRect, Picture, PictureOp, SurfaceRect, View};
 use crate::renderer::region::{OutputRegion, Region};
+use crate::renderer::session_picture::testing::FakeSurface;
 use crate::renderer::yuv::{Chroma, YuvFrame, YuvMatrix};
 
 /// A picture of `width` x `height` pixels whose planes are not filled: the
 /// frame store looks at the size only.
 fn picture(width: u32, height: u32) -> Arc<Picture> {
-    Arc::new(Picture::Planes(YuvFrame {
+    Arc::new(Picture::Planes(empty_planes(width, height)))
+}
+
+/// A decoder's surface of `width` x `height` visible pixels.
+fn surface(width: u32, height: u32) -> Arc<Picture> {
+    Arc::new(Picture::Surface(Box::new(FakeSurface::new(empty_planes(
+        width, height,
+    )))))
+}
+
+fn empty_planes(width: u32, height: u32) -> YuvFrame {
+    YuvFrame {
         width,
         height,
         y: Vec::new(),
@@ -24,7 +36,7 @@ fn picture(width: u32, height: u32) -> Arc<Picture> {
         },
         chroma_stride: width.div_ceil(2),
         matrix: YuvMatrix::Bt709FullRdpegfx,
-    }))
+    }
 }
 
 /// An operation tagged with `seq` (its one rectangle's left edge).
@@ -328,6 +340,55 @@ fn the_byte_bound_refuses_large_pictures_once_the_queue_holds_any() {
             .push_pictures(vec![half()], OutputRegion::default())
             .is_err()
     );
+}
+
+/// A decoder's surface counts as the planes of its visible size (task 7.1):
+/// the decoder's memory waits with it, and as much main memory when the
+/// layer downloads it.
+#[test]
+fn a_decoder_surface_counts_as_the_planes_of_its_visible_size() {
+    let sf = SharedFrame::new(4, 2);
+    let half = || op_with(3, surface(4096, 4096)); // about 24 MiB each
+    let mut guard = sf.begin_write();
+    guard
+        .push_pictures(vec![half(), half()], OutputRegion::default())
+        .expect("48 MiB fit");
+    assert!(
+        guard
+            .push_pictures(
+                vec![op_with(4, picture(4096, 4096))],
+                OutputRegion::default()
+            )
+            .is_err(),
+        "planes of the same size do not fit beside them"
+    );
+    drop(guard);
+    assert!(!sf.has_room_for(&[half()]));
+    assert!(sf.has_room_for(&[op_with(5, surface(2, 2))]));
+}
+
+/// The render thread reports every failed import of a session's surfaces;
+/// the store files the first and the session side takes it once. Nothing is
+/// filed again for the store's life (task 7.1).
+#[test]
+fn a_failed_import_is_filed_once_and_taken_once() {
+    let sf = SharedFrame::new(4, 2);
+    assert_eq!(sf.take_import_failure(), None, "nothing failed yet");
+    assert!(
+        sf.report_import_failure(ImportError::NoHandle),
+        "taking nothing leaves the report open"
+    );
+    assert!(
+        !sf.report_import_failure(ImportError::NotSupported),
+        "a second failure is not filed"
+    );
+    assert_eq!(sf.take_import_failure(), Some(ImportError::NoHandle));
+    assert_eq!(sf.take_import_failure(), None, "taken once");
+    assert!(
+        !sf.report_import_failure(ImportError::NotSupported),
+        "nor after the first was taken"
+    );
+    assert_eq!(sf.take_import_failure(), None);
 }
 
 #[test]

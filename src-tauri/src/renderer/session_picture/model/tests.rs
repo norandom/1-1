@@ -1,10 +1,13 @@
 //! The model's own rules, on the CPU: which source each pixel shows.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering as AtomicOrdering;
 
 use super::*;
+use crate::renderer::picture::SurfaceRect;
 use crate::renderer::session_picture::testing::{
-    Step, Writer, i420, nv12, op, output_rect, pattern_pixel, surface_rect,
+    Download, FakeSurface, Step, Writer, i420, nv12, op, output_rect, output_region, pattern_pixel,
+    surface_op, surface_rect,
 };
 
 const W: u32 = 12;
@@ -291,8 +294,112 @@ fn damage_of_another_size_without_the_whole_frame_is_refused() {
         pictures: Vec::new(),
         held: OutputRegion::default(),
     };
-    assert_eq!(model.apply(&update), Err(ModelError::PartialResize));
+    assert_eq!(model.apply(&store, &update), Err(ModelError::PartialResize));
     assert_eq!(&model, started(&session));
+}
+
+/// A decoder's surface (task 7.1): the model stands for a layer whose import
+/// fails, so it paints the surface's download, exactly as the same planes,
+/// and reports the failure to the store, which files the session's first
+/// only.
+#[test]
+fn a_surface_is_painted_from_its_download_and_reported_once() {
+    let (store, mut writer) = shown_store();
+    let (planes_store, mut planes_writer) = shown_store();
+    let (mut session, mut reference) = (ModelSession::default(), ModelSession::default());
+    let mut downloads = Vec::new();
+    let mut both = |pictures: &[(YuvFrame, (u32, u32), SurfaceRect)], rgba: OutputRect, seed| {
+        let mut surfaces = Vec::new();
+        let mut planes = Vec::new();
+        for (frame, origin, rect) in pictures {
+            let surface = FakeSurface::new(frame.clone());
+            downloads.push(surface.downloads());
+            surfaces.push(Step::Picture(surface_op(surface, *origin, &[*rect])));
+            planes.push(Step::Picture(op(frame.clone(), *origin, &[*rect])));
+        }
+        surfaces.push(Step::Rgba(rgba, seed));
+        planes.push(Step::Rgba(rgba, seed));
+        writer.section(&[&store], surfaces);
+        planes_writer.section(&[&planes_store], planes);
+    };
+
+    both(
+        &[(nv12(&i420(5, 4, 1)), (2, 1), surface_rect(0, 0, 5, 4))],
+        output_rect(6, 2, 8, 4),
+        2,
+    );
+    session.take(&store).expect("a surface's download");
+    reference.take(&planes_store).expect("planes");
+    assert_eq!(started(&session), started(&reference), "the first take");
+    assert_eq!(store.take_import_failure(), Some(ImportError::NoHandle));
+
+    both(
+        &[
+            (nv12(&i420(7, 5, 3)), (4, 2), surface_rect(1, 1, 7, 5)),
+            (i420(3, 3, 4), (0, 5), surface_rect(0, 0, 3, 3)),
+        ],
+        output_rect(5, 3, 7, 5),
+        3,
+    );
+    session.take(&store).expect("two surfaces' downloads");
+    reference.take(&planes_store).expect("planes");
+    assert_eq!(started(&session), started(&reference), "the second take");
+    assert_eq!(store.take_import_failure(), None, "reported once");
+    for count in &downloads {
+        assert_eq!(count.load(AtomicOrdering::SeqCst), 1, "one download each");
+    }
+}
+
+/// A surface whose download fails too is refused after its import failure
+/// was reported, as the GPU picture refuses it; nothing is painted.
+#[test]
+fn a_surface_neither_imported_nor_downloaded_is_refused() {
+    let (store, mut writer) = shown_store();
+    let failing = FakeSurface::new(i420(4, 4, 1)).with_download(Download::Fails);
+    writer.section(
+        &[&store],
+        vec![Step::Picture(surface_op(
+            failing,
+            (0, 0),
+            &[surface_rect(0, 0, 4, 4)],
+        ))],
+    );
+    let mut session = ModelSession::default();
+    assert_eq!(
+        session.take(&store),
+        Err(ModelError::Download(
+            "the decoder's picture was not downloaded: failure forced by a test".into()
+        ))
+    );
+    assert!(session.picture().is_none());
+    assert_eq!(store.take_import_failure(), Some(ImportError::NoHandle));
+}
+
+/// The render side of a session that refuses a surface ends as a failed
+/// layer does: the session's read-back is answered with "no renderer", the
+/// answer on which the tap asks the host for the pixels again (task 3.8).
+#[test]
+fn after_a_refused_surface_a_read_back_finds_no_renderer() {
+    let store = SharedFrame::new(W, H);
+    let server = ModelServer::start(&store);
+    let failing = FakeSurface::new(i420(4, 4, 1)).with_download(Download::Fails);
+    Writer::new(W, H).section(
+        &[&store],
+        vec![Step::Picture(surface_op(
+            failing,
+            (0, 0),
+            &[surface_rect(0, 0, 4, 4)],
+        ))],
+    );
+    let answer = store.read_back(
+        &output_region(&[output_rect(0, 0, 4, 4)]),
+        Duration::from_secs(30),
+    );
+    assert!(
+        matches!(answer, Err(ReadBackError::NoRenderer)),
+        "{answer:?}"
+    );
+    assert!(matches!(server.stop(), Err(ModelError::Download(_))));
 }
 
 #[test]

@@ -6,6 +6,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use std::{fmt, mem};
 
+use super::import::ImportError;
 use super::picture::PictureOp;
 use super::region::OutputRegion;
 
@@ -25,7 +26,9 @@ pub const MAX_QUEUED_PICTURES: usize = 16;
 /// And at most about this many bytes of them, estimated as 4:2:0 planes of
 /// each picture's size. An empty queue takes one push of any byte size
 /// (within [`MAX_QUEUED_PICTURES`]), so a session with very large pictures
-/// can still use the GPU.
+/// can still use the GPU. A decoder surface counts as the planes of its
+/// visible size: about that much of the decoder's memory waits with it, and
+/// that much main memory when the layer downloads it.
 pub const MAX_QUEUED_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Times to the presented picture kept per connection: the latest this
@@ -182,6 +185,24 @@ pub struct SharedFrame {
     /// Signals a change of the read-back slot (an answer, a freed slot),
     /// with `inner`'s lock: the session waits on it in `read_back`.
     read_back_done: Condvar,
+    /// The first decoder surface of the session the render thread could not
+    /// import ([`Self::report_import_failure`]). A lock of its own, like
+    /// `presents`.
+    import_failure: Mutex<ImportReport>,
+}
+
+/// Where the session's report of a failed import stands (spec
+/// rdp-h264-zero-copy, task 7.1): filed once per store, for the session's
+/// life, and taken once by the session side.
+#[derive(Debug, Default)]
+enum ImportReport {
+    /// No import of the session's surfaces has failed.
+    #[default]
+    Clear,
+    /// The first failure, until the session side takes it.
+    Filed(ImportError),
+    /// Taken. Later failures are not filed again.
+    Taken,
 }
 
 /// Guard for batched writes. Holds the mutex for the duration of multiple update_rect calls.
@@ -328,6 +349,7 @@ impl SharedFrame {
             version: AtomicU64::new(0),
             presents: Mutex::default(),
             read_back_done: Condvar::new(),
+            import_failure: Mutex::default(),
         })
     }
 
@@ -496,6 +518,50 @@ impl SharedFrame {
         PresentTimes {
             samples: ring.samples.into(),
             total: ring.total,
+        }
+    }
+
+    /// The render thread could not import a decoder surface of this session
+    /// and drew its download instead (spec rdp-h264-zero-copy, task 7.1).
+    /// Called on every failed import; only the session's first is filed, for
+    /// the store's life, so the session side hears of it once
+    /// ([`Self::take_import_failure`]). Returns whether this one was filed.
+    pub(super) fn report_import_failure(&self, error: ImportError) -> bool {
+        let mut report = self
+            .import_failure
+            .lock()
+            .expect("import report lock poisoned");
+        match *report {
+            ImportReport::Clear => {
+                *report = ImportReport::Filed(error);
+                true
+            }
+            ImportReport::Filed(_) | ImportReport::Taken => false,
+        }
+    }
+
+    /// The session's failed import, once: the first call after the render
+    /// thread filed it gives it, every other call `None`. The store lives as
+    /// long as the session, across reconnects, so a later connection does
+    /// not hear of it again: the session side keeps it.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the tap asks its decoder for planes after it with task 7.2"
+        )
+    )]
+    pub fn take_import_failure(&self) -> Option<ImportError> {
+        let mut report = self
+            .import_failure
+            .lock()
+            .expect("import report lock poisoned");
+        if !matches!(*report, ImportReport::Filed(_)) {
+            return None;
+        }
+        match mem::replace(&mut *report, ImportReport::Taken) {
+            ImportReport::Filed(error) => Some(error),
+            ImportReport::Clear | ImportReport::Taken => None,
         }
     }
 

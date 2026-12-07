@@ -1,0 +1,249 @@
+//! A decoder's picture on DX12 (Windows): the handle the Windows decoder
+//! hands over (task 8.2) and its import (task 8.3, a stub until then).
+//!
+//! Known from the probe of task 8.1 (`probes/windows-mf-h264/
+//! results-2026-12-07.md`, "For 8.2 and 8.3"; the D3D11 route, the one
+//! chosen): the decoder copies each picture on the GPU, both planes with one
+//! `CopySubresourceRegion`, into a texture of its pool (NV12, `SHARED |
+//! SHARED_NTHANDLE`, an NT handle from `IDXGIResource1::CreateSharedHandle`),
+//! signals a shared fence and flushes. The import opens each pool texture
+//! once on wgpu's device (`OpenSharedHandle`, `texture_from_raw` as NV12,
+//! `create_texture_from_hal` with `UNINITIALIZED` and `cleared: true`, views
+//! `R8Unorm`/`Plane0` and `Rg8Unorm`/`Plane1`) and, before the submit that
+//! samples a picture, makes it wait for the picture's fence value
+//! (`wgpu::hal::dx12::Queue::add_wait_fence`). Without that wait wgpu read
+//! stale content in every picture; a flush alone was not enough.
+//!
+//! Still open: how the decoder learns that the layer's GPU finished reading a
+//! pool texture before it copies into it again. The render thread drops a
+//! picture right after the submit that reads it, so the drop says the read
+//! was submitted, not done. Candidates, not tested by the probe: a second
+//! shared fence the import signals on the reading submit
+//! (`Queue::add_signal_fence`) and the decoder waits for on the GPU
+//! (`ID3D11DeviceContext4::Wait`) before the next copy; a picture whose
+//! surface is dropped unread would then have to signal that point itself, or
+//! the decoder would wait for ever. Its point would be a [`FencePoint`] field
+//! of [`SharedNv12`].
+
+use std::os::windows::io::OwnedHandle;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::{ImportError, ImportedPlanes};
+use crate::renderer::picture::PictureSize;
+
+/// A picture of the Windows decoder: a texture of its pool and the point of
+/// the shared fence after which the decoder's copy into it is complete. Its
+/// visible size is the surface's ([`crate::renderer::picture::DecoderSurface`]).
+///
+/// Dropping it drops its share of the pool texture: the decoder's pool holds
+/// the texture too, and can tell from the count of holders when no picture
+/// holds it any more (task 8.2); that is not yet when the layer's GPU is
+/// done with it (see the module's open question).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
+)]
+#[derive(Debug)]
+pub struct SharedNv12 {
+    texture: Arc<SharedTexture>,
+    ready: FencePoint,
+}
+
+impl SharedNv12 {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
+    )]
+    pub fn new(texture: Arc<SharedTexture>, ready: FencePoint) -> Self {
+        Self { texture, ready }
+    }
+}
+
+/// A texture of the decoder's pool: NV12 with even sides, shared by an NT
+/// handle that is closed when the last holder drops it. The import opens it
+/// on wgpu's device once and recognises it again by [`Self::id`].
+///
+/// The decoder copies the box of the texture's size: a picture with an odd
+/// visible side gets the even side above it, whose last column or row holds
+/// the decoder's padding, which the converter never reads (it reads the
+/// visible size only).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
+)]
+#[derive(Debug)]
+pub struct SharedTexture {
+    handle: OwnedHandle,
+    id: SharedId,
+    size: PictureSize,
+}
+
+impl SharedTexture {
+    /// The pool texture behind `handle`, of `size`; `None` when a side is
+    /// odd or zero, which NV12 does not allow.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
+    )]
+    pub fn new(handle: OwnedHandle, size: PictureSize) -> Option<Self> {
+        let even = |side: u32| side > 0 && side.is_multiple_of(2);
+        (even(size.width) && even(size.height)).then(|| Self {
+            handle,
+            id: SharedId::next(),
+            size,
+        })
+    }
+}
+
+/// A fence shared by the decoder's D3D11 device and the layer's D3D12 device
+/// (`ID3D11Device5::CreateFence` with `D3D11_FENCE_FLAG_SHARED`, then
+/// `ID3D11Fence::CreateSharedHandle`), closed when the last holder drops it.
+/// The import opens it once (as an `ID3D12Fence`) and recognises it again by
+/// its id.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
+)]
+#[derive(Debug)]
+pub struct SharedFence {
+    handle: OwnedHandle,
+    id: SharedId,
+}
+
+impl SharedFence {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
+    )]
+    pub fn new(handle: OwnedHandle) -> Self {
+        Self {
+            handle,
+            id: SharedId::next(),
+        }
+    }
+}
+
+/// A value of a shared fence: the decoder signals it after its copy, and the
+/// layer's submit that samples the picture waits for it.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
+)]
+#[derive(Debug)]
+pub struct FencePoint {
+    fence: Arc<SharedFence>,
+    value: u64,
+}
+
+impl FencePoint {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
+    )]
+    pub fn new(fence: Arc<SharedFence>, value: u64) -> Self {
+        Self { fence, value }
+    }
+}
+
+/// Tells shared textures and fences apart for the life of the process, so an
+/// import keeps what it opened and opens each once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SharedId(u64);
+
+impl SharedId {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
+    )]
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Not supported until task 8.3.
+pub(super) fn import(
+    _device: &wgpu::Device,
+    _queue: &wgpu::Queue,
+    _shared: &SharedNv12,
+    _visible: PictureSize,
+) -> Result<ImportedPlanes, ImportError> {
+    Err(ImportError::NotSupported)
+}
+
+/// A handle for tests: any NT handle stands in for the texture's and the
+/// fence's, since nothing opens them yet.
+#[cfg(test)]
+pub(crate) fn test_handle() -> crate::renderer::picture::SurfaceHandle {
+    let texture = SharedTexture::new(
+        test_nt_handle(),
+        PictureSize {
+            width: 18,
+            height: 14,
+        },
+    )
+    .expect("even sides");
+    let fence = Arc::new(SharedFence::new(test_nt_handle()));
+    crate::renderer::picture::SurfaceHandle::SharedNv12(SharedNv12::new(
+        Arc::new(texture),
+        FencePoint::new(fence, 7),
+    ))
+}
+
+/// An NT handle owned by the test: the test executable opened as a file.
+#[cfg(test)]
+fn test_nt_handle() -> OwnedHandle {
+    let exe = std::env::current_exe().expect("the test executable");
+    OwnedHandle::from(std::fs::File::open(exe).expect("the test executable opens"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pool_texture_has_even_sides_and_an_id_of_its_own() {
+        let size = |width, height| PictureSize { width, height };
+        for refused in [size(17, 14), size(18, 13), size(0, 14), size(18, 0)] {
+            assert!(
+                SharedTexture::new(test_nt_handle(), refused).is_none(),
+                "{refused:?}"
+            );
+        }
+        let first = SharedTexture::new(test_nt_handle(), size(18, 14)).expect("even sides");
+        let second = SharedTexture::new(test_nt_handle(), size(18, 14)).expect("even sides");
+        let fence = SharedFence::new(test_nt_handle());
+        assert_eq!(first.size, size(18, 14));
+        assert_ne!(first.id, second.id);
+        assert_ne!(fence.id, first.id);
+        assert_ne!(fence.id, second.id);
+        assert_ne!(
+            std::os::windows::io::AsRawHandle::as_raw_handle(&first.handle),
+            std::os::windows::io::AsRawHandle::as_raw_handle(&fence.handle),
+        );
+    }
+
+    #[test]
+    fn a_picture_shares_its_pool_texture_and_fence() {
+        let texture = Arc::new(
+            SharedTexture::new(
+                test_nt_handle(),
+                PictureSize {
+                    width: 4,
+                    height: 2,
+                },
+            )
+            .expect("even sides"),
+        );
+        let fence = Arc::new(SharedFence::new(test_nt_handle()));
+        let picture = SharedNv12::new(Arc::clone(&texture), FencePoint::new(Arc::clone(&fence), 3));
+        assert_eq!(picture.texture.id, texture.id);
+        assert_eq!(picture.ready.fence.id, fence.id);
+        assert_eq!(picture.ready.value, 3);
+        assert_eq!(Arc::strong_count(&texture), 2, "the pool and the picture");
+        drop(picture);
+        assert_eq!(Arc::strong_count(&texture), 1, "the pool alone again");
+        assert_eq!(Arc::strong_count(&fence), 1);
+    }
+}

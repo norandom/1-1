@@ -310,6 +310,16 @@ fn updates_the_gpu_cannot_show_as_upstream_take_the_cpu_mode() {
         declined(&mut gpu, &pieces, Picture::Planes(short)),
         CpuBecause::Planes
     );
+    // Task 7.1: a decoder's surface takes the CPU mode until task 7.2.
+    let surface = crate::renderer::session_picture::testing::FakeSurface::new(i420(
+        u32::from(W),
+        u32::from(H),
+        1,
+    ));
+    assert_eq!(
+        declined(&mut gpu, &pieces, Picture::Surface(Box::new(surface))),
+        CpuBecause::Surface
+    );
     let off = [piece(
         wire(8, 8, 16, 16),
         Source::PictureOrigin { first_row: 0 },

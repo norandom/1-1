@@ -27,7 +27,7 @@ fn generation(wake: &Wake) -> u64 {
 
 /// Reads `asked` back from `store` on a thread of its own, as the session
 /// does, and returns once the request is filed (the layer's wake rang).
-fn filed(
+pub(super) fn filed(
     stores: &DisplayPathState,
     store: &Arc<SharedFrame>,
     asked: &[OutputRect],
@@ -57,7 +57,7 @@ fn filed_for(
     reader
 }
 
-fn answered(reader: JoinHandle<(ReadBackAnswer, Duration)>) -> ReadBackAnswer {
+pub(super) fn answered(reader: JoinHandle<(ReadBackAnswer, Duration)>) -> ReadBackAnswer {
     reader.join().expect("the reader does not panic").0
 }
 

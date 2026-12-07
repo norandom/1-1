@@ -231,6 +231,9 @@ pub(super) enum CpuBecause {
     TooManyRects,
     /// Holding the rectangles would pass a cap of held rectangles.
     HeldFull(Full),
+    /// A hardware decoder's surface: the GPU mode takes them with task 7.2;
+    /// until then the CPU mode converts its download.
+    Surface,
 }
 
 /// Which cap of held rectangles an update would pass.
@@ -246,8 +249,9 @@ pub(super) enum Full {
 pub(super) enum Offer {
     /// Sent to the GPU.
     Taken,
-    /// To be converted on the CPU; the picture comes back.
-    Declined(Picture, CpuBecause),
+    /// To be converted on the CPU; the picture comes back, held by nothing
+    /// else ([`cpu::unshared`] gives it back whole).
+    Declined(Arc<Picture>, CpuBecause),
 }
 
 /// What a forwarded command needs beyond its run.
@@ -386,7 +390,7 @@ impl GpuMode {
     ) -> Offer {
         let (store, origin, rects) = match self.eligible(surface_id, surface, pieces, &picture) {
             Ok(eligible) => eligible,
-            Err(why) => return Offer::Declined(picture, why),
+            Err(why) => return Offer::Declined(Arc::new(picture), why),
         };
         let op = PictureOp {
             picture: Arc::new(picture),
@@ -399,13 +403,9 @@ impl GpuMode {
         let mut frame_ops: Vec<PictureOp> = self.unpushed().map(|a| a.op.clone()).collect();
         frame_ops.push(op.clone());
         if !store.has_room_for(&frame_ops) {
+            // Its clone in `frame_ops` goes with them.
             drop(frame_ops);
-            let picture = Arc::try_unwrap(op.picture).unwrap_or_else(|shared| {
-                // Not reachable: the clones above are gone.
-                let Picture::Planes(planes) = &*shared;
-                Picture::Planes(planes.clone())
-            });
-            return Offer::Declined(picture, CpuBecause::NoRoom);
+            return Offer::Declined(op.picture, CpuBecause::NoRoom);
         }
         let surface = SurfaceId(surface_id);
         self.held.hold(surface, &op.rects);
@@ -456,9 +456,12 @@ impl GpuMode {
         if self.held.shares_output(id) {
             return Err(CpuBecause::SharedOutput);
         }
-        let Picture::Planes(planes) = picture;
-        if !converts_as_upstream(planes) {
-            return Err(CpuBecause::Planes);
+        match picture {
+            Picture::Planes(planes) if !converts_as_upstream(planes) => {
+                return Err(CpuBecause::Planes);
+            }
+            Picture::Planes(_) => {}
+            Picture::Surface(_) => return Err(CpuBecause::Surface),
         }
         let rects = operation_rects(pieces, surface).ok_or(CpuBecause::OffOrigin)?;
         if rects.is_empty() {
@@ -1097,10 +1100,11 @@ impl GpuMode {
             }
         }
         for (picture, parts) in conversions {
-            let Picture::Planes(planes) = &*picture;
             // Checked when the picture was taken (`check_planes`): not
             // reachable, but never lost unreported.
-            let Ok(frame) = cpu::upstream_frame(Picture::Planes(planes.clone())) else {
+            let converted = cpu::copy_planes(&picture)
+                .and_then(|planes| cpu::upstream_frame(Picture::Planes(planes)));
+            let Ok(frame) = converted else {
                 log::warn!(
                     "A held H.264 picture of surface {} did not convert",
                     surface.0

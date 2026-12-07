@@ -11,7 +11,7 @@ use std::sync::Arc;
 use ironrdp_egfx::avc444::Avc444Layout;
 use serde::{Deserialize, Serialize};
 
-use super::yuv::YuvFrame;
+use super::yuv::{YuvFrame, YuvMatrix};
 
 /// A decoded H.264 picture, 4:2:0. Immutable once made; shared by the
 /// operations that draw it.
@@ -20,19 +20,112 @@ pub enum Picture {
     /// Planes in main memory (software decoder, hardware decoder with
     /// read-back).
     Planes(YuvFrame),
+    /// A hardware decoder's picture on the GPU (step 2). The render thread
+    /// imports it, or converts its download when it cannot; it goes back to
+    /// its decoder when the last operation that holds it is dropped, at the
+    /// end of the render thread's pass that drew it.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the hardware decoders of tasks 8.2, 9.2 and 10.1 yield surfaces"
+        )
+    )]
+    Surface(Box<dyn DecoderSurface>),
 }
 
 impl Picture {
     /// The picture's size in pixels, which can exceed the rectangles it is
-    /// drawn into (decoders work in whole 16x16 macroblocks).
+    /// drawn into (decoders work in whole 16x16 macroblocks). A surface
+    /// gives its visible size: its texture may be larger.
     pub fn size(&self) -> PictureSize {
         match self {
             Self::Planes(frame) => PictureSize {
                 width: frame.width,
                 height: frame.height,
             },
+            Self::Surface(surface) => surface.visible_size(),
         }
     }
+}
+
+/// A picture a hardware decoder keeps on the GPU (spec rdp-h264-zero-copy,
+/// step 2): the layer imports it as two plane views
+/// (`renderer::import::import`) or, when it cannot, converts its download.
+/// Dropping it gives it back to its decoder.
+///
+/// `Sync` as well as `Send`: a picture is shared (`Arc<Picture>`) between the
+/// session's thread and the render thread.
+pub trait DecoderSurface: Send + Sync + fmt::Debug {
+    /// The handle the layer imports it by; `None` when it has none the layer
+    /// could open (a stand-in surface in tests), so the import fails and the
+    /// download is drawn.
+    fn handle(&self) -> Option<&SurfaceHandle>;
+
+    /// The pixels that are shown; the surface's texture may be larger.
+    fn visible_size(&self) -> PictureSize;
+
+    /// How the picture's YUV becomes RGB.
+    fn matrix(&self) -> YuvMatrix;
+
+    /// The picture copied to main memory, for a layer that cannot import it
+    /// (requirement 3.5).
+    ///
+    /// # Errors
+    ///
+    /// The decoder could not copy the picture (its device was lost, for
+    /// example).
+    fn download(&self) -> Result<YuvFrame, PictureError>;
+}
+
+/// The handle a decoder's surface is imported by: one kind per platform,
+/// each owning what it refers to and releasing it when dropped.
+#[derive(Debug)]
+pub enum SurfaceHandle {
+    /// Windows: a shared NV12 texture of the decoder's pool and the fence
+    /// point of its copy, opened on the layer's DX12 device (task 8.3).
+    #[cfg(windows)]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
+    )]
+    SharedNv12(super::import::dx12::SharedNv12),
+    /// macOS: an NV12 IOSurface, its planes wrapped as Metal textures (task
+    /// 9.3).
+    #[cfg(target_os = "macos")]
+    #[expect(dead_code, reason = "the macOS decoder of task 9.2 makes them")]
+    IoSurface(super::import::metal::IoSurfaceNv12),
+    /// Linux: an NV12 DMA-BUF, its planes imported on the layer's Vulkan
+    /// device (task 10.2).
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the VA-API decoder of task 10.1 makes them")
+    )]
+    DmaBuf(super::import::vulkan::DmaBufNv12),
+}
+
+// Pictures and their handles cross from the session's thread to the render
+// thread.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Picture>();
+    assert_send_sync::<SurfaceHandle>();
+};
+
+/// Why a decoder's surface could not be copied to main memory.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PictureError {
+    /// The decoder's reason.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the hardware decoders of tasks 8.2, 9.2 and 10.1 download"
+        )
+    )]
+    #[error("the decoder's picture was not downloaded: {0}")]
+    Download(String),
 }
 
 /// What an H.264 picture is for.
