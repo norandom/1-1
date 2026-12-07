@@ -170,9 +170,15 @@ async fn remote_pointer_is_the_local_cursor_and_motion_costs_no_frame() {
     };
     let cursor = |info: SessionInfo| {
         let json = serde_json::to_value(info).unwrap();
-        (json["hideLocalCursor"].as_bool().unwrap(), json["pointer"]["url"].is_string())
+        (
+            json["hideLocalCursor"].as_bool().unwrap(),
+            json["pointer"]["url"].is_string(),
+        )
     };
-    assert_eq!(cursor(manager.get_session_info(&id).await.unwrap()), (false, false));
+    assert_eq!(
+        cursor(manager.get_session_info(&id).await.unwrap()),
+        (false, false)
+    );
     // (hidden, shape shown as the cursor)
     for (kind, data, expected) in [
         (UpdateCode::NewPointer, pointer.as_slice(), (false, true)),
@@ -182,10 +188,22 @@ async fn remote_pointer_is_the_local_cursor_and_motion_costs_no_frame() {
     ] {
         peer.write_all(&wire(kind, data)).await.unwrap();
         settle_actor().await;
-        assert_eq!(cursor(manager.get_session_info(&id).await.unwrap()), expected, "{kind:?}");
+        assert_eq!(
+            cursor(manager.get_session_info(&id).await.unwrap()),
+            expected,
+            "{kind:?}"
+        );
     }
-    let shape = manager.get_session_info(&id).await.unwrap().pointer.unwrap();
-    assert_eq!((shape.width, shape.height, shape.hotspot_x, shape.hotspot_y), (2, 2, 0, 0));
+    let shape = manager
+        .get_session_info(&id)
+        .await
+        .unwrap()
+        .pointer
+        .unwrap();
+    assert_eq!(
+        (shape.width, shape.height, shape.hotspot_x, shape.hotspot_y),
+        (2, 2, 0, 0)
+    );
     // The shape is not composited into the desktop.
     let desktop = shared.publish().unwrap();
     assert_eq!(&desktop.data[..3], &[0; 3]);
@@ -214,7 +232,10 @@ async fn remote_pointer_is_the_local_cursor_and_motion_costs_no_frame() {
         [FastPathInputEvent::MouseEvent(_)]
     ));
     settle_actor().await;
-    assert!(shared.publish().is_none(), "moving the mouse must not deliver a frame");
+    assert!(
+        shared.publish().is_none(),
+        "moving the mouse must not deliver a frame"
+    );
     assert_eq!(frame_sizes.lock().unwrap().len(), before_move);
     tokio::time::advance(Duration::from_secs(1)).await;
     settle_actor().await;
@@ -230,7 +251,10 @@ async fn remote_pointer_is_the_local_cursor_and_motion_costs_no_frame() {
         peer.write_all(&pdu).await.unwrap();
     }
     settle_actor().await;
-    assert_eq!(cursor(manager.get_session_info(&id).await.unwrap()), (false, false));
+    assert_eq!(
+        cursor(manager.get_session_info(&id).await.unwrap()),
+        (false, false)
+    );
     let rect = ironrdp_pdu::geometry::InclusiveRectangle {
         left: 30,
         top: 30,

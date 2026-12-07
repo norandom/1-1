@@ -8,7 +8,8 @@
  *   frontend     — real pipeline: npm ci, lint, typecheck, vitest (JUnit) and
  *                  build in the pinned node container. Returns the /test-results
  *                  Directory; export it with `... export --path <dir>`.
- *   rust-checks  — real pipeline: fmt --check, clippy -D warnings, cargo
+ *   rust-checks  — real pipeline: fmt --check (with the include! files),
+ *                  clippy -D warnings, cargo
  *                  check, pinned cargo-nextest (ci profile, JUnit) and
  *                  doctests (cargo test --doc) in the pinned rust container
  *                  with the Tauri system libraries. Returns /test-results.
@@ -60,6 +61,16 @@ import { pins, contract, cacheVolumeIds } from "./pins"
  * entries and exported to the scoped host artifact directory by the tier. */
 const VITEST_JUNIT_PATH = "/test-results/vitest-junit.xml"
 const RUST_JUNIT_PATH = "/test-results/rust-junit.xml"
+
+/** rustfmt --check for the files pulled in with include!( under
+ * src-tauri/src: they are not modules, so cargo fmt does not see them. Each
+ * path is resolved against the directory of the file that includes it; run
+ * from the source root. Mirrored in pins.ts and .dagger/README.md. */
+const includedRustfmtCheck = String.raw`set -eu
+files=$(grep -rnoE --include='*.rs' 'include!\("[^"]+"\)' src-tauri/src | sed -E 's|^(.*)/[^/]*:[0-9]+:include!\("([^"]+)"\)$|\1/\2|' | sort -u)
+if [ -z "$files" ]; then echo "no include! files under src-tauri/src"; exit 0; fi
+echo "rustfmt --check, files pulled in with include!:" $files
+rustfmt --edition 2024 --check $files`
 
 /** In-container bundle layout for the linux-build entry (task 2.2; mirrored
  * in pins.ts): the build log, the bundle-paths evidence and the staged
@@ -227,6 +238,7 @@ export class Drift {
       .withMountedCache("/src/src-tauri/target", dag.cacheVolume(cacheVolumeIds.cargoTarget))
       .withWorkdir("/src")
       .withExec(["cargo", "fmt", "--check", "--manifest-path", "src-tauri/Cargo.toml"])
+      .withExec(["sh", "-c", includedRustfmtCheck])
       .withExec(["cargo", "clippy", "--manifest-path", "src-tauri/Cargo.toml", "--", "-D", "warnings"])
       .withExec(["cargo", "check", "--manifest-path", "src-tauri/Cargo.toml"])
   }

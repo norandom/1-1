@@ -129,6 +129,7 @@ export const contract = {
         "rustup component add rustfmt clippy",
         "install cargo-nextest " + pins.nextest.version + " from its pinned release tarball",
         "cargo fmt --check --manifest-path src-tauri/Cargo.toml",
+        "rustfmt --edition 2024 --check on every file pulled in with include!( under src-tauri/src (cargo fmt does not see them)",
         "cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings",
         "cargo check --manifest-path src-tauri/Cargo.toml",
         "cargo-nextest nextest run --config-file src-tauri/.config/nextest.toml --profile ci --manifest-path src-tauri/Cargo.toml --no-tests fail",
