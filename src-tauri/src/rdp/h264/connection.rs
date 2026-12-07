@@ -736,12 +736,13 @@ pub(crate) mod tests {
     }
 
     // rdp-h264-zero-copy task 7.2 (requirements 3.4, 5.1, 7.2): with the
-    // platform's hook, which reports "not available" on every platform
-    // until tasks 8.2, 9.2 and 10.1, and with any hook that cannot make a
-    // decoder, the search gives what the search before step 2 gives, for
-    // every host, library and condition: the same codecs, decoder, details
-    // and picture path. The hook is asked exactly where the conditions make
-    // no copy the path, on AVC420.
+    // platform's hook, which reports "not available" for these adapters
+    // (none, or an unnamed one; on macOS and Linux for every adapter until
+    // tasks 9.2 and 10.1), and with any hook that cannot make a decoder, the
+    // search gives what the search before step 2 gives, for every host,
+    // library and condition: the same codecs, decoder, details and picture
+    // path. The hook is asked exactly where the conditions make no copy the
+    // path, on AVC420. Windows with a named adapter: the next test.
     #[test]
     fn a_hardware_decoder_that_cannot_be_made_leaves_the_search_as_before() {
         let mut tried = 0;
@@ -783,6 +784,134 @@ pub(crate) mod tests {
             NotAvailable::NotBuilt.to_string(),
             "no hardware decoder is built for this platform yet"
         );
+    }
+
+    // Task 8.2 (requirements 3.1, 3.4, 4.1): with the Windows hook real and
+    // the adapters of this machine named by their LUIDs, (a) where no copy is
+    // not the path (the defaults, `cpu`, `convert`) the hook is not asked and
+    // no hardware decoder exists afterwards, and the search is the one before
+    // step 2; (b) with `nocopy` on the software adapter the hook is asked,
+    // says "not available", and the search is again the one before; (c) with
+    // `nocopy` on the native layer with AVC420 and a hardware adapter, the
+    // search takes the system's decoder, H.264 is offered with it, Cisco's
+    // library is not touched, and the path is no copy. (c) skips with a
+    // printed reason where no adapter has a hardware decoder (CI).
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_only_nocopy_makes_the_system_decoder() {
+        use crate::rdp::h264::media_foundation::{live_decoders, testing};
+        use crate::renderer::display_path::Path;
+
+        let software = testing::software_adapter();
+        let hardware = testing::hardware_adapters();
+        let named = |luid| PictureConditions {
+            display: Path::Native,
+            adapter: RenderAdapter::Luid(luid),
+            store: FrameStore::Present,
+            ..PictureConditions::canvas()
+        };
+        let every_adapter = hardware
+            .iter()
+            .map(|adapter| adapter.luid)
+            .chain([software.luid]);
+        for luid in every_adapter {
+            for requested in [
+                PictureOverride::Defaults,
+                PictureOverride::Cpu,
+                PictureOverride::Convert,
+            ] {
+                for host in HOSTS {
+                    let conditions = PictureConditions {
+                        requested,
+                        ..named(luid)
+                    };
+                    let case = format!("{host:?} {conditions:?}");
+                    let asked = RefCell::new(0);
+                    let loaded = RefCell::new(Vec::new());
+                    let in_force = graphics_in_force_with(
+                        host,
+                        |adapter| {
+                            *asked.borrow_mut() += 1;
+                            hardware::platform_decoder(adapter)
+                        },
+                        cisco(Library::Loads, &loaded),
+                        conditions,
+                    );
+                    assert_eq!(*asked.borrow(), 0, "{case}");
+                    assert_eq!(live_decoders(), 0, "none made: {case}");
+                    let before =
+                        software_in_force(host, cisco(Library::Loads, &loaded), conditions);
+                    assert_eq!(summary(&in_force), summary(&before), "{case}");
+                }
+            }
+        }
+
+        let nocopy = PictureConditions {
+            requested: PictureOverride::NoCopy,
+            ..named(software.luid)
+        };
+        let loaded = RefCell::new(Vec::new());
+        let in_force = graphics_in_force(
+            GraphicsChoice::Avc420,
+            cisco(Library::Loads, &loaded),
+            nocopy,
+        );
+        let before = software_in_force(
+            GraphicsChoice::Avc420,
+            cisco(Library::Loads, &loaded),
+            nocopy,
+        );
+        assert_eq!(summary(&in_force), summary(&before), "{}", software.name);
+        assert_eq!(live_decoders(), 0);
+
+        let Some(adapter) = hardware.first() else {
+            eprintln!("skipped: no hardware adapter for the system's decoder");
+            return;
+        };
+        let loaded = RefCell::new(Vec::new());
+        let conditions = PictureConditions {
+            requested: PictureOverride::NoCopy,
+            ..named(adapter.luid)
+        };
+        let in_force = graphics_in_force(
+            GraphicsChoice::Avc420,
+            cisco(Library::Loads, &loaded),
+            conditions,
+        );
+        let Some(DecoderInForce::Hardware(decoder)) = &in_force.decoder else {
+            eprintln!(
+                "skipped: {} has no hardware H.264 decoder (the search took {:?})",
+                adapter.name,
+                summary(&in_force).1
+            );
+            assert_eq!(
+                summary(&in_force),
+                summary(&software_in_force(
+                    GraphicsChoice::Avc420,
+                    cisco(Library::Loads, &RefCell::new(Vec::new())),
+                    conditions,
+                ))
+            );
+            return;
+        };
+        let name = decoder.name().to_owned();
+        assert!(name.contains("(hardware, "), "{name}");
+        assert_eq!(live_decoders(), 1);
+        assert!(loaded.borrow().is_empty(), "Cisco's untouched");
+        assert_eq!(
+            summary(&in_force),
+            (
+                CodecPolicy::new(GraphicsChoice::Avc420),
+                Some(("hardware", name.clone())),
+                Some(H264Details::Decoder(name)),
+                Some(PictureChoice {
+                    path: PicturePath::NoCopy,
+                    reason: PictureReason::Requested,
+                }),
+            )
+        );
+        drop(in_force);
+        assert_eq!(live_decoders(), 0);
     }
 
     /// Conditions under which the search tries the hardware decoder: the

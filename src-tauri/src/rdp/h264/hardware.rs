@@ -1,9 +1,10 @@
 //! The platform's hardware H.264 decoder as the decoder search meets it
 //! (spec rdp-h264-zero-copy, step 2; requirements 3.1 to 3.4, 7.2; task
 //! 7.2): one hook per platform, each made for the adapter that renders the
-//! native layer, each answering "not available" until its platform's task
-//! fills it in (8.2 Windows, `media_foundation`; 9.2 macOS,
-//! `video_toolbox`; 10.1 Linux, the VA-API decoder of `gstreamer`).
+//! native layer: on Windows the system's decoder (task 8.2,
+//! `media_foundation`); on macOS and Linux "not available" until their tasks
+//! fill the hook in (9.2, `video_toolbox`; 10.1, the VA-API decoder of
+//! `gstreamer`).
 //!
 //! A decoder that cannot be made is not an error of the connection: the
 //! search goes on to the decoders of `rdp-terminal-graphics`, and the
@@ -21,13 +22,27 @@ use crate::renderer::display_path::RenderAdapter;
 pub enum NotAvailable {
     /// This platform's hardware decoder is not built yet, or never will be
     /// (a platform without step 2, requirement 7.2).
+    #[cfg_attr(
+        all(windows, not(test)),
+        expect(
+            dead_code,
+            reason = "Windows has its decoder (task 8.2); macOS and Linux answer this until 9.2 and 10.1"
+        )
+    )]
     NotBuilt,
+    /// The Windows decoder could not be made for the render adapter (task
+    /// 8.2): no hardware decoder there, none free, or the system's decoder
+    /// refused the setup.
+    #[cfg(windows)]
+    MediaFoundation(super::media_foundation::Unavailable),
 }
 
 impl fmt::Display for NotAvailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotBuilt => f.write_str("no hardware decoder is built for this platform yet"),
+            #[cfg(windows)]
+            Self::MediaFoundation(why) => write!(f, "{why}"),
         }
     }
 }

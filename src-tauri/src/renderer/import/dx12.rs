@@ -14,16 +14,18 @@
 //! (`wgpu::hal::dx12::Queue::add_wait_fence`). Without that wait wgpu read
 //! stale content in every picture; a flush alone was not enough.
 //!
-//! Still open: how the decoder learns that the layer's GPU finished reading a
-//! pool texture before it copies into it again. The render thread drops a
-//! picture right after the submit that reads it, so the drop says the read
-//! was submitted, not done. Candidates, not tested by the probe: a second
-//! shared fence the import signals on the reading submit
-//! (`Queue::add_signal_fence`) and the decoder waits for on the GPU
-//! (`ID3D11DeviceContext4::Wait`) before the next copy; a picture whose
-//! surface is dropped unread would then have to signal that point itself, or
-//! the decoder would wait for ever. Its point would be a [`FencePoint`] field
-//! of [`SharedNv12`].
+//! For the import (task 8.3): the decoder (`rdp::h264::media_foundation`,
+//! task 8.2) writes into a pool texture again as soon as the surface that
+//! carried it is dropped. The render thread drops a picture right after the
+//! submit that reads it, so the drop says the read was submitted, not done:
+//! the import must keep each picture it imported alive until
+//! `wgpu::Queue::on_submitted_work_done` reports that submit, and drop it
+//! then (on device loss too). The decoder's pool is shaped for that. The
+//! other candidate, not tested by the probe, was a second shared fence the
+//! import signals on the reading submit (`Queue::add_signal_fence`) and the
+//! decoder waits for on the GPU (`ID3D11DeviceContext4::Wait`) before the
+//! next copy; every surface dropped unread would then have to signal it
+//! itself, or the decoder would wait for ever.
 
 use std::os::windows::io::OwnedHandle;
 use std::sync::Arc;
@@ -37,13 +39,13 @@ use crate::renderer::picture::PictureSize;
 /// the shared fence after which the decoder's copy into it is complete. Its
 /// visible size is the surface's ([`crate::renderer::picture::DecoderSurface`]).
 ///
-/// Dropping it drops its share of the pool texture: the decoder's pool holds
-/// the texture too, and can tell from the count of holders when no picture
-/// holds it any more (task 8.2); that is not yet when the layer's GPU is
-/// done with it (see the module's open question).
+/// Dropping it drops its share of the pool texture, which the decoder's pool
+/// holds too: the pool takes the texture back when the surface that carries
+/// this handle is dropped (task 8.2), which is not yet when the layer's GPU
+/// is done with it (see the module's note for task 8.3).
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
+    expect(dead_code, reason = "the import of task 8.3 reads them")
 )]
 #[derive(Debug)]
 pub struct SharedNv12 {
@@ -52,10 +54,6 @@ pub struct SharedNv12 {
 }
 
 impl SharedNv12 {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
-    )]
     pub fn new(texture: Arc<SharedTexture>, ready: FencePoint) -> Self {
         Self { texture, ready }
     }
@@ -71,7 +69,7 @@ impl SharedNv12 {
 /// visible size only).
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
+    expect(dead_code, reason = "the import of task 8.3 reads them")
 )]
 #[derive(Debug)]
 pub struct SharedTexture {
@@ -83,10 +81,6 @@ pub struct SharedTexture {
 impl SharedTexture {
     /// The pool texture behind `handle`, of `size`; `None` when a side is
     /// odd or zero, which NV12 does not allow.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
-    )]
     pub fn new(handle: OwnedHandle, size: PictureSize) -> Option<Self> {
         let even = |side: u32| side > 0 && side.is_multiple_of(2);
         (even(size.width) && even(size.height)).then(|| Self {
@@ -104,7 +98,7 @@ impl SharedTexture {
 /// its id.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
+    expect(dead_code, reason = "the import of task 8.3 reads them")
 )]
 #[derive(Debug)]
 pub struct SharedFence {
@@ -113,10 +107,6 @@ pub struct SharedFence {
 }
 
 impl SharedFence {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
-    )]
     pub fn new(handle: OwnedHandle) -> Self {
         Self {
             handle,
@@ -129,7 +119,7 @@ impl SharedFence {
 /// layer's submit that samples the picture waits for it.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
+    expect(dead_code, reason = "the import of task 8.3 reads them")
 )]
 #[derive(Debug)]
 pub struct FencePoint {
@@ -138,10 +128,6 @@ pub struct FencePoint {
 }
 
 impl FencePoint {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
-    )]
     pub fn new(fence: Arc<SharedFence>, value: u64) -> Self {
         Self { fence, value }
     }
@@ -153,10 +139,6 @@ impl FencePoint {
 pub struct SharedId(u64);
 
 impl SharedId {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
-    )]
     fn next() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))

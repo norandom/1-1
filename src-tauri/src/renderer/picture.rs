@@ -25,10 +25,10 @@ pub enum Picture {
     /// its decoder when the last operation that holds it is dropped, at the
     /// end of the render thread's pass that drew it.
     #[cfg_attr(
-        not(test),
+        not(any(test, windows)),
         expect(
             dead_code,
-            reason = "the hardware decoders of tasks 8.2, 9.2 and 10.1 yield surfaces"
+            reason = "the hardware decoders of tasks 9.2 and 10.1 yield surfaces"
         )
     )]
     Surface(Box<dyn DecoderSurface>),
@@ -112,10 +112,6 @@ pub enum SurfaceHandle {
     /// Windows: a shared NV12 texture of the decoder's pool and the fence
     /// point of its copy, opened on the layer's DX12 device (task 8.3).
     #[cfg(windows)]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Windows decoder of task 8.2 makes them")
-    )]
     SharedNv12(super::import::dx12::SharedNv12),
     /// macOS: an NV12 IOSurface, its planes wrapped as Metal textures (task
     /// 9.3).
@@ -145,10 +141,10 @@ const _: () = {
 pub enum PictureError {
     /// The decoder's reason.
     #[cfg_attr(
-        not(test),
+        not(any(test, windows)),
         expect(
             dead_code,
-            reason = "the hardware decoders of tasks 8.2, 9.2 and 10.1 download"
+            reason = "the hardware decoders of tasks 9.2 and 10.1 download"
         )
     )]
     #[error("the decoder's picture was not downloaded: {0}")]
