@@ -410,11 +410,15 @@ impl ModelServer {
                 let mut session = session;
                 let mut seen = 0;
                 let served = loop {
-                    if stop.load(Ordering::Acquire) {
-                        break Ok(());
-                    }
+                    // Read before the take: once a stop is seen, this take
+                    // is the last, and it sees every write made before the
+                    // stop, whenever this thread got to run.
+                    let stopping = stop.load(Ordering::Acquire);
                     if let Err(error) = session.take(&store) {
                         break Err(error);
+                    }
+                    if stopping {
+                        break Ok(());
                     }
                     seen = wake.wait(seen, Duration::from_secs(1));
                 };
@@ -431,7 +435,11 @@ impl ModelServer {
     }
 
     /// Ends the stand-in as the render thread ends, and gives its model:
-    /// what the session shows after the last take.
+    /// what the session shows after the last take. The last take comes
+    /// after the call, so the model shows everything written before it: a
+    /// render thread takes within its next wake, while this thread may not
+    /// have run at all since the last write when the machine is busy (one
+    /// core, or every core taken by other tests).
     pub(crate) fn stop(mut self) -> Result<ModelSession, ModelError> {
         self.end().expect("the stand-in does not panic")
     }
