@@ -605,6 +605,15 @@ impl GraphicsDrain {
             .unwrap_or_default()
     }
 
+    /// Why the tap left the GPU; `None` while it converts on the GPU, and
+    /// without the tap or its GPU mode. The session keeps a request to draw
+    /// the picture again for leaving it (task 3.8 follow-up).
+    pub fn left_gpu_for(&mut self, stage: &mut ActiveStage) -> Option<GpuExit> {
+        stage
+            .get_dvc_mut::<GfxTap>()
+            .and_then(|mut tap| tap.processor_mut().left_gpu_for())
+    }
+
     /// The stage's `widen_to_full_refresh`: after a graphics reset, the
     /// first graphics update of a processed PDU, wherever it comes from,
     /// covers the whole image.

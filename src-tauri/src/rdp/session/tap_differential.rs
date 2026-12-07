@@ -2244,6 +2244,84 @@ async fn a_pay_back_that_fails_at_the_switch_to_the_canvas_asks_the_host_instead
     host.end().await;
 }
 
+// Task 3.8 follow-up (maintainer decision): of the eight requests to draw the
+// picture again, reports made while the tap is on the GPU use at most seven;
+// the last is kept for leaving it. Each round holds a picture on the GPU,
+// deletes its surface (the held pixels become orphans) and overwrites them
+// with a fill of more rectangles than the tap tells apart one by one: given
+// up and reported while on the GPU. Seven rounds ask the host, an eighth does
+// not; a switch to the canvas whose pay-back fails still asks it once.
+#[tokio::test(start_paused = true)]
+async fn the_last_request_to_draw_again_is_kept_for_leaving_the_gpu() {
+    use crate::rdp::session::repaint::{REPAINT_REQUESTS_ON_GPU, REPAINT_SPACING};
+    use crate::renderer::session_picture::model::ModelServer;
+    use ironrdp_egfx::pdu::Avc420Region;
+    let mut host =
+        HostedSession::start_with("kept-repaint", GraphicsChannel::refusing_pay_backs).await;
+    let render = ModelServer::start(&host.store);
+    host.open().await;
+    let picture_on = |surface_id: u16, n: u8| match avc420_wire(
+        &[Avc420Region::new(8, 8, 40, 40, 22, 100)],
+        &unit(n),
+    ) {
+        GfxPdu::WireToSurface1(pdu) => {
+            GfxPdu::WireToSurface1(WireToSurface1Pdu { surface_id, ..pdu })
+        }
+        other => other,
+    };
+    // 65 rectangles whose bounds cover the picture.
+    let mut lines: Vec<_> = (0..W).map(|x| rect(x, 0, 1, 1)).collect();
+    lines.push(rect(0, 0, 1, H));
+    let mut frame_id = 1;
+    let mut round = async |host: &mut HostedSession, n: u8| {
+        let (held, other) = if n.is_multiple_of(2) { (1, 2) } else { (2, 1) };
+        host.frame(frame_id, vec![picture_on(held, n)]).await;
+        host.frame(
+            frame_id + 1,
+            vec![
+                create_surface(other, W, H),
+                map_to_output(other),
+                GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: held }),
+                solid_fill(other, lines.clone()),
+            ],
+        )
+        .await;
+        frame_id += 2;
+        let requests = HostedSession::repaint_requests(&host.written().await);
+        tokio::time::sleep(REPAINT_SPACING).await;
+        requests
+    };
+    for n in 0..REPAINT_REQUESTS_ON_GPU {
+        let n = u8::try_from(n).expect("small");
+        assert_eq!(round(&mut host, n).await, 1, "round {n} asks the host");
+    }
+    assert_eq!(
+        host.policy.h264_counts().frames(PicturePath::CpuConversion),
+        0,
+        "still on the GPU"
+    );
+    let n = u8::try_from(REPAINT_REQUESTS_ON_GPU).expect("small");
+    assert_eq!(
+        round(&mut host, n).await,
+        0,
+        "the eighth is not for reports made on the GPU"
+    );
+
+    assert_eq!(host.manager.use_canvas_everywhere().await, 1);
+    assert_eq!(
+        HostedSession::repaint_requests(&host.written().await),
+        1,
+        "the kept request: leaving the GPU asks the host"
+    );
+    host.details_when("conversion on the CPU", |details| {
+        details.picture_path == Some(PicturePath::CpuConversion)
+    })
+    .await;
+    render.stop().expect("the model takes AVC420");
+    host.assert_never_reconnected().await;
+    host.end().await;
+}
+
 // Task 3.8, from the 3.7 review: a push the store refuses is a broken
 // contract, asserted in debug builds; the assertion fires after the write
 // section ends, so the store's lock is not poisoned and the store stays

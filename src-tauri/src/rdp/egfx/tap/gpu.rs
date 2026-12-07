@@ -1003,6 +1003,14 @@ impl GpuMode {
         self.exit.take()
     }
 
+    /// Why the tap left the GPU; `None` while it is on it.
+    pub(super) fn left_gpu_for(&self) -> Option<GpuExit> {
+        match self.mode {
+            Mode::Gpu => None,
+            Mode::Left(why) => Some(why),
+        }
+    }
+
     /// Leaves the GPU for `why` (design `leave_gpu`): every held pixel is
     /// paid back into upstream's surfaces (into `channel_id`), and every
     /// later picture is converted on the CPU. The details give the reason.

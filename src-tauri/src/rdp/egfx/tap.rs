@@ -662,6 +662,12 @@ impl GfxTap {
             .unwrap_or_default()
     }
 
+    /// Why the tap left the GPU ([`Self::leave_gpu`]); `None` while it
+    /// converts on the GPU, and without the GPU mode.
+    pub fn left_gpu_for(&self) -> Option<GpuExit> {
+        self.gpu.as_ref()?.left_gpu_for()
+    }
+
     /// Paints into `image`, the session's image this tap's upstream client
     /// is composited into, what the tap paid back into upstream's surfaces
     /// when it left the GPU and upstream's compositor has not put there yet

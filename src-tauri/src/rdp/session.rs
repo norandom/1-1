@@ -1531,7 +1531,9 @@ impl SessionActor {
     /// the graphics tap held on the GPU and could not pay back into the
     /// image are lost from it; the host is asked to draw the picture again
     /// ([`Self::request_repaint`]). The details already name why the
-    /// connection left the GPU.
+    /// connection left the GPU. Reports taken once the tap left the GPU may
+    /// use the request kept for leaving it ([`repaint::Cause`]); the take
+    /// in which it leaves holds the reports of leaving.
     async fn repaint_unpaid<SW: ironrdp_tokio::FramedWrite>(
         &mut self,
         drain: &mut crate::rdp::egfx::GraphicsDrain,
@@ -1550,7 +1552,12 @@ impl SessionActor {
                 self.id
             );
         }
-        repaints.note(unpaid.len());
+        // Without the GPU mode nothing is reported.
+        let cause = match drain.left_gpu_for(stage) {
+            None => repaint::Cause::OnGpu,
+            Some(_) => repaint::Cause::LeftGpu,
+        };
+        repaints.note(unpaid.len(), cause);
         self.request_repaint(repaints, stage, size, writer).await
     }
 
@@ -1586,7 +1593,17 @@ impl SessionActor {
         }
         match repaints.due(tokio::time::Instant::now()) {
             repaint::Due::Nothing => Ok(()),
-            repaint::Due::Exhausted => {
+            repaint::Due::Exhausted(repaint::Cause::OnGpu) => {
+                log::warn!(
+                    "Session {}: asked the host to draw the picture again {} times while H.264 \
+                     pixels are held on the GPU; lost pixels stay until it draws them (one \
+                     request is kept for leaving the GPU)",
+                    self.id,
+                    repaint::REPAINT_REQUESTS_ON_GPU
+                );
+                Ok(())
+            }
+            repaint::Due::Exhausted(repaint::Cause::LeftGpu) => {
                 log::warn!(
                     "Session {}: asked the host to draw the picture again {} times; lost \
                      pixels stay until it draws them",
@@ -1634,7 +1651,8 @@ impl SessionActor {
         // long as `active_stage`.
         let mut graphics_drain = crate::rdp::egfx::GraphicsDrain::default();
         // Requests to draw the picture again, for pixels the tap could not
-        // pay back (task 3.8); per connection, as the stage.
+        // pay back (task 3.8); per connection, as the stage, the last kept
+        // for leaving the GPU.
         let mut repaints = repaint::Repaints::default();
 
         // Task 9.4 (design L316): surface dims already delivered to the UI
@@ -2083,13 +2101,14 @@ impl SessionActor {
                             // host is asked to draw again. A pay-back or a
                             // paint that fails does not end the session
                             // either: the pixels it lost are asked for the
-                            // same way (task 3.8 review).
+                            // same way (task 3.8 review), with the request
+                            // kept for leaving the GPU if need be.
                             if let Err(error) = graphics_drain.leave_gpu(&mut active_stage, &mut image, crate::rdp::h264::picture::GpuExit::Canvas) {
                                 log::warn!(
                                     "Session {}: H.264 pixels held on the GPU may be missing from the canvas ({error}); asking the host to draw the picture again",
                                     self.id
                                 );
-                                repaints.note(1);
+                                repaints.note(1, repaint::Cause::LeftGpu);
                             }
                             if self.use_canvas(Some(&image)).is_err() { return DisconnectReason::ConnectionLost; }
                             // The details name the path the pictures take now.
