@@ -237,9 +237,30 @@ impl PictureModel {
 #[derive(Debug, Default)]
 pub(crate) struct ModelSession {
     picture: Option<PictureModel>,
+    read_backs: ReadBacks,
+}
+
+/// How the model answers read-backs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ReadBacks {
+    /// From the picture, as the render thread does.
+    #[default]
+    Served,
+    /// Every one with [`ReadBackError::Gpu`], as a render thread whose GPU
+    /// fails the copy (task 3.8 forces it).
+    Failing,
 }
 
 impl ModelSession {
+    /// A model that shows as usual but fails every read-back with
+    /// [`ReadBackError::Gpu`].
+    pub(crate) fn failing_read_backs() -> Self {
+        Self {
+            picture: None,
+            read_backs: ReadBacks::Failing,
+        }
+    }
+
     /// Takes from `store` as one pass of the render thread does: a filed
     /// read-back is taken first, the store's update is applied, and the
     /// read-back is answered from the model (no picture:
@@ -258,9 +279,12 @@ impl ModelSession {
             None => {}
         }
         if let Some(request) = read_back.filter(|request| request.is_awaited()) {
-            let answer = match &self.picture {
-                Some(picture) => picture.read(request.rects()),
-                None => Err(ReadBackError::NoPicture),
+            let answer = match (&self.picture, self.read_backs) {
+                (_, ReadBacks::Failing) => {
+                    Err(ReadBackError::Gpu("failure forced by a test".into()))
+                }
+                (Some(picture), ReadBacks::Served) => picture.read(request.rects()),
+                (None, ReadBacks::Served) => Err(ReadBackError::NoPicture),
             };
             request.answer(answer);
         }
@@ -289,6 +313,12 @@ impl ModelServer {
     /// Serves `store` from now on. It uses the store's wake, or gives it
     /// one; a wake shared with other stores ends for them too.
     pub(crate) fn start(store: &Arc<SharedFrame>) -> Self {
+        Self::serving(store, ModelSession::default())
+    }
+
+    /// [`Self::start`] with `session` as the model, such as one that fails
+    /// read-backs ([`ModelSession::failing_read_backs`]).
+    pub(crate) fn serving(store: &Arc<SharedFrame>, session: ModelSession) -> Self {
         let wake = store.wake().unwrap_or_else(|| {
             let wake = Arc::new(Wake::default());
             store.set_wake(Arc::clone(&wake));
@@ -298,7 +328,7 @@ impl ModelServer {
         let thread = {
             let (store, wake, stop) = (Arc::clone(store), Arc::clone(&wake), Arc::clone(&stop));
             thread::spawn(move || {
-                let mut session = ModelSession::default();
+                let mut session = session;
                 let mut seen = 0;
                 let served = loop {
                     if stop.load(Ordering::Acquire) {

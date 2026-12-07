@@ -54,7 +54,7 @@ use ironrdp_session::{ActiveStage, ActiveStageOutput, SessionResult};
 use crate::rdp::codec_policy::{AvcVariant, CodecErrorPolicy, CodecPolicy};
 use crate::rdp::h264::connection::ReadyDecoder;
 use crate::rdp::h264::picture::{
-    FrameStore, H264Codec, PictureChoice, PictureDecoder, PlanesDecoder, RgbaOnly,
+    FrameStore, GpuExit, H264Codec, PictureChoice, PictureDecoder, PlanesDecoder, RgbaOnly,
 };
 use crate::renderer::picture::PicturePath;
 use crate::renderer::region::OutputRegion;
@@ -65,8 +65,8 @@ mod differential;
 mod held;
 mod tap;
 
-pub use tap::StorePictures;
 use tap::{GfxTap, PictureSink, UpdateCodec};
+pub use tap::{StorePictures, Unpaid};
 
 /// Per-session EGFX handler (design "EGFX Session Handler": one instance per
 /// SessionActor, created at connection time).
@@ -254,6 +254,9 @@ impl GraphicsProcessor {
 pub struct GraphicsChannel {
     owner: DecoderOwner,
     picture: Option<PictureChoice>,
+    /// Whether the tap's pay-backs fail, for tests of that failure.
+    #[cfg(test)]
+    pay_backs: tap::PayBacks,
 }
 
 /// Who decodes the connection's H.264.
@@ -316,6 +319,8 @@ impl GraphicsChannel {
         let upstream = |decoder: Option<ReadyDecoder>, path: Option<PictureChoice>| Self {
             owner: DecoderOwner::Upstream(decoder.map(|ready| ready.decoder)),
             picture: path,
+            #[cfg(test)]
+            pay_backs: tap::PayBacks::default(),
         };
         let Some(ready) = decoder else {
             return match asked {
@@ -326,6 +331,8 @@ impl GraphicsChannel {
                         store: None,
                     },
                     picture: in_effect(FrameStore::Absent),
+                    #[cfg(test)]
+                    pay_backs: tap::PayBacks::default(),
                 },
             };
         };
@@ -349,6 +356,8 @@ impl GraphicsChannel {
                                 store: store.filter(|_| gpu),
                             },
                             picture: in_effect,
+                            #[cfg(test)]
+                            pay_backs: tap::PayBacks::default(),
                         }
                     }
                     Err(RgbaOnly(ready)) => upstream(
@@ -358,6 +367,15 @@ impl GraphicsChannel {
                 }
             }
         }
+    }
+
+    /// The channel with a tap whose pay-backs into upstream's surfaces are
+    /// refused when it leaves the GPU: a failure no host can cause today
+    /// (task 3.8 tests how the session survives it).
+    #[cfg(test)]
+    pub fn refusing_pay_backs(mut self) -> Self {
+        self.pay_backs = tap::PayBacks::Refused;
+        self
     }
 
     /// The processor that serves the channel.
@@ -544,6 +562,49 @@ impl GraphicsDrain {
             .map_err(ironrdp_session::SessionError::pdu)
     }
 
+    /// The tap leaves the GPU for `why` (spec rdp-h264-zero-copy, task 3.8):
+    /// every held pixel is paid back into upstream's surfaces, and `image`
+    /// gets what the pay-backs wrote at once, where upstream's compositor
+    /// would put it only at the next frame's end. The session calls it
+    /// before it moves to the canvas, while its frame store still exists:
+    /// the canvas then gets the complete picture. Pixels that could not be
+    /// paid back are reported ([`Self::take_unpaid`]). Without the tap, or
+    /// once it left, nothing changes.
+    ///
+    /// # Errors
+    ///
+    /// The upstream client refused the pay-back the tap wrote into it, or
+    /// the painting failed: pixels may be missing from `image`, and the
+    /// session asks the host to draw the picture again. What was paid back
+    /// before a refusal is painted all the same.
+    pub fn leave_gpu(
+        &mut self,
+        stage: &mut ActiveStage,
+        image: &mut DecodedImage,
+        why: GpuExit,
+    ) -> SessionResult<()> {
+        use ironrdp_session::SessionErrorExt as _;
+        let Some(mut tap) = stage.get_dvc_mut::<GfxTap>() else {
+            return Ok(());
+        };
+        let tap = tap.processor_mut();
+        let left = tap
+            .leave_gpu(why)
+            .map_err(ironrdp_session::SessionError::pdu);
+        let painted = tap.paint_left(image);
+        left.and(painted)
+    }
+
+    /// The tap's reports of pixels upstream's image lacks since the last
+    /// call, which it could not pay back (task 3.8): the session asks the
+    /// host for the picture again. Empty without the tap.
+    pub fn take_unpaid(&mut self, stage: &mut ActiveStage) -> Vec<Unpaid> {
+        stage
+            .get_dvc_mut::<GfxTap>()
+            .map(|mut tap| tap.processor_mut().take_unpaid())
+            .unwrap_or_default()
+    }
+
     /// The stage's `widen_to_full_refresh`: after a graphics reset, the
     /// first graphics update of a processed PDU, wherever it comes from,
     /// covers the whole image.
@@ -638,6 +699,8 @@ fn drdynvc_with_display_channels(
     channel: GraphicsChannel,
 ) -> DrdynvcClient {
     let mut drdynvc = DrdynvcClient::new();
+    #[cfg(test)]
+    let pay_backs = channel.pay_backs;
     if policy.codecs().support_dyn_vc_gfx_protocol() {
         drdynvc = match channel.owner {
             DecoderOwner::Upstream(decoder) => {
@@ -650,11 +713,14 @@ fn drdynvc_with_display_channels(
                 );
                 let sink = store.map(|store| PictureSink::new(store, Arc::clone(policy)));
                 let policy = Arc::clone(policy);
-                drdynvc.with_dynamic_channel(GfxTap::new(
+                let tap = GfxTap::new(
                     |codec| Box::new(DriftGfxHandler::behind_tap(policy, codec)),
                     decoder,
                     sink,
-                ))
+                );
+                #[cfg(test)]
+                let tap = tap.with_pay_backs(pay_backs);
+                drdynvc.with_dynamic_channel(tap)
             }
         };
     }

@@ -43,12 +43,15 @@ use ironrdp_egfx::pdu::{
 use ironrdp_graphics::zgfx;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_pdu::{PduError, PduErrorKind, PduResult, decode_err, encode_err};
+use ironrdp_session::SessionResult;
+use ironrdp_session::image::DecodedImage;
 
 use crate::rdp::h264::picture::{GpuExit, PictureDecoder};
 use crate::renderer::picture::Picture;
 use crate::renderer::shared_frame::QueueFull;
 
 mod avc444;
+mod canvas;
 mod cpu;
 mod gpu;
 
@@ -292,6 +295,17 @@ impl UpdateCodec {
     }
 }
 
+/// Whether upstream takes the pay-backs of leaving the GPU (tests only: no
+/// host can make it refuse them today, task 3.8).
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PayBacks {
+    #[default]
+    Written,
+    /// Leaving the GPU fails after it paid back, as a refused write would.
+    Refused,
+}
+
 /// What the tap does with one H.264 update.
 enum Handling {
     /// Upstream gets the PDU as it came: it ignores it during a protocol
@@ -323,6 +337,18 @@ struct Upstream {
 }
 
 impl Upstream {
+    /// `client`, whose handler reports codecs through `codec`.
+    fn new(client: GraphicsPipelineClient, codec: UpdateCodec) -> Self {
+        Self {
+            client,
+            codec,
+            pictures: Vec::new(),
+            pixels: Vec::new(),
+            #[cfg(test)]
+            payloads: Vec::new(),
+        }
+    }
+
     /// Hands `pdus`, whole PDUs of a decompressed message, to the client as
     /// one uncompressed payload and returns its replies.
     fn forward(&mut self, channel_id: u32, pdus: &[u8]) -> PduResult<Vec<DvcMessage>> {
@@ -460,6 +486,9 @@ pub struct GfxTap {
     message: Vec<u8>,
     /// H.264 updates the tap dropped because they did not decode.
     dropped: u64,
+    /// Whether leaving the GPU fails, for tests of that failure.
+    #[cfg(test)]
+    pay_backs: PayBacks,
     /// The GPU mode (task 3.7); `None` for a tap that converts every
     /// picture on the CPU.
     gpu: Option<gpu::GpuMode>,
@@ -513,14 +542,7 @@ impl GfxTap {
             output: Arc::clone(&output),
         });
         Self {
-            upstream: Upstream {
-                client: GraphicsPipelineClient::new(handler, stand_in),
-                codec,
-                pictures: Vec::new(),
-                pixels: Vec::new(),
-                #[cfg(test)]
-                payloads: Vec::new(),
-            },
+            upstream: Upstream::new(GraphicsPipelineClient::new(handler, stand_in), codec),
             decoder: shared,
             released,
             output,
@@ -528,9 +550,18 @@ impl GfxTap {
             decompressor: zgfx::Decompressor::new(),
             message: Vec::new(),
             dropped: 0,
+            #[cfg(test)]
+            pay_backs: PayBacks::Written,
             gpu: sink.map(gpu::GpuMode::new),
             channel_id: None,
         }
+    }
+
+    /// The tap, its pay-backs on leaving the GPU as `pay_backs` says.
+    #[cfg(test)]
+    pub(super) fn with_pay_backs(mut self, pay_backs: PayBacks) -> Self {
+        self.pay_backs = pay_backs;
+        self
     }
 
     /// The sizes of the payloads of pictures handed to upstream since the
@@ -599,15 +630,12 @@ impl GfxTap {
     /// changes nothing.
     ///
     /// Upstream composites the paid-back pixels into the session's image at
-    /// the next frame's end (task 3.8 decides what the canvas needs before).
+    /// the next frame's end; [`Self::paint_left`] puts them there at once,
+    /// for a switch to the canvas (task 3.8).
     ///
     /// # Errors
     ///
     /// Upstream refused the uncompressed updates of the pay-back.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "task 3.8 leaves the GPU before the canvas")
-    )]
     pub fn leave_gpu(&mut self, why: GpuExit) -> PduResult<()> {
         let Some(gpu) = &mut self.gpu else {
             return Ok(());
@@ -616,20 +644,43 @@ impl GfxTap {
         // to the id.
         let channel_id = self.channel_id.unwrap_or_default();
         // Uncompressed updates have no replies.
-        gpu.leave(&mut self.upstream, channel_id, why, &mut Vec::new())
+        let left = gpu.leave(&mut self.upstream, channel_id, why, &mut Vec::new());
+        #[cfg(test)]
+        if left.is_ok() && self.pay_backs == PayBacks::Refused {
+            return Err(ironrdp_pdu::pdu_other_err!("a pay-back refused by a test"));
+        }
+        left
     }
 
     /// Pixels upstream's image lacks since the last call, which the tap
-    /// could not pay back (task 3.8 asks the host to send them again).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "task 3.8 asks the host to send them again")
-    )]
+    /// could not pay back: the session asks the host to send them again
+    /// (task 3.8). At most [`gpu::MAX_UNPAID`] reports.
     pub fn take_unpaid(&mut self) -> Vec<Unpaid> {
         self.gpu
             .as_mut()
             .map(gpu::GpuMode::take_unpaid)
             .unwrap_or_default()
+    }
+
+    /// Paints into `image`, the session's image this tap's upstream client
+    /// is composited into, what the tap paid back into upstream's surfaces
+    /// when it left the GPU and upstream's compositor has not put there yet
+    /// (it does at the next frame's end): the canvas gets the complete
+    /// picture at once (task 3.8). Pixels the painting could not put there
+    /// are reported ([`Self::take_unpaid`]). After a frame's end, or without
+    /// the GPU mode, nothing changes.
+    ///
+    /// # Errors
+    ///
+    /// The painting failed (not reachable: it writes uncompressed updates
+    /// within the image).
+    pub fn paint_left(&mut self, image: &mut DecodedImage) -> SessionResult<()> {
+        let Some(gpu) = &mut self.gpu else {
+            return Ok(());
+        };
+        let not_painted = canvas::paint(image, gpu.take_left_pixels())?;
+        gpu.not_painted(not_painted);
+        Ok(())
     }
 
     /// Hands `run` of the decompressed message to upstream as one payload and
@@ -894,7 +945,11 @@ impl GfxTap {
                         "AVC420 update of surface {} converted on the CPU: {why:?}",
                         pdu.surface_id
                     );
-                    let pay_first = gpu.before_cpu_write(pdu.surface_id, pieces.len(), Some(why));
+                    let painted: Vec<ExclusiveRectangle> = pieces
+                        .iter()
+                        .map(|piece| piece.destination.clone())
+                        .collect();
+                    let pay_first = gpu.before_cpu_write(pdu.surface_id, &painted, Some(why));
                     (picture, pay_first)
                 }
             },
@@ -957,7 +1012,7 @@ impl GfxTap {
         // pixels they would cut too finely are paid back first.
         let painted = views.painted(surface);
         let pay_first = self.gpu.as_ref().map_or_else(Vec::new, |gpu| {
-            gpu.before_cpu_write(pdu.surface_id, painted.len(), None)
+            gpu.before_cpu_write(pdu.surface_id, &painted, None)
         });
         self.pay_back_surfaces(channel_id, &pay_first, replies)?;
         let frame = match self.avc444.frame(pdu.surface_id, surface) {
@@ -1149,6 +1204,13 @@ impl DvcProcessor for GfxTap {
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
         self.channel_id = Some(channel_id);
+        // A session that moved to the canvas before the channel opened has
+        // no store: the GPU path cannot start, so the pictures take the CPU
+        // from the first, and the details say why (task 3.8). Nothing is
+        // held yet, so nothing is written.
+        if self.gpu.as_ref().is_some_and(gpu::GpuMode::store_gone) {
+            self.leave_gpu(GpuExit::FrameStoreGone)?;
+        }
         self.upstream.client.start(channel_id)
     }
 

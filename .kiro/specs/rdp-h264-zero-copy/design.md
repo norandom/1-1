@@ -129,7 +129,7 @@ probes/
 
 ### Modified Files
 - `src-tauri/src/rdp/egfx.rs` — installs the tap in place of the client when the picture path asks for it; declares `mod tap; mod held;`.
-- `src-tauri/src/rdp/session.rs` — when the tap is installed, calls `composite_graphics_pipeline` after each `ActiveStage::process` and presents the result; pays back the held region in `use_canvas`.
+- `src-tauri/src/rdp/session.rs` — when the tap is installed, calls `composite_graphics_pipeline` after each `ActiveStage::process` and presents the result; pays back the held region in `use_canvas`. As built in task 3.8: the pay-back runs in the `UseCanvas` branch before `use_canvas`; `session/repaint.rs` (new) bounds the requests to the host, `rdp/egfx/tap/canvas.rs` (new) paints paid-back pixels into the image, `rdp/idle_preview.rs` gains `repaint`.
 - `src-tauri/src/rdp/h264/connection.rs` — `GraphicsInForce` carries the picture decoder and the `PicturePath`; `find_decoder` tries the hardware decoder of the platform first.
 - `src-tauri/src/rdp/h264/gstreamer.rs` — a second output mode that negotiates DMA-BUF and returns surfaces.
 - `src-tauri/src/rdp/codec_policy.rs` — `GraphicsObservation` gains `picture_path` and `picture_path_reason`.
@@ -429,6 +429,10 @@ impl GfxTap {
     /// Held pixels that never reached upstream's image, with the reason (task 3.8
     /// asks the host to send them again).
     pub fn take_unpaid(&mut self) -> Vec<Unpaid>;
+    /// As built in task 3.8: paints the pixels paid back since the last frame's end
+    /// into the image at once, for the switch to the canvas. What the paint could not
+    /// put there is reported by `take_unpaid` as `Unpaid::Output`.
+    pub fn paint_left(&mut self, image: &mut DecodedImage) -> SessionResult<()>;
 }
 enum Disposition { Gpu, Cpu }
 ```
@@ -436,6 +440,8 @@ enum Disposition { Gpu, Cpu }
 - As built in task 3.7, an AVC420 update takes the GPU only if all of these hold; otherwise it takes the CPU mode, which is exact: `HeldRegions` finds the surface eligible; the output size is known and equals the store's; no other surface overlaps it on the output; the planes pass upstream's checks with upstream's colour matrix; the picture starts at the surface's corner; the rectangles lie inside the output; the store has room for every picture of the graphics frame so far; the update has at most `MAX_UPDATE_RECTS` (64) region rectangles; holding it keeps the surface within `MAX_HELD_RECTS` (256) and the output within `MAX_OUTPUT_HELD_RECTS` (512) rectangles. Regions over a cap are paid back. The caps bound the cost of hostile rectangle counts on the session thread and the render thread; they are provisional until task 3.9.
 - Hand-over is once per graphics frame (EndFrame), when upstream's compositor commits its output. A pay-back needed before that for a picture that has not reached the store converts that picture on the CPU (newest first) and removes it from the push; a picture already in the store is read back, waiting at most `READ_BACK_WAIT` (250 ms). After a read-back that timed out or failed on the GPU the store is not asked again.
 - A surface that is deleted, re-created or moved to a window keeps its last pixels in upstream's image; its held pixels exist only in the store (orphans). They stay held until an update covers them, and are reported by `take_unpaid` when the tap leaves the GPU or when they pass their cap. A window mapping that upstream refuses leaves the surface on the output.
+- As built in task 3.8: the session reaches these through `GraphicsDrain::leave_gpu(stage, image, why)`, which leaves the GPU and then paints (`paint_left`) even when the pay-back was refused, and `GraphicsDrain::take_unpaid(stage)`. An error of `leave_gpu` at the switch to the canvas is not fatal: the session logs it, switches, and asks the host. The paint is done by a painter client of upstream's compositor in tiles of 2,048 px (`rdp/egfx/tap/canvas.rs`).
+- As built in task 3.8: the tap keeps at most `MAX_UNPAID` (16) reports of at most `MAX_UNPAID_RECTS` rectangles each. The orphans and the record of orphans already reported each stay within 256 rectangles between commands; a write or a join that would pass that gives the orphans up and reports them. Reported and unreported orphans are told apart only up to `ORPHAN_RECTS_TOLD_APART` (1,024) rectangles, so a pixel can be reported twice. A write that would cut a held region past `MAX_HELD_RECTS` pays the surface back before it is forwarded.
 - A connection with AVC444 in force gets no sink until task 4.2. On an AVC420 connection an AVC444 update takes the CPU mode and counts as a writer. A graphics frame counts under "conversion on the GPU" only if every H.264 update of it took the GPU.
 - Postcondition of every `process` call: for each surface, the upstream surface holds the true pixels outside the held region.
 - Invariant: updates are decoded in arrival order by one decoder, whatever their disposition.
@@ -457,8 +463,9 @@ enum Disposition { Gpu, Cpu }
 | Import of a surface fails | `download()` for this picture, planes from then on; path becomes `GpuConversion` with a reason | 3.5, 5.2 |
 | Hardware decoder fails on an access unit | The stream cannot be resumed by another decoder mid-way: one automatic reconnect with the hardware decoder disabled for this host until the app restarts | 5.2 |
 | Software decoder fails on an access unit | As today (upstream counts and drops the update) | — |
-| Conversion or presentation fails | The native layer's existing failure path; each tap runs `leave_gpu` and the canvas gets the complete picture | 5.2, 5.3 |
-| `read_back` fails (no device) | The host is asked to send the picture again through the existing resume path; the tap continues in the CPU mode; reason recorded | 5.3, 5.4 |
+| Conversion or presentation fails | The native layer's existing failure path; each tap runs `leave_gpu` before the switch to the canvas. As built in task 3.8: the render thread is gone by then, so pixels held only on the GPU cannot be read back; the canvas gets what was paid back, and the host is asked for the rest as in the next row. No reconnect | 5.2, 5.3 |
+| The user switches to the canvas (renderer answering) | `leave_gpu` reads everything back and paints it into the image before the switch; the canvas gets the complete picture | 5.2 |
+| `read_back` fails (no device), a pay-back or the paint at the switch fails | The host is asked to send the picture again through the existing resume path (Suppress Output "Allow"; at most 8 requests per connection, 1 s apart; `rdp/session/repaint.rs`); the tap continues in the CPU mode; reason recorded. Whether each host answers the Allow is checked in task 3.9 | 5.3, 5.4 |
 | Read-backs above the limit | `leave_gpu` for the session; reason recorded | 1.4 |
 
 Errors are enums with `Display` (`PictureError`, `ImportError`, `ReadBackError`, `PictureReason`); nothing on these paths panics or unwraps. Every change of path is logged once with its reason and shown in the details.

@@ -1535,3 +1535,748 @@ fn an_avc420_stream_on_the_native_layer_is_shown_from_the_gpu_as_upstream_shows_
     assert!(checked.takes >= 10, "{} takes", checked.takes);
     assert_eq!(checked.mismatches, Vec::<usize>::new());
 }
+
+/// An access unit of a picture [`StreamDecoder`] decodes.
+fn unit(n: u8) -> Vec<u8> {
+    vec![0, 0, 0, 1, 0x65, n]
+}
+
+/// A session on the native layer whose host is set to AVC420 and asks for
+/// conversion on the GPU, run by the session loop over an in-memory
+/// connection (task 3.8): the test is the host, sending graphics messages
+/// and reading what the client writes. Everything the host sends also goes
+/// to `reference`, a connection the upstream client serves alone: the
+/// reference stream's image.
+struct HostedSession {
+    manager: SessionManager,
+    id: String,
+    peer: ironrdp_tokio::TokioFramed<tokio::io::DuplexStream>,
+    store: Arc<SharedFrame>,
+    policy: Arc<CodecErrorPolicy>,
+    connects: Arc<AtomicUsize>,
+    packets: CapturedPackets,
+    reference: Connection,
+    compressor: Compressor,
+}
+
+impl HostedSession {
+    async fn start(tag: &str) -> Self {
+        Self::start_with(tag, |channel| channel).await
+    }
+
+    /// [`Self::start`], with the graphics channel `channel` makes of the
+    /// one the connection would have.
+    async fn start_with(
+        tag: &str,
+        channel: impl FnOnce(GraphicsChannel) -> GraphicsChannel,
+    ) -> Self {
+        let manager = SessionManager::new();
+        let store = SharedFrame::new(u32::from(W), u32::from(H));
+        let graphics = avc420_asking_for_the_gpu(StreamDecoder { pictures: 0 });
+        let channel = channel(GraphicsChannel::new(
+            GraphicsProcessor::Tap,
+            graphics.codecs,
+            graphics.decoder,
+            graphics.picture,
+            Some(Arc::downgrade(&store)),
+        ));
+        let policy = Arc::new(
+            CodecErrorPolicy::for_codecs(graphics.codecs)
+                .with_h264(graphics.h264.as_ref())
+                .with_picture(channel.picture_in_effect()),
+        );
+        let (client, peer) = tokio::io::duplex(EGFX_DUPLEX_CAPACITY);
+        let connects = Arc::new(AtomicUsize::new(0));
+        let once = StdMutex::new(Some((client, channel, Arc::clone(&policy))));
+        let calls = Arc::clone(&connects);
+        let connect: ConnectFn = Arc::new(move |_, _, _, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let scripted = once.lock().unwrap().take();
+            Box::pin(async move {
+                let Some((client, channel, policy)) = scripted else {
+                    return ConnectionOutcome::Failed("the hosted session connects once".into());
+                };
+                let mut result = crate::rdp::baseline::synthetic_connection_result(W, H);
+                result.suppress_output_support = true;
+                crate::rdp::egfx::attach_to_stage_channels_with(
+                    &mut result.static_channels,
+                    DRDYNVC_CHANNEL_ID,
+                    &policy,
+                    channel,
+                );
+                ConnectionOutcome::RealSessionLocal {
+                    connection_result: Box::new(result),
+                    framed: Box::new(ironrdp_tokio::TokioFramed::new(client)),
+                    codec_policy: policy,
+                }
+            })
+        });
+        let (channel, packets) = packet_capturing_channel(&manager);
+        let (events, mut events_rx) = RecordedEvents::new();
+        let id = manager
+            .create_session_with_transport(
+                test_config(tag),
+                None,
+                channel,
+                SessionEventSink::recorded(Arc::clone(&events)),
+                true,
+                Some(Arc::clone(&store)),
+                connect,
+            )
+            .await
+            .expect("the session starts");
+        wait_for(&id, &events, &mut events_rx, |events| {
+            events
+                .last()
+                .is_some_and(|(_, v)| status_string(v) == "connected")
+        })
+        .await;
+        Self {
+            manager,
+            id,
+            peer: ironrdp_tokio::TokioFramed::new(peer),
+            store,
+            policy,
+            connects,
+            packets,
+            reference: Connection::new(
+                avc420_asking_for_the_gpu(StreamDecoder { pictures: 0 }),
+                GraphicsProcessor::Upstream,
+            ),
+            compressor: Compressor::new(),
+        }
+    }
+
+    /// The host sends `frame`; the reference connection gets it too.
+    async fn send(&mut self, frame: Vec<u8>) {
+        use ironrdp_tokio::FramedWrite as _;
+        self.reference.process(Action::X224, &frame);
+        self.peer
+            .write_all(&frame)
+            .await
+            .expect("the session reads");
+    }
+
+    /// The host sends `pdus` as one graphics message.
+    async fn gfx(&mut self, pdus: &[GfxPdu]) {
+        let mut buf = WriteBuf::new();
+        for pdu in pdus {
+            encode_buf(pdu, &mut buf).expect("GfxPdu encodes");
+        }
+        let wrapped =
+            compress_and_wrap_egfx(buf.filled(), &mut self.compressor, CompressionMode::Auto)
+                .expect("zgfx wrap");
+        let frame = dvc_frame(&DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(
+            GFX_DVC_CHANNEL_ID,
+            wrapped,
+        ))));
+        self.send(frame).await;
+    }
+
+    async fn frame(&mut self, frame_id: u32, commands: Vec<GfxPdu>) {
+        self.gfx(&framed(frame_id, commands)).await;
+    }
+
+    /// The graphics channel opens with AVC420 confirmed, and surface 1 (`W`
+    /// x `H`) is mapped to an output of its size.
+    async fn open(&mut self) {
+        self.send(dvc_frame(&DrdynvcServerPdu::Create(CreateRequestPdu::new(
+            GFX_DVC_CHANNEL_ID,
+            CHANNEL_NAME.to_owned(),
+        ))))
+        .await;
+        self.gfx(&[GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu(
+            RawCapabilitySet::from(&ironrdp_egfx::pdu::CapabilitySet::V8_1 {
+                flags: ironrdp_egfx::pdu::CapabilitiesV81Flags::AVC420_ENABLED
+                    | ironrdp_egfx::pdu::CapabilitiesV81Flags::SMALL_CACHE,
+            }),
+        ))])
+        .await;
+        self.gfx(&[reset(W, H), create_surface(1, W, H), map_to_output(1)])
+            .await;
+    }
+
+    /// What the client wrote since the last call, once it wrote nothing for
+    /// a while: by then the session handled everything the host sent.
+    async fn written(&mut self) -> Vec<Vec<u8>> {
+        let mut written = Vec::new();
+        while let Ok(Ok((_, frame))) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), self.peer.read_pdu()).await
+        {
+            written.push(frame.to_vec());
+        }
+        written
+    }
+
+    /// The requests to draw the picture again among `written`: the resume
+    /// path's Suppress Output allowing the whole desktop.
+    fn repaint_requests(written: &[Vec<u8>]) -> usize {
+        let stage = crate::rdp::client::active_stage_from_connection_result(
+            crate::rdp::baseline::synthetic_connection_result(W, H),
+        );
+        let allow = encode_action(&stage, DisplayAction::Allow, W, H).expect("encodes");
+        written.iter().filter(|frame| **frame == allow).count()
+    }
+
+    /// The session's details once `done` holds for them.
+    async fn details_when(
+        &self,
+        what: &str,
+        done: impl Fn(&GraphicsObservation) -> bool,
+    ) -> GraphicsObservation {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+        loop {
+            let info = self
+                .manager
+                .get_session_info(&self.id)
+                .await
+                .expect("the session");
+            if done(&info.graphics) {
+                return info.graphics;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the details never showed {what}: {:?}",
+                info.graphics
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    /// What the canvas shows: every packet it got, applied in order.
+    fn canvas(&self) -> Pixels {
+        let mut image = vec![0u8; usize::from(W) * usize::from(H) * 4];
+        for packet in self.packets.lock().unwrap().iter() {
+            let parsed = parse_packet(packet);
+            assert_eq!((parsed.width, parsed.height), (W, H));
+            let mut at = 0;
+            for (left, top, width, height) in parsed.rects {
+                let row = usize::from(width) * 4;
+                for y in top..top + height {
+                    let to = (usize::from(y) * usize::from(W) + usize::from(left)) * 4;
+                    image[to..to + row].copy_from_slice(&parsed.pixels[at..at + row]);
+                    at += row;
+                }
+            }
+        }
+        Pixels(image)
+    }
+
+    /// The reference stream's image.
+    fn reference_image(&self) -> Pixels {
+        Pixels(self.reference.image.data().to_vec())
+    }
+
+    /// The session connected once and is still connected: nothing made it
+    /// reconnect.
+    async fn assert_never_reconnected(&self) {
+        assert_eq!(self.connects.load(Ordering::SeqCst), 1, "no reconnect");
+        let info = self
+            .manager
+            .get_session_info(&self.id)
+            .await
+            .expect("the session");
+        let info = serde_json::to_value(&info).expect("serializes");
+        assert_eq!(status_string(&info), "connected");
+    }
+
+    async fn end(self) {
+        let sender = self
+            .manager
+            .get_cmd_sender(&self.id)
+            .await
+            .expect("the session runs");
+        sender
+            .send(SessionCommand::Disconnect)
+            .await
+            .expect("disconnect accepted");
+    }
+}
+
+/// Waits until `done` holds, in the test's paused time.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+    while !done() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+// Task 3.8 (requirements 5.2, 5.3): the injected failure of the native layer
+// (`ONE_ONE_RENDERER_FAIL_AFTER`; here what it causes, run as at runtime: the
+// render thread ends, the fallback ends the read-backs of the layer's stores
+// and moves every session to the canvas) while H.264 pixels are held on the
+// GPU. The session leaves the GPU, cannot read the pixels back (the renderer
+// took them along), shows the rest on the canvas at once and asks the host,
+// once, to draw the picture again; once it has, the canvas shows the
+// reference stream's image. No reconnect; the details say conversion on the
+// CPU, and why.
+#[tokio::test(start_paused = true)]
+async fn the_layer_failing_with_held_pixels_ends_on_the_canvas_with_the_reference_image() {
+    use crate::renderer::display_path::{DisplayPathState, Path, Reason};
+    use crate::renderer::session_picture::model::ModelServer;
+    use ironrdp_egfx::pdu::Avc420Region;
+    let mut host = HostedSession::start("layer-fails").await;
+    let display = DisplayPathState::new(Path::Native, Reason::Available);
+    assert!(display.register(&host.id, &host.store));
+    let render = ModelServer::start(&host.store);
+    host.open().await;
+    host.frame(
+        1,
+        vec![GfxPdu::WireToSurface1(sub_rect_clearcodec_wire(
+            [5, 6, 7],
+            0,
+            0,
+            W,
+            H,
+        ))],
+    )
+    .await;
+    host.frame(
+        2,
+        vec![
+            avc420_wire(&[Avc420Region::new(8, 8, 40, 40, 22, 100)], &unit(1)),
+            uncompressed_wire(1, &solid_rgba(8, 8, [240, 9, 130]), rect(44, 44, 8, 8)),
+        ],
+    )
+    .await;
+    assert_eq!(HostedSession::repaint_requests(&host.written().await), 0);
+    let counts = host.policy.h264_counts();
+    assert_eq!(counts.frames(PicturePath::GpuConversion), 1, "on the GPU");
+    assert_eq!(counts.frames(PicturePath::CpuConversion), 0);
+
+    // The layer fails as at runtime.
+    render.stop().expect("the model takes AVC420");
+    display.fall_back(Reason::RuntimeFailure(
+        "injected by ONE_ONE_RENDERER_FAIL_AFTER".into(),
+    ));
+    assert_eq!(host.manager.use_canvas_everywhere().await, 1);
+    let written = host.written().await;
+    assert_eq!(
+        HostedSession::repaint_requests(&written),
+        1,
+        "the host is asked once to draw the picture again"
+    );
+    until("the canvas", || !host.packets.lock().unwrap().is_empty()).await;
+    let details = host
+        .details_when("conversion on the CPU", |details| {
+            details.picture_path == Some(PicturePath::CpuConversion)
+        })
+        .await;
+    assert_eq!(
+        details.picture_path_reason.as_deref(),
+        Some("left the GPU: the canvas shows the session")
+    );
+    assert_ne!(
+        host.canvas(),
+        host.reference_image(),
+        "the held pixels went with the renderer"
+    );
+
+    // The host draws the picture again.
+    host.frame(
+        3,
+        vec![avc420_wire(
+            &[Avc420Region::new(8, 8, 40, 40, 22, 100)],
+            &unit(2),
+        )],
+    )
+    .await;
+    assert_eq!(HostedSession::repaint_requests(&host.written().await), 0);
+    until("the picture on the CPU", || {
+        host.policy.h264_counts().frames(PicturePath::CpuConversion) == 1
+    })
+    .await;
+    until("the canvas shows the reference image", || {
+        host.canvas() == host.reference_image()
+    })
+    .await;
+    host.assert_never_reconnected().await;
+    host.end().await;
+}
+
+// Task 3.8 (requirements 5.2, 5.3, 5.4): a read-back that fails while the
+// session stays on the native layer (the renderer gone, `NoRenderer`; one
+// that does not answer in time, `TimedOut`; a GPU that fails the copy,
+// `Gpu`) leaves the GPU without a reconnect: the host is asked once to draw
+// the picture again, the details give the reason, and the session keeps
+// updating on the CPU; once the host drew the picture again, the session's
+// image is the reference stream's.
+#[tokio::test(start_paused = true)]
+async fn a_failed_read_back_asks_the_host_once_and_the_session_keeps_updating() {
+    use crate::rdp::h264::picture::ReadBackFailure;
+    use crate::renderer::session_picture::model::{ModelServer, ModelSession};
+    use ironrdp_egfx::pdu::Avc420Region;
+    for failure in [
+        ReadBackFailure::NoRenderer,
+        ReadBackFailure::TimedOut,
+        ReadBackFailure::Gpu,
+    ] {
+        let mut host = HostedSession::start(&format!("read-back-{failure:?}")).await;
+        let render = match failure {
+            ReadBackFailure::TimedOut => {
+                // A renderer that never takes: nothing answers.
+                host.store
+                    .set_wake(Arc::new(crate::renderer::native_layer::Wake::default()));
+                None
+            }
+            ReadBackFailure::Gpu => Some(ModelServer::serving(
+                &host.store,
+                ModelSession::failing_read_backs(),
+            )),
+            ReadBackFailure::NoRenderer | ReadBackFailure::NoPicture => {
+                Some(ModelServer::start(&host.store))
+            }
+        };
+        host.open().await;
+        host.frame(
+            1,
+            vec![GfxPdu::WireToSurface1(sub_rect_clearcodec_wire(
+                [5, 6, 7],
+                0,
+                0,
+                W,
+                H,
+            ))],
+        )
+        .await;
+        host.frame(
+            2,
+            vec![avc420_wire(
+                &[Avc420Region::new(8, 8, 40, 40, 22, 100)],
+                &unit(1),
+            )],
+        )
+        .await;
+        assert_eq!(HostedSession::repaint_requests(&host.written().await), 0);
+        let counts = host.policy.h264_counts();
+        assert_eq!(counts.frames(PicturePath::GpuConversion), 1, "{failure:?}");
+        assert_eq!(counts.frames(PicturePath::CpuConversion), 0, "{failure:?}");
+        let render = match (failure, render) {
+            (ReadBackFailure::NoRenderer, Some(render)) => {
+                render.stop().expect("the model takes AVC420");
+                None
+            }
+            (_, render) => render,
+        };
+
+        // A copy reads the held pixels.
+        let copy = GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+            source_surface_id: 1,
+            destination_surface_id: 1,
+            source_rectangle: rect(8, 8, 16, 16),
+            destination_points: vec![Point { x: 44, y: 2 }],
+        });
+        host.frame(3, vec![copy.clone()]).await;
+        assert_eq!(
+            HostedSession::repaint_requests(&host.written().await),
+            1,
+            "{failure:?}: the host is asked once"
+        );
+        let details = host
+            .details_when("conversion on the CPU", |details| {
+                details.picture_path == Some(PicturePath::CpuConversion)
+            })
+            .await;
+        assert_eq!(
+            details.picture_path_reason,
+            Some(format!("left the GPU: a read-back failed ({failure})"))
+        );
+
+        // The host draws the picture again; the session goes on.
+        host.frame(
+            4,
+            vec![
+                avc420_wire(&[Avc420Region::new(8, 8, 40, 40, 22, 100)], &unit(2)),
+                copy,
+            ],
+        )
+        .await;
+        host.frame(
+            5,
+            vec![GfxPdu::WireToSurface1(sub_rect_clearcodec_wire(
+                [9, 130, 240],
+                48,
+                48,
+                16,
+                16,
+            ))],
+        )
+        .await;
+        assert_eq!(
+            HostedSession::repaint_requests(&host.written().await),
+            0,
+            "{failure:?}: asked once in all"
+        );
+        assert_eq!(
+            host.policy.h264_counts().frames(PicturePath::CpuConversion),
+            1,
+            "{failure:?}"
+        );
+        if let Some(render) = render {
+            render.stop().expect("the model takes AVC420");
+        }
+        assert_eq!(
+            Pixels(host.store.take_full().data),
+            host.reference_image(),
+            "{failure:?}: the session's image is the reference stream's"
+        );
+        host.assert_never_reconnected().await;
+        host.end().await;
+    }
+}
+
+// Task 3.8: a session whose connection chose conversion on the GPU (its
+// first attempt read the native path) is sent to the canvas with nothing
+// held: the details follow the switch, the canvas shows the reference image
+// at once, the host is asked for nothing, and later pictures are converted
+// on the CPU.
+#[tokio::test(start_paused = true)]
+async fn a_session_sent_to_the_canvas_with_nothing_held_follows_with_its_path() {
+    use ironrdp_egfx::pdu::Avc420Region;
+    let mut host = HostedSession::start("canvas-nothing-held").await;
+    host.open().await;
+    host.frame(
+        1,
+        vec![GfxPdu::WireToSurface1(sub_rect_clearcodec_wire(
+            [5, 6, 7],
+            0,
+            0,
+            W,
+            H,
+        ))],
+    )
+    .await;
+    host.written().await;
+    let details = host
+        .details_when("the codec", |details| !details.codecs.is_empty())
+        .await;
+    assert_eq!(details.picture_path, Some(PicturePath::GpuConversion));
+    assert_eq!(host.manager.use_canvas_everywhere().await, 1);
+    assert_eq!(HostedSession::repaint_requests(&host.written().await), 0);
+    until("the canvas", || !host.packets.lock().unwrap().is_empty()).await;
+    assert_eq!(host.canvas(), host.reference_image());
+    let details = host
+        .details_when("conversion on the CPU", |details| {
+            details.picture_path == Some(PicturePath::CpuConversion)
+        })
+        .await;
+    assert_eq!(
+        details.picture_path_reason.as_deref(),
+        Some("left the GPU: the canvas shows the session")
+    );
+    host.frame(
+        2,
+        vec![avc420_wire(
+            &[Avc420Region::new(8, 8, 40, 40, 22, 100)],
+            &unit(1),
+        )],
+    )
+    .await;
+    assert_eq!(HostedSession::repaint_requests(&host.written().await), 0);
+    until("the picture on the CPU", || {
+        host.policy.h264_counts().frames(PicturePath::CpuConversion) == 1
+    })
+    .await;
+    assert_eq!(
+        host.policy.h264_counts().frames(PicturePath::GpuConversion),
+        0
+    );
+    until("the canvas shows the reference image", || {
+        host.canvas() == host.reference_image()
+    })
+    .await;
+    host.assert_never_reconnected().await;
+    host.end().await;
+}
+
+/// The StartFrame of frame `frame_id`, for a frame the host has not ended.
+fn start_frame(frame_id: u32) -> GfxPdu {
+    GfxPdu::StartFrame(StartFramePdu {
+        timestamp: Timestamp {
+            milliseconds: 0,
+            seconds: 0,
+            minutes: 0,
+            hours: 0,
+        },
+        frame_id,
+    })
+}
+
+// Task 3.8 review: a switch to the canvas while the renderer still answers,
+// pixels are held and a graphics frame is open: the held pixels are read
+// back, once, and painted into the session's image, so the canvas shows the
+// reference image at once and the host is asked for nothing; once the frame
+// ends, the canvas shows the reference image still.
+#[tokio::test(start_paused = true)]
+async fn a_switch_to_the_canvas_with_the_renderer_answering_paints_held_pixels_at_once() {
+    use crate::renderer::session_picture::model::ModelServer;
+    use ironrdp_egfx::pdu::Avc420Region;
+    let mut host = HostedSession::start("canvas-renderer-answers").await;
+    let render = ModelServer::start(&host.store);
+    host.open().await;
+    host.frame(
+        1,
+        vec![GfxPdu::WireToSurface1(sub_rect_clearcodec_wire(
+            [5, 6, 7],
+            0,
+            0,
+            W,
+            H,
+        ))],
+    )
+    .await;
+    host.frame(
+        2,
+        vec![avc420_wire(
+            &[Avc420Region::new(8, 8, 40, 40, 22, 100)],
+            &unit(1),
+        )],
+    )
+    .await;
+    // A frame the host has not ended: an update beside the held pixels.
+    host.gfx(&[
+        start_frame(3),
+        GfxPdu::WireToSurface1(sub_rect_clearcodec_wire([9, 130, 240], 48, 48, 16, 16)),
+    ])
+    .await;
+    assert_eq!(HostedSession::repaint_requests(&host.written().await), 0);
+    let counts = host.policy.h264_counts();
+    assert_eq!(counts.frames(PicturePath::GpuConversion), 1, "on the GPU");
+    assert_eq!(counts.frames(PicturePath::CpuConversion), 0);
+    assert_eq!(counts.read_backs(), 0);
+
+    assert_eq!(host.manager.use_canvas_everywhere().await, 1);
+    assert_eq!(
+        HostedSession::repaint_requests(&host.written().await),
+        0,
+        "nothing to ask the host for"
+    );
+    until("the canvas", || !host.packets.lock().unwrap().is_empty()).await;
+    assert_eq!(
+        host.canvas(),
+        host.reference_image(),
+        "the canvas shows the reference image at once"
+    );
+    assert_eq!(host.policy.h264_counts().read_backs(), 1, "read back once");
+
+    host.gfx(&[GfxPdu::EndFrame(EndFramePdu { frame_id: 3 })])
+        .await;
+    assert_eq!(HostedSession::repaint_requests(&host.written().await), 0);
+    until("the canvas shows the reference image", || {
+        host.canvas() == host.reference_image()
+    })
+    .await;
+    render.stop().expect("the model takes AVC420");
+    host.assert_never_reconnected().await;
+    host.end().await;
+}
+
+// Task 3.8 review: paying back at a switch to the canvas fails (a refusal
+// no host can cause today, forced here): the session still moves to the
+// canvas, without a reconnect, and asks the host once to draw the picture
+// again; once it has, the canvas shows the reference image.
+#[tokio::test(start_paused = true)]
+async fn a_pay_back_that_fails_at_the_switch_to_the_canvas_asks_the_host_instead() {
+    use crate::renderer::session_picture::model::ModelServer;
+    use ironrdp_egfx::pdu::Avc420Region;
+    let mut host =
+        HostedSession::start_with("canvas-pay-back-fails", GraphicsChannel::refusing_pay_backs)
+            .await;
+    let render = ModelServer::start(&host.store);
+    host.open().await;
+    host.frame(
+        1,
+        vec![GfxPdu::WireToSurface1(sub_rect_clearcodec_wire(
+            [5, 6, 7],
+            0,
+            0,
+            W,
+            H,
+        ))],
+    )
+    .await;
+    host.frame(
+        2,
+        vec![avc420_wire(
+            &[Avc420Region::new(8, 8, 40, 40, 22, 100)],
+            &unit(1),
+        )],
+    )
+    .await;
+    assert_eq!(HostedSession::repaint_requests(&host.written().await), 0);
+    assert_eq!(
+        host.policy.h264_counts().frames(PicturePath::GpuConversion),
+        1,
+        "on the GPU"
+    );
+
+    assert_eq!(host.manager.use_canvas_everywhere().await, 1);
+    assert_eq!(
+        HostedSession::repaint_requests(&host.written().await),
+        1,
+        "the host is asked once to draw the picture again"
+    );
+    until("the canvas", || !host.packets.lock().unwrap().is_empty()).await;
+    host.details_when("conversion on the CPU", |details| {
+        details.picture_path == Some(PicturePath::CpuConversion)
+    })
+    .await;
+
+    host.frame(
+        3,
+        vec![avc420_wire(
+            &[Avc420Region::new(8, 8, 40, 40, 22, 100)],
+            &unit(2),
+        )],
+    )
+    .await;
+    assert_eq!(HostedSession::repaint_requests(&host.written().await), 0);
+    until("the canvas shows the reference image", || {
+        host.canvas() == host.reference_image()
+    })
+    .await;
+    render.stop().expect("the model takes AVC420");
+    host.assert_never_reconnected().await;
+    host.end().await;
+}
+
+// Task 3.8, from the 3.7 review: a push the store refuses is a broken
+// contract, asserted in debug builds; the assertion fires after the write
+// section ends, so the store's lock is not poisoned and the store stays
+// usable.
+#[test]
+fn a_refused_push_leaves_the_store_usable() {
+    use crate::renderer::picture::{OutputPoint, Picture, PictureOp, View};
+    use crate::renderer::session_picture::testing::{i420, surface_rect};
+    use crate::renderer::shared_frame::MAX_QUEUED_PICTURES;
+    let store = SharedFrame::new(u32::from(W), u32::from(H));
+    let image = DecodedImage::new(ImageFormat::RgbA32, W, H);
+    let picture = Arc::new(Picture::Planes(i420(u32::from(W), u32::from(H), 1)));
+    let ops = (0..=MAX_QUEUED_PICTURES)
+        .map(|_| PictureOp {
+            picture: Arc::clone(&picture),
+            view: View::Avc420,
+            surface_origin: OutputPoint { x: 0, y: 0 },
+            rects: vec![surface_rect(0, 0, 8, 8)],
+        })
+        .collect();
+    let pictures = crate::rdp::egfx::StorePictures {
+        ops,
+        held: crate::renderer::region::OutputRegion::default(),
+    };
+    let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::rdp::session::write_store_section(&store, &image, None, None, Some(pictures))
+    }));
+    assert_eq!(
+        written.is_err(),
+        cfg!(debug_assertions),
+        "asserted in debug builds only"
+    );
+    // The lock is not poisoned: the store keeps working.
+    assert_eq!(store.dimensions(), (u32::from(W), u32::from(H)));
+    drop(store.begin_write());
+}

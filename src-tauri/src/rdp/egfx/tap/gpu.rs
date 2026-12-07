@@ -46,7 +46,7 @@ use crate::rdp::egfx::held::{
 use crate::rdp::h264::picture::{GpuExit, PictureChoice, ReadBackFailure};
 use crate::renderer::picture::{OutputPoint, OutputRect, Picture, PictureOp, SurfaceRect, View};
 use crate::renderer::region::{OutputRegion, Region};
-use crate::renderer::shared_frame::{QueueFull, SharedFrame};
+use crate::renderer::shared_frame::{QueueFull, RectPixels, SharedFrame};
 use crate::renderer::yuv::{YuvFrame, YuvMatrix};
 
 /// How long the tap waits for a read-back. The render thread answers after
@@ -77,7 +77,9 @@ pub const MAX_UPDATE_RECTS: usize = 64;
 /// beyond it the surface is paid back (its region empties), and the orphans
 /// are given up (reported). Pictures held whole stay a few rectangles; only
 /// many small writers over held pixels, or many small pictures, fragment a
-/// region this far.
+/// region this far. A write whose cuts would take a region past it pays the
+/// surface back before it (task 3.8): a writer cannot fragment a region past
+/// it before the cap is checked.
 pub const MAX_HELD_RECTS: usize = 256;
 
 /// The most rectangles held over the whole output, every surface and the
@@ -85,6 +87,26 @@ pub const MAX_HELD_RECTS: usize = 256;
 /// every damage rectangle with on every take, and which every frame's end
 /// builds anew. Beyond it every surface is paid back.
 pub const MAX_OUTPUT_HELD_RECTS: usize = 512;
+
+/// The most rectangles of orphans, of the record of those reported, and of
+/// the orphans left while the record is cut out of them, for which the
+/// orphans given up are told apart from those reported
+/// ([`GpuMode::give_up_orphans`]): what one cut leaves of a region within
+/// [`MAX_HELD_RECTS`], each rectangle cut into at most four. Past it every
+/// orphan is reported again, so it bounds the work (task 3.8 review).
+const ORPHAN_RECTS_TOLD_APART: usize = 4 * MAX_HELD_RECTS;
+
+/// The most reports of pixels not paid back kept until the session takes
+/// them ([`GpuMode::take_unpaid`]); later ones are only counted. The session
+/// asks the host for the whole picture once for any number of reports (task
+/// 3.8), so they need not be kept, and a host that loops creating, filling
+/// and deleting surfaces within one message would otherwise grow the list
+/// without bound.
+pub const MAX_UNPAID: usize = 16;
+
+/// The most rectangles one report keeps; a report with more keeps the
+/// rectangle around them, which covers every pixel lost.
+pub const MAX_UNPAID_RECTS: usize = MAX_OUTPUT_HELD_RECTS;
 
 /// Where the tap sends pictures (design "PictureSink"): the session's frame
 /// store, held weakly, since the session drops it when the canvas takes over
@@ -110,7 +132,7 @@ pub struct StorePictures {
 }
 
 /// Pixels whose true content upstream's image lacks and the tap could not
-/// give it (for task 3.8, which asks the host to send them again).
+/// give it: the session asks the host to send the picture again (task 3.8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unpaid {
     /// Held pixels of a surface that were not read back: upstream's surface
@@ -123,10 +145,13 @@ pub enum Unpaid {
     /// Output pixels only the store has (orphans): left in upstream's image
     /// by a surface deleted, created anew or moved while it held pixels,
     /// where upstream's image keeps older content. Reported when the tap
-    /// leaves the GPU, since nothing pays them into upstream's image then,
-    /// and when an update whose exact area is not known here overwrites
-    /// them: the store shows upstream's image there from then on, which may
-    /// be older where the update did not draw.
+    /// leaves the GPU, and when they become orphans after it, since nothing
+    /// pays them into upstream's image then; when an update whose exact
+    /// area is not known here overwrites them, the store shows upstream's
+    /// image there from then on, which may be older where the update did
+    /// not draw; and when they pass their cap. Also pixels paid back that
+    /// the paint at a switch to the canvas could not put into the session's
+    /// image ([`GpuMode::not_painted`]).
     Output { rects: Vec<OutputRect> },
     /// Held pixels of a surface whose picture had not reached the store and
     /// did not convert on the CPU for a pay-back. Not reachable: the planes
@@ -271,10 +296,18 @@ pub(super) struct GpuMode {
     /// leaves once the command is done.
     exit: Option<GpuExit>,
     protocol: Protocol,
+    /// At most [`MAX_UNPAID`] reports; `further` counts those beyond.
     unpaid: Vec<Unpaid>,
+    further: u64,
     /// The orphans reported already as held pixels not paid back.
     reported: OutputRegion,
     reach: Reach,
+    /// What the pay-backs of leaving the GPU wrote into upstream's surfaces,
+    /// placed on the output, until a frame's end puts it into upstream's
+    /// image: a switch to the canvas paints it into the image at once
+    /// ([`Self::take_left_pixels`], task 3.8). At most the held pixels,
+    /// which lie on the output without overlapping: one output's worth.
+    left_pixels: Vec<RectPixels>,
     /// Read-backs asked of the store, for tests.
     #[cfg(test)]
     asked: u32,
@@ -296,8 +329,10 @@ impl GpuMode {
             exit: None,
             protocol: Protocol::Active,
             unpaid: Vec::new(),
+            further: 0,
             reported: OutputRegion::default(),
             reach: Reach::Answers,
+            left_pixels: Vec::new(),
             #[cfg(test)]
             asked: 0,
         }
@@ -327,6 +362,9 @@ impl GpuMode {
                     self.orphan(surface);
                 }
                 self.pending.clear();
+                // Upstream dropped the surfaces the pay-backs wrote into;
+                // their pixels in its image are orphans now.
+                self.left_pixels.clear();
                 self.held.reset_protocol();
             }
             (Protocol::Resetting, false) => self.protocol = Protocol::Active,
@@ -458,26 +496,36 @@ impl GpuMode {
         self.held.total_held_rects() + self.orphans.rects().count()
     }
 
-    /// The surfaces to pay back before the tap writes `rect_count`
-    /// rectangles of surface `surface_id` on the CPU, the GPU having declined
-    /// the update for `why` (`None` for AVC444, which never goes to it): the
-    /// surface itself when the write would cut more rectangles out of its
-    /// held pixels than [`MAX_UPDATE_RECTS`] or its region is full, every
-    /// surface that holds pixels when the output's is. Paid back, a region
-    /// is empty, and the write costs it nothing.
+    /// The surfaces to pay back before the tap writes `rects` of surface
+    /// `surface_id` on the CPU, the GPU having declined the update for `why`
+    /// (`None` for AVC444, which never goes to it): the surface itself when
+    /// the write would cut more rectangles out of its held pixels than
+    /// [`MAX_UPDATE_RECTS`], when its region is full, or when the cut would
+    /// fragment it past [`MAX_HELD_RECTS`] ([`cuts_past_cap`]); every surface
+    /// that holds pixels when the output's region is full. Paid back, a
+    /// region is empty, and the write costs it nothing.
     pub(super) fn before_cpu_write(
         &self,
         surface_id: u16,
-        rect_count: usize,
+        rects: &[ExclusiveRectangle],
         why: Option<CpuBecause>,
     ) -> Vec<SurfaceId> {
         let surface = SurfaceId(surface_id);
         if why == Some(CpuBecause::HeldFull(Full::Output)) {
             return self.held_surfaces();
         }
+        let Some(held) = self.held.region(surface).filter(|held| !held.is_empty()) else {
+            return Vec::new();
+        };
         let full = why == Some(CpuBecause::HeldFull(Full::Surface));
-        let holds = self.held.held_rects(surface) > 0;
-        if holds && (full || rect_count > MAX_UPDATE_RECTS) {
+        let fragments = || {
+            let cuts: Vec<SurfaceRect> = rects
+                .iter()
+                .filter_map(|rect| SurfaceRect::new(rect.left, rect.top, rect.right, rect.bottom))
+                .collect();
+            cuts_past_cap(held, &cuts)
+        };
+        if full || rects.len() > MAX_UPDATE_RECTS || fragments() {
             vec![surface]
         } else {
             Vec::new()
@@ -574,7 +622,10 @@ impl GpuMode {
 
     /// What forwarding `pdu` needs: the surfaces whose held pixels it reads
     /// (or whose output area a mapping takes over) are paid back first, and
-    /// a write to held pixels is watched for a drop.
+    /// so is a surface whose held pixels a write would cut too finely (more
+    /// than [`MAX_UPDATE_RECTS`] rectangles, or a region past
+    /// [`MAX_HELD_RECTS`] after the cut, [`cuts_past_cap`]); a write to held
+    /// pixels is watched for a drop.
     pub(super) fn care(&self, pdu: &GfxPdu) -> Care {
         if self.held.held().next().is_none() {
             return Care::default();
@@ -594,11 +645,18 @@ impl GpuMode {
                 // nothing, whatever its count.
                 pay_back.push(write.surface);
             } else if write.rects.iter().any(|&rect| held.intersects(rect)) {
-                // Goes alone: its cuts are held to the caps after it.
-                cuts = Some(write.surface);
-                // Only a decoded update can fail and be dropped by upstream.
-                if let GfxPdu::WireToSurface1(_) = pdu {
-                    watch = Some(write.surface);
+                if cuts_past_cap(held, &write.rects) {
+                    // Its cuts would fragment the region past the cap: paid
+                    // back first, so that it cuts nothing (task 3.8).
+                    pay_back.push(write.surface);
+                } else {
+                    // Goes alone: its cuts are held to the caps after it.
+                    cuts = Some(write.surface);
+                    // Only a decoded update can fail and be dropped by
+                    // upstream.
+                    if let GfxPdu::WireToSurface1(_) = pdu {
+                        watch = Some(write.surface);
+                    }
                 }
             }
         }
@@ -628,13 +686,16 @@ impl GpuMode {
                 self.reported = OutputRegion::default();
                 self.committed.clear();
                 self.pending.clear();
+                self.left_pixels.clear();
                 self.ready = Some(Commit::default());
             }
             // A mapping upstream takes; one it refuses leaves the surface
             // where it is.
             _ => {
                 if let Some(surface) = self.held.moved(pdu) {
-                    self.orphan(surface);
+                    // Where it is mapped now upstream shows it anew.
+                    let shown = self.held.mapped_area(pdu).map(|(_, area)| area);
+                    self.orphan_except(surface, shown);
                 }
             }
         }
@@ -657,37 +718,115 @@ impl GpuMode {
     /// image where they are, whatever happens to the surface: they become
     /// orphans.
     fn orphan(&mut self, surface: SurfaceId) {
+        self.orphan_except(surface, None);
+    }
+
+    /// [`Self::orphan`], for a command that shows the surface anew over
+    /// `shown` of the output. After the tap left the GPU nothing pays the
+    /// other orphans into upstream's image any more (they were paid into
+    /// the surface, which upstream drops or moves before its next frame
+    /// end): they are reported at once (task 3.8).
+    fn orphan_except(&mut self, surface: SurfaceId, shown: Option<OutputRect>) {
         let Some(index) = self.committed.iter().position(|(s, _, _)| *s == surface) else {
             return;
         };
         let (_, origin, region) = self.committed.swap_remove(index);
         if let Some(frame) = self.frame() {
-            self.orphans
-                .add(&OutputRegion::from_surfaces(frame, [(origin, &region)]));
+            let placed = OutputRegion::placed(frame, origin, &region);
+            let mut lost = OutputRegion::default();
+            if let Mode::Left(_) = self.mode {
+                lost = placed.clone();
+                if let Some(shown) = shown {
+                    lost.subtract(shown);
+                }
+                if !lost.is_empty() {
+                    self.report(Unpaid::Output {
+                        rects: lost.rects().collect(),
+                    });
+                }
+            }
+            self.join_orphans(placed, lost);
         }
         self.cap_orphans();
     }
 
-    /// Orphans beyond [`MAX_HELD_RECTS`] rectangles are given up: the store
-    /// shows upstream's image there from now on, and they are reported.
-    fn cap_orphans(&mut self) {
-        if self.orphans.rects().count() <= MAX_HELD_RECTS {
+    /// Joins `placed` to the orphans and `told`, the part of it reported
+    /// just now, to the record of those reported. Where either join would
+    /// fragment its region past [`MAX_HELD_RECTS`], every orphan is given
+    /// up, `placed` with them, as after a join past the cap (task 3.8
+    /// review): the joins stop there, so they cost at most one step per
+    /// rectangle joined over about four times the cap, whatever the pattern.
+    fn join_orphans(&mut self, placed: OutputRegion, told: OutputRegion) {
+        let orphans = self.orphans.joined_within(&placed, MAX_HELD_RECTS);
+        let reported = orphans
+            .as_ref()
+            .and_then(|_| self.reported.joined_within(&told, MAX_HELD_RECTS));
+        if let (Some(orphans), Some(reported)) = (orphans, reported) {
+            self.orphans = orphans;
+            self.reported = reported;
             return;
         }
-        let mut lost = std::mem::take(&mut self.orphans);
-        for rect in std::mem::take(&mut self.reported)
-            .rects()
-            .collect::<Vec<_>>()
-        {
-            lost.subtract(rect);
+        // `told` lies within `placed`, one surface's held pixels (within the
+        // cap) less one rectangle: bounded cuts of a bounded region.
+        let mut unreported = placed;
+        for rect in told.rects() {
+            unreported.subtract(rect);
         }
+        self.give_up_orphans(&unreported);
+    }
+
+    /// Orphans beyond [`MAX_HELD_RECTS`] rectangles, or a record of those
+    /// reported beyond it, are given up ([`Self::give_up_orphans`]). Called
+    /// after every change of either, it keeps both within the cap between
+    /// commands, so that each cut of them costs little (task 3.8 review).
+    fn cap_orphans(&mut self) {
+        if self.orphans.rects().count() <= MAX_HELD_RECTS
+            && self.reported.rects().count() <= MAX_HELD_RECTS
+        {
+            return;
+        }
+        self.give_up_orphans(&OutputRegion::default());
+    }
+
+    /// Every orphan is given up, and `joining`, pixels not reported that
+    /// were to join them: the store shows upstream's image there from now
+    /// on, and what was not reported yet is reported, in one report (whose
+    /// rectangles may overlap where `joining` covers orphans).
+    fn give_up_orphans(&mut self, joining: &OutputRegion) {
+        let lost = self.unreported();
+        self.orphans = OutputRegion::default();
+        self.reported = OutputRegion::default();
+        let rects: Vec<OutputRect> = lost.rects().chain(joining.rects()).collect();
         log::warn!(
             "Too many rectangles of H.264 pixels only the GPU picture had; {} given up",
-            lost.rects().count()
+            rects.len()
         );
-        self.unpaid.push(Unpaid::Output {
-            rects: lost.rects().collect(),
-        });
+        if !rects.is_empty() {
+            self.report(Unpaid::Output { rects });
+        }
+    }
+
+    /// The orphans not reported yet. Telling them apart cuts the orphans
+    /// once per reported rectangle, and stops once either region, or the
+    /// orphans left on the way, would pass [`ORPHAN_RECTS_TOLD_APART`]
+    /// rectangles (task 3.8 review): at most that many cuts of at most four
+    /// times as many rectangles each, whatever the pattern. Then every
+    /// orphan counts as not reported: a pixel reported again only asks the
+    /// host once more.
+    fn unreported(&self) -> OutputRegion {
+        if self.orphans.rects().count() > ORPHAN_RECTS_TOLD_APART
+            || self.reported.rects().count() > ORPHAN_RECTS_TOLD_APART
+        {
+            return self.orphans.clone();
+        }
+        let mut lost = self.orphans.clone();
+        for rect in self.reported.rects() {
+            lost.subtract(rect);
+            if lost.rects().count() > ORPHAN_RECTS_TOLD_APART {
+                return self.orphans.clone();
+            }
+        }
+        lost
     }
 
     /// Orphans `pdu` overwrites in upstream's image leave the held region:
@@ -699,6 +838,7 @@ impl GpuMode {
         }
         if let Some((_, area)) = self.held.mapped_area(pdu) {
             self.release(area);
+            self.cap_orphans();
             return;
         }
         match self.held.effect(pdu) {
@@ -718,9 +858,25 @@ impl GpuMode {
             Effect::Writes(write) | Effect::Copies { write, .. } => {
                 match self.held.origin(write.surface) {
                     Some(origin) => {
-                        for rect in write.rects {
-                            if let Some(placed) = placed_rect(origin, rect) {
-                                self.release(placed);
+                        let placed: Vec<OutputRect> = write
+                            .rects
+                            .iter()
+                            .filter_map(|&rect| placed_rect(origin, rect))
+                            .collect();
+                        if self.orphans.cuts_past(&placed, MAX_HELD_RECTS)
+                            || self.reported.cuts_past(&placed, MAX_HELD_RECTS)
+                        {
+                            // Cut one by one, the orphans or the record of
+                            // those reported would fragment past the cap (256
+                            // thin stripes cut by 64 thin lines make about
+                            // 16,600 rectangles): given up within the
+                            // write's bounds instead (task 3.8 review).
+                            if let Some(area) = output_bounds(&placed) {
+                                self.lose_orphans(area);
+                            }
+                        } else {
+                            for rect in placed {
+                                self.release(rect);
                             }
                         }
                     }
@@ -777,12 +933,14 @@ impl GpuMode {
              rectangle(s) may show older pixels",
             rects.len()
         );
-        self.unpaid.push(Unpaid::Output { rects });
+        self.report(Unpaid::Output { rects });
     }
 
     /// A graphics frame ended: its pictures join those the session has not
-    /// taken, with the held region of the output as of now.
+    /// taken, with the held region of the output as of now. Upstream's
+    /// compositor put what the tap paid back into its image.
     fn commit(&mut self) {
+        self.left_pixels.clear();
         self.committed = self
             .held
             .placed()
@@ -875,13 +1033,13 @@ impl GpuMode {
             .try_for_each(|surface| self.pay_back(upstream, channel_id, surface, replies));
         self.refused.clear();
         // What only the store has stays there; upstream's image never gets it.
-        let mut left = self.orphans.clone();
-        for rect in self.reported.rects().collect::<Vec<_>>() {
-            left.subtract(rect);
-        }
-        if !left.is_empty() {
-            self.unpaid.push(Unpaid::Output {
-                rects: left.rects().collect(),
+        let lost = self.unreported();
+        if !lost.is_empty() {
+            // The record of those reported is within the orphans: now it is
+            // all of them.
+            self.reported = self.orphans.clone();
+            self.report(Unpaid::Output {
+                rects: lost.rects().collect(),
             });
         }
         paid
@@ -939,7 +1097,7 @@ impl GpuMode {
                     "A held H.264 picture of surface {} did not convert",
                     surface.0
                 );
-                self.unpaid.push(Unpaid::Unconverted {
+                self.report(Unpaid::Unconverted {
                     surface,
                     rects: parts,
                 });
@@ -947,6 +1105,7 @@ impl GpuMode {
             };
             let rgba = frame.to_rgba();
             for part in parts {
+                self.keep_if_left(surface, part, &rgba);
                 let piece = Piece {
                     destination: wire_rect(part),
                     source: Source::SameAsDestination,
@@ -991,7 +1150,7 @@ impl GpuMode {
                 Err((ReadBackFailure::NoRenderer, Some(GpuExit::FrameStoreGone)))
             }
             (Reach::Answers, Some(store), Some(origin), Some(frame)) => {
-                let asked = OutputRegion::from_surfaces(frame, [(origin, &region)]);
+                let asked = OutputRegion::placed(frame, origin, &region);
                 #[cfg(test)]
                 {
                     self.asked += 1;
@@ -1021,6 +1180,9 @@ impl GpuMode {
                     let Some(rect) = surface_rect(pixels.rect, origin) else {
                         continue;
                     };
+                    if let Mode::Left(_) = self.mode {
+                        self.left_pixels.push(pixels.clone());
+                    }
                     let rgba = DecodedFrame::new(
                         pixels.rgba,
                         u32::from(rect.width()),
@@ -1052,7 +1214,7 @@ impl GpuMode {
                 if let Some(origin) = origin {
                     self.unpaid_held(surface, origin, &region, failure);
                 } else {
-                    self.unpaid.push(Unpaid::Surface {
+                    self.report(Unpaid::Surface {
                         surface,
                         rects: region.rects().to_vec(),
                         why: failure,
@@ -1076,11 +1238,10 @@ impl GpuMode {
         why: ReadBackFailure,
     ) {
         if let Some(frame) = self.frame() {
-            let placed = OutputRegion::from_surfaces(frame, [(origin, region)]);
-            self.orphans.add(&placed);
-            self.reported.add(&placed);
+            let placed = OutputRegion::placed(frame, origin, region);
+            self.join_orphans(placed.clone(), placed);
         }
-        self.unpaid.push(Unpaid::Surface {
+        self.report(Unpaid::Surface {
             surface,
             rects: region.rects().to_vec(),
             why,
@@ -1088,9 +1249,93 @@ impl GpuMode {
         self.cap_orphans();
     }
 
-    /// The pixels not paid back since the last call (task 3.8's hook).
+    /// After the tap left the GPU, keeps `part` of `surface`'s picture
+    /// `rgba`, which a pay-back writes into upstream's surface, placed on
+    /// the output, for a switch to the canvas ([`Self::take_left_pixels`]).
+    fn keep_if_left(&mut self, surface: SurfaceId, part: SurfaceRect, rgba: &DecodedFrame) {
+        let Mode::Left(_) = self.mode else {
+            return;
+        };
+        let placed = self
+            .held
+            .origin(surface)
+            .and_then(|origin| placed_rect(origin, part));
+        // Not reachable otherwise: held pixels lie on surfaces mapped
+        // unscaled to the output, within their pictures.
+        if let (Some(rect), Some(pixels)) = (placed, rect_pixels(rgba, part)) {
+            self.left_pixels.push(RectPixels { rect, rgba: pixels });
+        }
+    }
+
+    /// Keeps `unpaid` for the session: at most [`MAX_UNPAID`] reports, each
+    /// with at most [`MAX_UNPAID_RECTS`] rectangles (more are kept as the
+    /// rectangle around them); later reports are counted.
+    fn report(&mut self, unpaid: Unpaid) {
+        if self.unpaid.len() >= MAX_UNPAID {
+            self.further = self.further.saturating_add(1);
+            return;
+        }
+        self.unpaid.push(match unpaid {
+            Unpaid::Surface {
+                surface,
+                rects,
+                why,
+            } => Unpaid::Surface {
+                surface,
+                rects: capped(rects, bounds),
+                why,
+            },
+            Unpaid::Output { rects } => Unpaid::Output {
+                rects: capped(rects, output_bounds),
+            },
+            Unpaid::Unconverted { surface, rects } => Unpaid::Unconverted {
+                surface,
+                rects: capped(rects, bounds),
+            },
+        });
+    }
+
+    /// The pixels not paid back since the last call: the session asks the
+    /// host to send them again (task 3.8).
     pub(super) fn take_unpaid(&mut self) -> Vec<Unpaid> {
+        let further = std::mem::take(&mut self.further);
+        if further > 0 {
+            // At debug level: a hostile host can cause it on every message.
+            log::debug!(
+                "{further} more report(s) of H.264 pixels not paid back were only counted \
+                 (at most {MAX_UNPAID} are kept)"
+            );
+        }
         std::mem::take(&mut self.unpaid)
+    }
+
+    /// What the pay-backs of leaving the GPU wrote into upstream's
+    /// surfaces, placed on the output, which upstream's image does not have
+    /// yet: it gets them at the next frame's end.
+    pub(super) fn take_left_pixels(&mut self) -> Vec<RectPixels> {
+        std::mem::take(&mut self.left_pixels)
+    }
+
+    /// Pixels of [`Self::take_left_pixels`] that the paint at a switch to
+    /// the canvas could not put into the session's image (task 3.8 review):
+    /// the image lacks them until a frame's end, which may not come for a
+    /// while, so they are reported, and the session asks the host to draw
+    /// the picture again.
+    pub(super) fn not_painted(&mut self, rects: Vec<OutputRect>) {
+        if rects.is_empty() {
+            return;
+        }
+        log::warn!(
+            "{} rectangle(s) of H.264 pixels paid back did not reach the session's image at \
+             the switch to the canvas",
+            rects.len()
+        );
+        self.report(Unpaid::Output { rects });
+    }
+
+    /// Whether the session's frame store is gone.
+    pub(super) fn store_gone(&self) -> bool {
+        self.sink.store.strong_count() == 0
     }
 
     /// The held regions, for tests.
@@ -1146,6 +1391,24 @@ fn operation_rects(pieces: &[Piece], surface: (u16, u16)) -> Option<Vec<SurfaceR
     Some(rects)
 }
 
+/// The pixels of `rect` of the RGBA picture `rgba`, tight rows; `None` when
+/// `rect` reaches beyond it.
+fn rect_pixels(rgba: &DecodedFrame, rect: SurfaceRect) -> Option<Vec<u8>> {
+    if u32::from(rect.right()) > rgba.width() || u32::from(rect.bottom()) > rgba.height() {
+        return None;
+    }
+    let stride = usize::try_from(rgba.width()).ok()?.checked_mul(4)?;
+    let row = usize::from(rect.width()) * 4;
+    let mut pixels = Vec::with_capacity(row * usize::from(rect.height()));
+    for y in rect.top()..rect.bottom() {
+        let start = usize::from(y)
+            .checked_mul(stride)?
+            .checked_add(usize::from(rect.left()) * 4)?;
+        pixels.extend_from_slice(rgba.data().get(start..start.checked_add(row)?)?);
+    }
+    Some(pixels)
+}
+
 /// `rect` as the wire's rectangle.
 fn wire_rect(rect: SurfaceRect) -> ExclusiveRectangle {
     ExclusiveRectangle {
@@ -1166,6 +1429,44 @@ fn surface_rect(rect: OutputRect, origin: OutputPoint) -> Option<SurfaceRect> {
         edge(rect.right(), origin.x)?,
         edge(rect.bottom(), origin.y)?,
     )
+}
+
+/// Whether cutting `rects` out of `held` would leave more than
+/// [`MAX_HELD_RECTS`] rectangles (task 3.8, from the 3.7 review). A writer
+/// of a few rectangles can fragment a region far past the cap before the cap
+/// is checked (256 thin stripes cut by 64 thin lines make about 16,600), and
+/// every later operation on the region costs in proportion. A copy is cut,
+/// and the check stops once it passes: one cut at most quadruples a region
+/// of at most `MAX_HELD_RECTS`, so it costs at most `rects` cuts of about a
+/// thousand rectangles, whatever the pattern.
+fn cuts_past_cap(held: &Region, rects: &[SurfaceRect]) -> bool {
+    let mut left = held.clone();
+    rects.iter().any(|&rect| {
+        left.subtract(rect);
+        left.rects().len() > MAX_HELD_RECTS
+    })
+}
+
+/// `rects`, or the rectangle around them (`around`) when they are more than
+/// [`MAX_UNPAID_RECTS`].
+fn capped<R>(rects: Vec<R>, around: fn(&[R]) -> Option<R>) -> Vec<R> {
+    if rects.len() <= MAX_UNPAID_RECTS {
+        return rects;
+    }
+    around(&rects).into_iter().collect()
+}
+
+/// The smallest output rectangle around `rects`; `None` for none.
+fn output_bounds(rects: &[OutputRect]) -> Option<OutputRect> {
+    let (first, rest) = rects.split_first()?;
+    rest.iter().try_fold(*first, |bounds, rect| {
+        OutputRect::new(
+            bounds.left().min(rect.left()),
+            bounds.top().min(rect.top()),
+            bounds.right().max(rect.right()),
+            bounds.bottom().max(rect.bottom()),
+        )
+    })
 }
 
 /// The smallest rectangle around `rects`; `None` for none.

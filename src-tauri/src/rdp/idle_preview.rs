@@ -34,6 +34,21 @@ pub enum DisplayAction {
     Allow,
 }
 
+/// How the host can be asked to send the whole picture again (spec
+/// rdp-h264-zero-copy, task 3.8): through the resume path, an
+/// [`DisplayAction::Allow`] of the whole desktop, which a host answers by
+/// drawing it again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repaint {
+    /// Send [`DisplayAction::Allow`] now.
+    Ask,
+    /// The display is suppressed: the Allow that resumes it repaints the
+    /// whole desktop anyway.
+    AtResume,
+    /// The host takes no Suppress Output PDU.
+    Unavailable,
+}
+
 struct SuppressedPaints {
     observe_from: Instant,
     last_interval: Option<u64>,
@@ -83,6 +98,8 @@ struct ManualPause {
 pub struct IdlePreview {
     state: IdlePreviewState,
     automatic_enabled: bool,
+    /// Whether the host takes Suppress Output PDUs.
+    supported: bool,
     manual: Option<ManualPause>,
     suppressed_paints: SuppressedPaints,
     pause_unavailable_reason: Option<&'static str>,
@@ -184,6 +201,7 @@ impl IdlePreview {
         Self {
             state,
             automatic_enabled: enabled,
+            supported,
             manual: None,
             suppressed_paints: SuppressedPaints::new(now),
             pause_unavailable_reason: (!supported)
@@ -199,6 +217,24 @@ impl IdlePreview {
 
     pub fn state(&self) -> IdlePreviewState {
         self.state
+    }
+
+    /// How the host can be asked to draw the whole desktop again now: with
+    /// the Allow of the resume path while the display shows, by the resume
+    /// itself while it is suppressed (manually or while idle), not at all
+    /// when the host takes no Suppress Output PDU.
+    pub fn repaint(&self) -> Repaint {
+        match (self.supported, self.state) {
+            (false, _) => Repaint::Unavailable,
+            (true, IdlePreviewState::Suppressed) => Repaint::AtResume,
+            (
+                true,
+                IdlePreviewState::Off
+                | IdlePreviewState::Unsupported
+                | IdlePreviewState::Live
+                | IdlePreviewState::Preview,
+            ) => Repaint::Ask,
+        }
     }
 
     /// While live, count only identifiable desktop bytes. During a trial,
@@ -390,6 +426,32 @@ mod tests {
         assert_eq!(p.cycle_bytes, 384);
         assert_eq!(p.on_timer(preview + PREVIEW_WINDOW), None);
         assert_eq!(p.state(), Live);
+    }
+
+    // Spec rdp-h264-zero-copy, task 3.8: the host is asked to draw the
+    // desktop again through the resume path while it shows; while the
+    // display is suppressed the resume repaints anyway; a host without
+    // Suppress Output cannot be asked. Automatic suppression being off
+    // changes none of it, and neither does a host that ignores Suppress.
+    #[test]
+    fn the_host_is_asked_to_repaint_through_the_resume_path_where_it_can_be() {
+        let start = Instant::now();
+        for enabled in [false, true] {
+            let p = IdlePreview::new(enabled, true, start);
+            assert_eq!(p.repaint(), Repaint::Ask, "enabled: {enabled}");
+            let p = IdlePreview::new(enabled, false, start);
+            assert_eq!(p.repaint(), Repaint::Unavailable, "enabled: {enabled}");
+        }
+        let mut p = IdlePreview::new(false, true, start);
+        assert_eq!(p.pause(start), Some(Suppress));
+        assert_eq!(p.repaint(), Repaint::AtResume, "manually paused");
+        let mut p = active_but_unattended(start);
+        assert_eq!(p.repaint(), Repaint::AtResume, "suppressed while idle");
+        assert_eq!(p.on_timer(start + IDLE_DELAY + PREVIEW_PERIOD), Some(Allow));
+        assert_eq!(p.state(), Preview);
+        assert_eq!(p.repaint(), Repaint::Ask, "a preview shows the desktop");
+        assert_eq!(p.on_activity(start + IDLE_DELAY + PREVIEW_PERIOD), None);
+        assert_eq!(p.repaint(), Repaint::Ask, "live again");
     }
 
     fn active_but_unattended(start: Instant) -> IdlePreview {

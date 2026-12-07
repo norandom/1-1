@@ -127,6 +127,15 @@ enum RenderSide {
     Gpu(#[expect(dead_code, reason = "kept for its drop, which ends it")] GpuServer),
 }
 
+/// What shows (c)'s session (task 3.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Display {
+    /// Its frame store, rendered by the render side.
+    Store,
+    /// The canvas: the session's own image.
+    Canvas,
+}
+
 /// Whether a step checks what (c)'s session shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shown {
@@ -160,6 +169,7 @@ pub(crate) struct ThreeWay {
     pub(crate) refusals: usize,
     /// Whether the store refuses the next push of pictures.
     refuse_next: Refusal,
+    display: Display,
 }
 
 /// A push the store is made to refuse, to follow the tap's handling of a
@@ -224,6 +234,7 @@ impl ThreeWay {
             delivered: None,
             refusals: 0,
             refuse_next: Refusal::None,
+            display: Display::Store,
         })
     }
 
@@ -313,6 +324,16 @@ impl ThreeWay {
         );
         assert_eq!(direct.dropped, gpu.dropped, "the GPU tap's drops");
         assert_eq!(direct.composited.size, gpu.composited.size);
+        if self.display == Display::Canvas {
+            if shown == Shown::Upstream {
+                assert_eq!(
+                    gpu.composited.image, direct.composited.image,
+                    "what the GPU tap's session shows on the canvas differs from upstream \
+                     alone's image"
+                );
+            }
+            return ThreeStep { direct, gpu };
+        }
         self.present(&gpu.composited);
         // Until the first present of a surface (after a reset), the session
         // keeps showing what it showed: nothing to compare yet.
@@ -442,11 +463,40 @@ impl ThreeWay {
         self.refuse_next = Refusal::Next;
     }
 
-    /// (c) leaves the GPU, as task 3.8's canvas switch will.
+    /// (c) leaves the GPU, as the session's canvas switch does (task 3.8),
+    /// without painting what it paid back into its image: its store goes on
+    /// showing.
     pub(crate) fn leave_gpu(&mut self) {
         self.gpu
             .leave_gpu(GpuExit::Canvas)
             .expect("the pay-back reaches upstream");
+    }
+
+    /// What the session does when the canvas takes over (task 3.8): (c)
+    /// leaves the GPU while its store may still answer, its image gets what
+    /// the pay-backs wrote, and the canvas shows that image from now on
+    /// (the store is dropped). Gives the image the canvas gets.
+    pub(crate) fn use_canvas(&mut self) -> Pixels {
+        self.gpu
+            .leave_gpu(GpuExit::Canvas)
+            .expect("the pay-back reaches upstream");
+        self.gpu
+            .paint_left(&mut self.gpu_observed.image)
+            .expect("the pay-backs paint into the image");
+        self.display = Display::Canvas;
+        self.drop_store();
+        self.session_image()
+    }
+
+    /// (c)'s session image: what upstream's compositor gave it, and what a
+    /// switch to the canvas painted into it.
+    pub(crate) fn session_image(&self) -> Pixels {
+        Pixels(self.gpu_observed.image.data().to_vec())
+    }
+
+    /// Upstream alone's image after the latest step.
+    pub(crate) fn upstream_image(&self) -> Pixels {
+        Pixels(self.direct_observed.image.data().to_vec())
     }
 
     /// After (c) left the GPU, `refresh` (a frame that shows every surface
@@ -475,6 +525,13 @@ impl ThreeWay {
     /// The pixels the GPU tap could not pay back since the last call.
     pub(crate) fn unpaid(&mut self) -> Vec<Unpaid> {
         self.gpu.take_unpaid()
+    }
+
+    /// The sizes of the payloads of pictures the GPU tap wrote into its
+    /// upstream client since the last call (its pay-backs among them), in
+    /// order.
+    pub(crate) fn gpu_picture_payloads(&mut self) -> Vec<usize> {
+        self.gpu.take_picture_payloads()
     }
 
     /// The upstream clients of all three sides, for calls of the

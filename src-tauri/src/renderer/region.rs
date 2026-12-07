@@ -132,6 +132,22 @@ impl OutputRegion {
         Self { pixels }
     }
 
+    /// The pixels of one surface's `region` within `frame`, as
+    /// [`Self::from_surfaces`] places them, in time linear in its rectangles
+    /// (spec rdp-h264-zero-copy, task 3.8): a region's rectangles are
+    /// disjoint, and so are their placed and clipped parts, so none is added
+    /// again.
+    pub fn placed(frame: OutputRect, origin: OutputPoint, region: &Region) -> Self {
+        let rects = region
+            .rects()
+            .iter()
+            .filter_map(|&rect| place(origin, rect, frame))
+            .collect();
+        Self {
+            pixels: Region { rects },
+        }
+    }
+
     /// Whether the region covers no pixel.
     pub fn is_empty(&self) -> bool {
         self.pixels.is_empty()
@@ -189,6 +205,35 @@ impl OutputRegion {
         for &rect in other.pixels.rects() {
             self.pixels.add(rect);
         }
+    }
+
+    /// The region with the pixels of `other` added, or `None` once it holds
+    /// more than `cap` rectangles on the way (spec rdp-h264-zero-copy, task
+    /// 3.8): it stops there, so for a region within the cap it costs at most
+    /// one step per rectangle of `other`, over at most `4 * cap + 1`
+    /// rectangles each, whatever the pattern.
+    pub fn joined_within(&self, other: &OutputRegion, cap: usize) -> Option<Self> {
+        let mut joined = self.clone();
+        for &rect in other.pixels.rects() {
+            joined.pixels.add(rect);
+            if joined.pixels.rects().len() > cap {
+                return None;
+            }
+        }
+        Some(joined)
+    }
+
+    /// Whether cutting `rects` out of the region one after another would
+    /// leave it more than `cap` rectangles on the way (task 3.8). A copy is
+    /// cut and the check stops there, so for a region within the cap it
+    /// costs at most one cut per rectangle of `rects`, over at most `4 * cap`
+    /// rectangles each.
+    pub fn cuts_past(&self, rects: &[OutputRect], cap: usize) -> bool {
+        let mut left = self.clone();
+        rects.iter().any(|&rect| {
+            left.subtract(rect);
+            left.pixels.rects().len() > cap
+        })
     }
 
     /// Removes the pixels of `rect`; a part beyond the held range was never
@@ -559,6 +604,42 @@ mod tests {
         assert_eq!(held.outside(far), vec![far]);
     }
 
+    // Task 3.8: one surface's region placed directly holds what
+    // `from_surfaces` holds for it, rectangle for rectangle: partly off the
+    // frame, past the coordinate range, fragmented, and empty.
+    #[test]
+    fn one_surface_region_is_placed_as_from_surfaces_places_it() {
+        let mut stripes = Region::default();
+        for x in (0..W).step_by(2) {
+            stripes.add(rect(x, 0, x + 1, H));
+        }
+        for y in (1..H).step_by(3) {
+            stripes.subtract(rect(0, y, W, y + 1));
+        }
+        let cases = [
+            (frame(), at(0, 0), stripes.clone()),
+            (frame(), at(11, 7), stripes),
+            (frame(), at(FRAME_W, 0), region_of(&[rect(0, 0, 6, 6)])),
+            (
+                out(0, 0, 100_000, 100_000),
+                at(65_530, 65_530),
+                region_of(&[rect(0, 0, 10, 10), rect(10, 0, 12, 3)]),
+            ),
+            (frame(), at(3, 3), Region::default()),
+        ];
+        for (frame, origin, region) in cases {
+            let placed = OutputRegion::placed(frame, origin, &region);
+            let added = OutputRegion::from_surfaces(frame, [(origin, &region)]);
+            let mut placed_rects: Vec<_> = placed.rects().collect();
+            let mut added_rects: Vec<_> = added.rects().collect();
+            let key = |r: &OutputRect| (r.top(), r.left(), r.bottom(), r.right());
+            placed_rects.sort_by_key(key);
+            added_rects.sort_by_key(key);
+            assert_eq!(placed_rects, added_rects, "at {origin:?}");
+            assert_eq!(placed.is_empty(), added.is_empty());
+        }
+    }
+
     // Task 3.7: the tap joins regions, takes rectangles out of them and asks
     // whether a rectangle meets them; past the range nothing is held, so
     // nothing there meets or is taken.
@@ -603,6 +684,41 @@ mod tests {
         let mut empty = OutputRegion::default();
         empty.add(&OutputRegion::default());
         assert!(empty.is_empty());
+    }
+
+    // Task 3.8 review: a join or a series of cuts that would fragment a
+    // region past a cap is found, and stops there; within the cap a join
+    // holds what `add` holds and the region checked is left as it was.
+    #[test]
+    fn joins_and_cuts_past_a_cap_are_found() {
+        let columns: Vec<SurfaceRect> = (0..6).map(|x| rect(2 * x, 0, 2 * x + 1, H)).collect();
+        let columns = OutputRegion::from_surfaces(frame(), [(at(0, 0), &region_of(&columns))]);
+        let rows: Vec<SurfaceRect> = (0..3).map(|y| rect(0, 2 * y + 1, W, 2 * y + 2)).collect();
+        let rows = OutputRegion::from_surfaces(frame(), [(at(0, 0), &region_of(&rows))]);
+        // A row cuts each of the 6 columns in two and adds itself: 13.
+        assert!(columns.joined_within(&rows, 12).is_none());
+        let joined = columns
+            .joined_within(&rows, 6 * 4 + 3)
+            .expect("within the cap");
+        let mut added = columns.clone();
+        added.add(&rows);
+        assert_eq!(held_area(&joined), held_area(&added));
+        assert_eq!(joined.rects().count(), added.rects().count());
+        assert!(
+            OutputRegion::default()
+                .joined_within(&OutputRegion::default(), 0)
+                .is_some_and(|joined| joined.is_empty())
+        );
+
+        let lines: Vec<OutputRect> = (0..3).map(|y| out(0, 2 * y + 1, 14, 2 * y + 2)).collect();
+        assert!(columns.cuts_past(&lines, 12), "one line makes 12, two 18");
+        assert!(!columns.cuts_past(&lines, 24));
+        assert!(!columns.cuts_past(&[], 0), "no cut, nothing passes");
+        assert_eq!(
+            columns.rects().count(),
+            6,
+            "the region checked is unchanged"
+        );
     }
 
     impl Rng {

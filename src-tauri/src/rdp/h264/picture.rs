@@ -460,11 +460,7 @@ pub enum GpuExit {
     PicturesRefused,
     /// The session's frame store is gone: the canvas shows the session.
     FrameStoreGone,
-    /// The session moves to the canvas (task 3.8 leaves the GPU there first).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "task 3.8 leaves the GPU before the canvas")
-    )]
+    /// The session moves to the canvas: it leaves the GPU first (task 3.8).
     Canvas,
 }
 

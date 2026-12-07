@@ -462,6 +462,474 @@ fn a_forwarded_command_needs_care_only_where_pixels_are_held() {
     assert!(!gpu.care(&end_frame()).is_needed());
 }
 
+/// A GPU mode for a store of `width` x `height` on an output of the same
+/// size, with surface 1 of that size mapped at the origin.
+fn mode_on(store: &Arc<SharedFrame>, width: u16, height: u16) -> GpuMode {
+    let mut gpu = GpuMode::new(PictureSink::new(Arc::downgrade(store), policy()));
+    gpu.output_reset(u32::from(width), u32::from(height));
+    for pdu in [
+        GfxPdu::CreateSurface(CreateSurfacePdu {
+            surface_id: 1,
+            width,
+            height,
+            pixel_format: PixelFormat::XRgb,
+        }),
+        GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
+            surface_id: 1,
+            output_origin_x: 0,
+            output_origin_y: 0,
+        }),
+    ] {
+        gpu.after_forward(&pdu);
+    }
+    gpu
+}
+
+/// `count` one-pixel-wide columns `height` tall, every other column from the
+/// left: no operation merges them.
+fn stripes(count: usize, height: u16) -> Vec<SurfaceRect> {
+    (0..count)
+        .map(|n| {
+            let x = u16::try_from(2 * n).expect("a test surface");
+            srect(x, 0, x + 1, height)
+        })
+        .collect()
+}
+
+/// `count` one-pixel-high rows `width` wide, every other row from the
+/// second: each splits every stripe it crosses in two.
+fn lines(count: usize, width: u16) -> Vec<ExclusiveRectangle> {
+    (0..count)
+        .map(|n| {
+            let y = u16::try_from(2 * n + 1).expect("a test surface");
+            wire(0, y, width, y + 1)
+        })
+        .collect()
+}
+
+fn fill(rectangles: Vec<ExclusiveRectangle>) -> GfxPdu {
+    fill_on(1, rectangles)
+}
+
+fn fill_on(surface_id: u16, rectangles: Vec<ExclusiveRectangle>) -> GfxPdu {
+    GfxPdu::SolidFill(ironrdp_egfx::pdu::SolidFillPdu {
+        surface_id,
+        fill_pixel: ironrdp_egfx::pdu::Color {
+            b: 1,
+            g: 2,
+            r: 3,
+            xa: 255,
+        },
+        rectangles,
+    })
+}
+
+// Task 3.8, from the 3.7 review: a write of at most `MAX_UPDATE_RECTS`
+// rectangles whose cuts would fragment a held region past `MAX_HELD_RECTS`
+// (256 thin stripes cut by 64 thin lines would make about 16,600) pays the
+// surface back before it is forwarded, so it cuts nothing; a cut that stays
+// within the cap goes alone as before. The tap's own CPU writes do the same.
+#[test]
+fn a_write_that_would_fragment_held_pixels_past_the_cap_pays_them_back_first() {
+    let (width, height) = (512, 128);
+    let store = SharedFrame::new(u32::from(width), u32::from(height));
+    let pay_back_first = Care {
+        pay_back: vec![SurfaceId(1)],
+        watch: None,
+        cuts: None,
+    };
+    let cut_alone = Care {
+        pay_back: Vec::new(),
+        watch: None,
+        cuts: Some(SurfaceId(1)),
+    };
+    // (stripes held, lines written, what forwarding the write needs): `k`
+    // lines cut 64 stripes into 64 * (k + 1) rectangles.
+    for (held, written, care) in [
+        (MAX_HELD_RECTS, MAX_UPDATE_RECTS, &pay_back_first),
+        (MAX_HELD_RECTS, 1, &pay_back_first),
+        (64, 4, &pay_back_first),
+        (64, 3, &cut_alone),
+        (64, 0, &Care::default()),
+    ] {
+        let mut gpu = mode_on(&store, width, height);
+        gpu.held.hold(SurfaceId(1), &stripes(held, height));
+        assert_eq!(gpu.held.held_rects(SurfaceId(1)), held);
+        let written = lines(written, width);
+        assert_eq!(
+            &gpu.care(&fill(written.clone())),
+            care,
+            "{held} stripes, {} lines",
+            written.len()
+        );
+        let pay_first = gpu.before_cpu_write(1, &written, Some(CpuBecause::Planes));
+        assert_eq!(
+            pay_first,
+            care.pay_back,
+            "the tap's own write: {held} stripes, {} lines",
+            written.len()
+        );
+    }
+}
+
+/// A GPU mode that left the GPU while surface 1 (`width` x `height`) held
+/// `MAX_HELD_RECTS` thin stripes, before the next frame's end: surface 2 is
+/// mapped over it and surface 1 is deleted, so the stripes are orphans, all
+/// reported.
+fn orphaned_stripes(store: &Arc<SharedFrame>, width: u16, height: u16) -> GpuMode {
+    let mut gpu = mode_on(store, width, height);
+    gpu.held
+        .hold(SurfaceId(1), &stripes(MAX_HELD_RECTS, height));
+    gpu.after_forward(&end_frame());
+    gpu.mode = Mode::Left(GpuExit::Canvas);
+    for pdu in [
+        GfxPdu::CreateSurface(CreateSurfacePdu {
+            surface_id: 2,
+            width,
+            height,
+            pixel_format: PixelFormat::XRgb,
+        }),
+        GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
+            surface_id: 2,
+            output_origin_x: 0,
+            output_origin_y: 0,
+        }),
+        GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 1 }),
+    ] {
+        gpu.after_forward(&pdu);
+    }
+    assert_eq!(gpu.orphans.rects().count(), MAX_HELD_RECTS);
+    assert!(matches!(
+        gpu.take_unpaid().as_slice(),
+        [Unpaid::Output { .. }]
+    ));
+    gpu
+}
+
+// Task 3.8 review: a write of at most `MAX_UPDATE_RECTS` rectangles whose
+// cuts would fragment the orphans (or the record of those reported) past
+// `MAX_HELD_RECTS` gives them up within the write's bounds, reported,
+// instead of cutting them one rectangle at a time; the orphans beyond its
+// bounds stay. A cut within the cap releases exactly what it writes.
+#[test]
+fn a_write_that_would_fragment_orphans_gives_them_up_within_its_bounds() {
+    let (width, height) = (512, 128);
+    let store = SharedFrame::new(u32::from(width), u32::from(height));
+    let mut gpu = orphaned_stripes(&store, width, height);
+    gpu.after_forward(&fill_on(2, lines(MAX_UPDATE_RECTS, width)));
+    let unpaid = gpu.take_unpaid();
+    assert!(
+        matches!(unpaid.as_slice(), [Unpaid::Output { rects }] if !rects.is_empty()),
+        "{unpaid:?}"
+    );
+    // The fill covers rows 1 to 128: the stripes' first row stays.
+    assert_eq!(gpu.orphans.rects().count(), MAX_HELD_RECTS);
+    assert!(
+        gpu.orphans
+            .rects()
+            .all(|rect| rect.top() == 0 && rect.bottom() == 1)
+    );
+    assert!(gpu.reported.rects().count() <= MAX_HELD_RECTS);
+
+    // A short line over the top of a few stripes is cut exactly, and
+    // nothing more is reported.
+    let mut gpu = orphaned_stripes(&store, width, height);
+    gpu.after_forward(&fill_on(2, vec![wire(0, 0, 8, 1)]));
+    assert!(gpu.take_unpaid().is_empty());
+    assert_eq!(gpu.orphans.rects().count(), MAX_HELD_RECTS);
+    assert_eq!(
+        gpu.orphans.rects().filter(|rect| rect.top() == 1).count(),
+        4,
+        "cut exactly"
+    );
+}
+
+// Task 3.8 review: a surface's held pixels that would join the orphans and
+// fragment them past `MAX_HELD_RECTS` (64 thin rows across 256 thin stripes
+// would make about 16,600 rectangles) are given up with every orphan, in
+// one report, as orphans past the cap always were; the join stops at its
+// first step, and nothing is left for later commands to cut.
+#[test]
+fn orphans_a_join_would_fragment_past_the_cap_are_given_up_with_it() {
+    let (width, height) = (512, 128);
+    let store = SharedFrame::new(u32::from(width), u32::from(height));
+    let mut gpu = mode_on(&store, width, height);
+    for pdu in [
+        GfxPdu::CreateSurface(CreateSurfacePdu {
+            surface_id: 2,
+            width,
+            height,
+            pixel_format: PixelFormat::XRgb,
+        }),
+        GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
+            surface_id: 2,
+            output_origin_x: 0,
+            output_origin_y: 0,
+        }),
+    ] {
+        gpu.after_forward(&pdu);
+    }
+    gpu.held
+        .hold(SurfaceId(1), &stripes(MAX_HELD_RECTS, height));
+    gpu.held.hold(SurfaceId(2), &rows(MAX_UPDATE_RECTS, width));
+    gpu.after_forward(&end_frame());
+    gpu.after_forward(&GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 1 }));
+    assert_eq!(gpu.orphans.rects().count(), MAX_HELD_RECTS);
+    assert!(gpu.take_unpaid().is_empty(), "the store shows them");
+
+    gpu.after_forward(&GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 2 }));
+    let unpaid = gpu.take_unpaid();
+    assert!(
+        matches!(
+            unpaid.as_slice(),
+            [Unpaid::Output { rects }] if rects.len() == MAX_HELD_RECTS + MAX_UPDATE_RECTS
+        ),
+        "{unpaid:?}"
+    );
+    assert!(gpu.orphans.is_empty());
+    assert!(gpu.reported.is_empty());
+}
+
+// Task 3.8 review: what the paint at a switch to the canvas could not put
+// into the session's image is reported, so that the session asks the host
+// for it; nothing is reported when everything was painted.
+#[test]
+fn pixels_the_paint_at_the_canvas_switch_missed_are_reported() {
+    let store = SharedFrame::new(u32::from(W), u32::from(H));
+    let mut gpu = mode(&store);
+    gpu.not_painted(Vec::new());
+    assert!(gpu.take_unpaid().is_empty());
+    let missed = vec![output_rect(0, 0, 8, 8), output_rect(16, 0, 24, 8)];
+    gpu.not_painted(missed.clone());
+    assert_eq!(gpu.take_unpaid(), [Unpaid::Output { rects: missed }]);
+}
+
+// Task 3.8 re-review: `GfxTap::paint_left` hands what the paint could not
+// put into the session's image on to the reports. Of the pixels the tap
+// paid back when it left the GPU, those beyond an image smaller than the
+// output are reported as output pixels; those within it are painted and not
+// reported; a second paint finds nothing left.
+#[test]
+fn paint_left_reports_what_the_paint_could_not_put_into_the_image() {
+    use ironrdp_egfx::client::GraphicsPipelineHandler;
+    use ironrdp_graphics::image_processing::PixelFormat as ImageFormat;
+    use ironrdp_session::image::DecodedImage;
+    struct Silent;
+    impl GraphicsPipelineHandler for Silent {}
+
+    let store = SharedFrame::new(u32::from(W), u32::from(H));
+    let mut tap = super::super::GfxTap::new(
+        |_| Box::new(Silent),
+        None,
+        Some(PictureSink::new(Arc::downgrade(&store), policy())),
+    );
+    let (within, beyond) = (output_rect(0, 0, 4, 4), output_rect(16, 16, 20, 20));
+    let pixels = |rect: OutputRect| RectPixels {
+        rect,
+        rgba: [9, 8, 7, 255].repeat(16),
+    };
+    tap.gpu.as_mut().expect("the GPU mode").left_pixels = vec![pixels(within), pixels(beyond)];
+    let mut image = DecodedImage::new(ImageFormat::RgbA32, 8, 8);
+    tap.paint_left(&mut image).expect("paints");
+    assert_eq!(
+        tap.take_unpaid(),
+        [Unpaid::Output {
+            rects: vec![beyond]
+        }]
+    );
+    assert_eq!(&image.data()[..4], &[9, 8, 7, 255], "painted within");
+    tap.paint_left(&mut image).expect("nothing to paint");
+    assert!(tap.take_unpaid().is_empty(), "painted once");
+}
+
+/// `rects` of the output of `mode_on(_, width, height)`, as a region.
+fn output_region(width: u16, height: u16, rects: &[SurfaceRect]) -> OutputRegion {
+    let mut region = Region::default();
+    for &rect in rects {
+        region.add(rect);
+    }
+    OutputRegion::placed(
+        output_rect(0, 0, u32::from(width), u32::from(height)),
+        OutputPoint { x: 0, y: 0 },
+        &region,
+    )
+}
+
+/// `count` one-pixel-high rows `width` wide, every other row from the
+/// second, as `lines` writes them.
+fn rows(count: usize, width: u16) -> Vec<SurfaceRect> {
+    lines(count, width)
+        .into_iter()
+        .map(|line| srect(line.left, line.top, line.right, line.bottom))
+        .collect()
+}
+
+// Task 3.8 re-review: telling the orphans given up from those reported
+// stops once the orphans left would pass `ORPHAN_RECTS_TOLD_APART`
+// rectangles (256 thin columns less 64 thin rows across them would leave
+// 16,640), and every orphan then counts as not reported, uncut; a record
+// that cuts them little is told apart exactly.
+#[test]
+fn telling_orphans_from_those_reported_stops_at_its_bound() {
+    let (width, height) = (512, 128);
+    let store = SharedFrame::new(u32::from(width), u32::from(height));
+    let columns = output_region(width, height, &stripes(MAX_HELD_RECTS, height));
+    let mut gpu = mode_on(&store, width, height);
+    gpu.orphans = columns.clone();
+    gpu.reported = output_region(width, height, &rows(MAX_UPDATE_RECTS, width));
+    let unreported = gpu.unreported();
+    assert_eq!(
+        unreported.rects().count(),
+        MAX_HELD_RECTS,
+        "every orphan, uncut"
+    );
+    assert_eq!(held_rects(&unreported), held_rects(&columns));
+
+    gpu.reported = output_region(width, height, &stripes(4, height));
+    let unreported = gpu.unreported();
+    assert_eq!(unreported.rects().count(), MAX_HELD_RECTS - 4, "told apart");
+    assert!(
+        unreported
+            .rects()
+            .all(|rect| rect.left() >= 8 && rect.height() == u32::from(height))
+    );
+}
+
+// Task 3.8 re-review: a write cuts the orphans one rectangle at a time only
+// if neither the orphans nor the record of those reported would fragment
+// past `MAX_HELD_RECTS`; each is checked on its own. Thin stripes not yet
+// reported (the store still shows them), and thin stripes reported within
+// one orphan rectangle that covers them, are given up within the bounds of
+// 64 thin lines written across them: the first row stays, within the cap.
+#[test]
+fn a_write_that_would_fragment_the_orphans_or_their_record_gives_them_up() {
+    let (width, height) = (512, 128);
+    let store = SharedFrame::new(u32::from(width), u32::from(height));
+    let stripes = output_region(width, height, &stripes(MAX_HELD_RECTS, height));
+    let whole = output_region(width, height, &[srect(0, 0, width, height)]);
+    for (orphans, reported, case) in [
+        (stripes.clone(), OutputRegion::default(), "the orphans"),
+        (whole, stripes, "the record"),
+    ] {
+        let mut gpu = mode_on(&store, width, height);
+        gpu.orphans = orphans;
+        gpu.reported = reported;
+        gpu.after_forward(&fill(lines(MAX_UPDATE_RECTS, width)));
+        let unpaid = gpu.take_unpaid();
+        assert!(
+            matches!(unpaid.as_slice(), [Unpaid::Output { rects }] if !rects.is_empty()),
+            "{case}: {unpaid:?}"
+        );
+        assert!(!gpu.orphans.is_empty(), "{case}: the first row stays");
+        assert!(
+            gpu.orphans
+                .rects()
+                .all(|rect| rect.top() == 0 && rect.bottom() == 1),
+            "{case}"
+        );
+        assert!(gpu.orphans.rects().count() <= MAX_HELD_RECTS, "{case}");
+        assert!(gpu.reported.rects().count() <= MAX_HELD_RECTS, "{case}");
+    }
+}
+
+// Task 3.8, from the 3.7 review: the reports of pixels not paid back that
+// wait for the session are capped: at most `MAX_UNPAID`, each with at most
+// `MAX_UNPAID_RECTS` rectangles (more keep the rectangle around them, which
+// covers every pixel lost); the rest are counted, and a take starts afresh.
+#[test]
+fn reports_of_pixels_not_paid_back_are_capped_until_taken() {
+    let store = SharedFrame::new(u32::from(W), u32::from(H));
+    let mut gpu = mode(&store);
+    let pixels: Vec<OutputRect> = (0..2_000_u32)
+        .map(|n| output_rect(n % 64, n / 64, n % 64 + 1, n / 64 + 1))
+        .collect();
+    let surface_pixels: Vec<SurfaceRect> = (0..600_u16)
+        .map(|n| srect(n % 64, n / 64, n % 64 + 1, n / 64 + 1))
+        .collect();
+    for n in 0..100 {
+        gpu.report(if n % 2 == 0 {
+            Unpaid::Output {
+                rects: pixels.clone(),
+            }
+        } else {
+            Unpaid::Surface {
+                surface: SurfaceId(1),
+                rects: surface_pixels.clone(),
+                why: ReadBackFailure::NoRenderer,
+            }
+        });
+    }
+    let unpaid = gpu.take_unpaid();
+    assert_eq!(unpaid.len(), MAX_UNPAID);
+    for report in &unpaid {
+        match report {
+            Unpaid::Output { rects } => {
+                assert_eq!(rects, &[output_rect(0, 0, 64, 32)], "the bounds");
+            }
+            Unpaid::Surface { rects, .. } => {
+                assert_eq!(rects, &[srect(0, 0, 64, 10)], "the bounds");
+            }
+            Unpaid::Unconverted { .. } => panic!("not reported"),
+        }
+    }
+    assert!(gpu.take_unpaid().is_empty(), "taken");
+    let few = vec![output_rect(1, 2, 3, 4)];
+    gpu.report(Unpaid::Output { rects: few.clone() });
+    assert_eq!(
+        gpu.take_unpaid(),
+        [Unpaid::Output { rects: few }],
+        "kept as they are"
+    );
+}
+
+// Task 3.8: a tap whose session lost its store before the graphics channel
+// opened (the canvas took over meanwhile) takes the CPU from the start, and
+// the details say why before any picture arrives.
+#[test]
+fn a_tap_whose_store_is_gone_when_the_channel_opens_starts_on_the_cpu() {
+    use ironrdp_dvc::DvcProcessor as _;
+    use ironrdp_egfx::client::GraphicsPipelineHandler;
+    struct Silent;
+    impl GraphicsPipelineHandler for Silent {}
+
+    let policy = policy();
+    let store = SharedFrame::new(u32::from(W), u32::from(H));
+    let mut tap = super::super::GfxTap::new(
+        |_| Box::new(Silent),
+        None,
+        Some(PictureSink::new(
+            Arc::downgrade(&store),
+            Arc::clone(&policy),
+        )),
+    );
+    drop(store);
+    tap.start(7).expect("the channel starts");
+    let observation = policy.observation();
+    assert_eq!(observation.picture_path, Some(PicturePath::CpuConversion));
+    assert_eq!(
+        observation.picture_path_reason.as_deref(),
+        Some("left the GPU: the session's frame store is gone")
+    );
+    assert!(tap.take_unpaid().is_empty(), "nothing was held");
+
+    // With its store, a tap starts on the GPU.
+    let store = SharedFrame::new(u32::from(W), u32::from(H));
+    let policy = self::policy();
+    let mut tap = super::super::GfxTap::new(
+        |_| Box::new(Silent),
+        None,
+        Some(PictureSink::new(
+            Arc::downgrade(&store),
+            Arc::clone(&policy),
+        )),
+    );
+    tap.start(7).expect("the channel starts");
+    assert_eq!(
+        policy.observation().picture_path,
+        Some(PicturePath::GpuConversion)
+    );
+}
+
 // Leaving the GPU is done once: the details give the first reason, and
 // later calls change nothing.
 #[test]
@@ -614,5 +1082,43 @@ fn the_caps_cost_this_much() {
         "at the caps: a frame's end {commit:?}, cutting a whole frame of damage {cut:?} \
          ({} pieces), checking an update of {MAX_UPDATE_RECTS} against {MAX_HELD_RECTS} {check:?}",
         outside.len()
+    );
+
+    // Task 3.8, from the 3.7 review: 256 thin stripes held and one fill of
+    // 64 thin lines over them, which would cut them into about 16,600
+    // rectangles: checking the write stops at the cap and pays back first.
+    let (width, height) = (512, 128);
+    let store = SharedFrame::new(u32::from(width), u32::from(height));
+    let mut gpu = mode_on(&store, width, height);
+    gpu.held
+        .hold(SurfaceId(1), &stripes(MAX_HELD_RECTS, height));
+    let fragmenting = fill(lines(MAX_UPDATE_RECTS, width));
+    let started = Instant::now();
+    let care = gpu.care(&fragmenting);
+    let check = started.elapsed();
+    assert_eq!(care.pay_back, [SurfaceId(1)]);
+    let started = Instant::now();
+    let mut cut = gpu.held.region(SurfaceId(1)).expect("held").clone();
+    for line in lines(MAX_UPDATE_RECTS, width) {
+        cut.subtract(srect(line.left, line.top, line.right, line.bottom));
+    }
+    let uncapped = started.elapsed();
+    eprintln!(
+        "{MAX_HELD_RECTS} stripes and a fill of {MAX_UPDATE_RECTS} lines: checking the write \
+         {check:?}; the cut it avoids would take {uncapped:?} and make {} rectangles",
+        cut.rects().len()
+    );
+
+    // Task 3.8 review: the same stripes as orphans, all reported, and the
+    // same fill on the surface mapped over them.
+    let mut gpu = orphaned_stripes(&store, width, height);
+    let started = Instant::now();
+    gpu.after_forward(&fill_on(2, lines(MAX_UPDATE_RECTS, width)));
+    let orphaned = started.elapsed();
+    eprintln!(
+        "{MAX_HELD_RECTS} orphaned stripes and a fill of {MAX_UPDATE_RECTS} lines: {orphaned:?}, \
+         {} orphan and {} reported rectangles left",
+        gpu.orphans.rects().count(),
+        gpu.reported.rects().count()
     );
 }

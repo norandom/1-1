@@ -1,4 +1,5 @@
 mod desktop_updates;
+mod repaint;
 mod summary;
 
 use chrono::{DateTime, Utc};
@@ -19,7 +20,9 @@ use crate::rdp::frame_delivery::{FrameDelivery, FrameReceipt};
 use crate::rdp::frame_transport::{
     encode_full_frame_packet, encode_full_frame_packet_from_parts, encode_image_update_packet,
 };
-use crate::rdp::idle_preview::{DisplayAction, IdlePreview, IdlePreviewState, encode_action};
+use crate::rdp::idle_preview::{
+    DisplayAction, IdlePreview, IdlePreviewState, Repaint, encode_action,
+};
 use crate::rdp::network_metrics::{NetworkCounters, NetworkMetrics, NetworkSampler};
 // Task 5.4 (Req 12.4/12.10): frame-kind spy module, compiled ONLY in
 // test-support builds.
@@ -203,10 +206,6 @@ pub(crate) fn write_store_section(
     }
     let refused =
         pictures.and_then(|pictures| guard.push_pictures(pictures.ops, pictures.held).err());
-    debug_assert!(
-        refused.is_none(),
-        "the store refused pictures the graphics tap had asked room for"
-    );
     if let Some(refused) = &refused {
         // An empty list always fits.
         let _ = guard.push_pictures(Vec::new(), refused.held.clone());
@@ -216,6 +215,12 @@ pub(crate) fn write_store_section(
     }
     drop(guard);
     store.mark_dirty();
+    // Asserted once the section is written and its lock released: a panic
+    // under the lock would poison the store for the render thread (task 3.8).
+    debug_assert!(
+        refused.is_none(),
+        "the store refused pictures the graphics tap had asked room for"
+    );
     refused
 }
 
@@ -1522,6 +1527,85 @@ impl SessionActor {
         })
     }
 
+    /// Spec rdp-h264-zero-copy, task 3.8 (requirements 5.2, 5.3): pixels
+    /// the graphics tap held on the GPU and could not pay back into the
+    /// image are lost from it; the host is asked to draw the picture again
+    /// ([`Self::request_repaint`]). The details already name why the
+    /// connection left the GPU.
+    async fn repaint_unpaid<SW: ironrdp_tokio::FramedWrite>(
+        &mut self,
+        drain: &mut crate::rdp::egfx::GraphicsDrain,
+        repaints: &mut repaint::Repaints,
+        stage: &mut ironrdp_session::ActiveStage,
+        size: (u16, u16),
+        writer: &mut ironrdp_tokio::Framed<SW>,
+    ) -> Result<(), DisconnectReason> {
+        let unpaid = drain.take_unpaid(stage);
+        if !unpaid.is_empty() {
+            // At debug level: a hostile host can make reports on every
+            // message; the requests they lead to are logged, and bounded.
+            log::debug!(
+                "Session {}: H.264 pixels held on the GPU did not reach the session's image: \
+                 {unpaid:?}",
+                self.id
+            );
+        }
+        repaints.note(unpaid.len());
+        self.request_repaint(repaints, stage, size, writer).await
+    }
+
+    /// Asks the host to draw the whole desktop again through the resume
+    /// path, if reports wait and a request is due ([`repaint::Repaints`]).
+    /// While the display is suppressed the resume repaints anyway; a host
+    /// without Suppress Output cannot be asked, and the pixels stay as they
+    /// are until it draws them again.
+    async fn request_repaint<SW: ironrdp_tokio::FramedWrite>(
+        &mut self,
+        repaints: &mut repaint::Repaints,
+        stage: &mut ironrdp_session::ActiveStage,
+        size: (u16, u16),
+        writer: &mut ironrdp_tokio::Framed<SW>,
+    ) -> Result<(), DisconnectReason> {
+        match self.idle_preview.repaint() {
+            // An image of no size has nothing to draw again.
+            Repaint::Ask if size.0 > 0 && size.1 > 0 => {}
+            Repaint::Ask | Repaint::AtResume => {
+                repaints.settled();
+                return Ok(());
+            }
+            Repaint::Unavailable => {
+                if repaints.unanswerable() {
+                    log::warn!(
+                        "Session {}: the host takes no Suppress Output PDU, so it cannot be \
+                         asked to draw lost H.264 pixels again; they stay until it does",
+                        self.id
+                    );
+                }
+                return Ok(());
+            }
+        }
+        match repaints.due(tokio::time::Instant::now()) {
+            repaint::Due::Nothing => Ok(()),
+            repaint::Due::Exhausted => {
+                log::warn!(
+                    "Session {}: asked the host to draw the picture again {} times; lost \
+                     pixels stay until it draws them",
+                    self.id,
+                    repaint::MAX_REPAINT_REQUESTS
+                );
+                Ok(())
+            }
+            repaint::Due::Ask => {
+                log::info!(
+                    "Session {}: asking the host to draw the picture again",
+                    self.id
+                );
+                self.write_display_action(DisplayAction::Allow, stage, size, writer)
+                    .await
+            }
+        }
+    }
+
     /// Transport-generic real session loop.
     ///
     /// Split into its own function (task 7.4) so the production TLS framing
@@ -1549,6 +1633,9 @@ impl SessionActor {
         // graphics channel (spec rdp-h264-zero-copy, task 2.3); lives as
         // long as `active_stage`.
         let mut graphics_drain = crate::rdp::egfx::GraphicsDrain::default();
+        // Requests to draw the picture again, for pixels the tap could not
+        // pay back (task 3.8); per connection, as the stage.
+        let mut repaints = repaint::Repaints::default();
 
         // Task 9.4 (design L316): surface dims already delivered to the UI
         // on this connection. `None` until the first frame — the initial
@@ -1620,6 +1707,11 @@ impl SessionActor {
                     if let Some(action) = self.idle_preview.on_timer(tokio::time::Instant::now())
                         && let Err(reason) = self.write_display_action(action, &mut active_stage, (image.width(), image.height()), &mut writer).await
                     {
+                        return reason;
+                    }
+                    // A request to draw the picture again that had to wait
+                    // for its spacing (task 3.8).
+                    if let Err(reason) = self.request_repaint(&mut repaints, &mut active_stage, (image.width(), image.height()), &mut writer).await {
                         return reason;
                     }
                     self.network = network_sampler.as_mut().map(|s| s.sample(tokio::time::Instant::now()));
@@ -1920,6 +2012,12 @@ impl SessionActor {
                         self.publish_info();
                         return DisconnectReason::ConnectionLost;
                     }
+                    // Pixels the tap held on the GPU and could not pay back
+                    // (a read-back failed, pixels only the store had): the
+                    // host draws the picture again (task 3.8).
+                    if let Err(reason) = self.repaint_unpaid(&mut graphics_drain, &mut repaints, &mut active_stage, surface, &mut writer).await {
+                        return reason;
+                    }
 
                     if self
                         .flush_clipboard_messages(&mut active_stage, &mut writer)
@@ -1975,7 +2073,31 @@ impl SessionActor {
                         }
                         Some(SessionCommand::ViewReturned) => {}
                         Some(SessionCommand::UseCanvas) => {
+                            // Spec rdp-h264-zero-copy, task 3.8 (requirements
+                            // 5.2, 5.3): the tap leaves the GPU first, while
+                            // the store can still answer read-backs, and the
+                            // image gets every pixel it paid back, so the
+                            // canvas gets the complete picture without a
+                            // reconnect. What could not be paid back (the
+                            // layer that failed took its pictures along) the
+                            // host is asked to draw again. A pay-back or a
+                            // paint that fails does not end the session
+                            // either: the pixels it lost are asked for the
+                            // same way (task 3.8 review).
+                            if let Err(error) = graphics_drain.leave_gpu(&mut active_stage, &mut image, crate::rdp::h264::picture::GpuExit::Canvas) {
+                                log::warn!(
+                                    "Session {}: H.264 pixels held on the GPU may be missing from the canvas ({error}); asking the host to draw the picture again",
+                                    self.id
+                                );
+                                repaints.note(1);
+                            }
                             if self.use_canvas(Some(&image)).is_err() { return DisconnectReason::ConnectionLost; }
+                            // The details name the path the pictures take now.
+                            self.graphics = codec_policy.observation();
+                            self.publish_info();
+                            if let Err(reason) = self.repaint_unpaid(&mut graphics_drain, &mut repaints, &mut active_stage, (image.width(), image.height()), &mut writer).await {
+                                return reason;
+                            }
                         }
                         Some(SessionCommand::FrameConsumed { receipt, refresh }) => {
                             let was_stalled = self.delivery.stalled;

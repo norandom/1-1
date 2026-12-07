@@ -1388,3 +1388,460 @@ fn after_a_timed_out_read_back_the_store_is_not_asked_again() {
         ]
     );
 }
+
+/// The StartFrame of frame `frame_id`.
+fn start_frame(frame_id: u32) -> GfxPdu {
+    GfxPdu::StartFrame(StartFramePdu {
+        timestamp: Timestamp {
+            milliseconds: 0,
+            seconds: 0,
+            minutes: 0,
+            hours: 0,
+        },
+        frame_id,
+    })
+}
+
+/// The EndFrame of frame `frame_id`.
+fn end_frame(frame_id: u32) -> GfxPdu {
+    GfxPdu::EndFrame(ironrdp_egfx::pdu::EndFramePdu { frame_id })
+}
+
+// Task 3.8, from the 3.7 review: 256 thin stripes held, then one solid fill
+// of 64 thin lines over them, which would cut them into about 16,600
+// rectangles (514 ms on the GPU tap against 0.19 ms upstream alone, release
+// build). The surface is paid back before the fill is forwarded, so the
+// fill cuts nothing; the image stays upstream alone's. The pay-back writes
+// at most one update per stripe, whole: a cut region would be paid back in
+// some 16,600 pieces. The times are printed only.
+#[test]
+fn a_fill_that_would_fragment_held_pixels_pays_them_back_first() {
+    use super::gpu::{MAX_HELD_RECTS, MAX_UPDATE_RECTS};
+    let (width, height) = (512, 128);
+    let Some((mut three, mut server)) = opened_on(
+        Fake::planes(width, height),
+        Render::Model,
+        (width, height),
+        &[(1, width, height, (0, 0))],
+    ) else {
+        return;
+    };
+    let per_update = u16::try_from(MAX_UPDATE_RECTS).expect("small");
+    let stripes = u16::try_from(MAX_HELD_RECTS).expect("small") / per_update;
+    let updates = (0..stripes)
+        .map(|n| {
+            let regions: Vec<_> = (0..per_update)
+                .map(|k| {
+                    let x = 2 * (n * per_update + k);
+                    region(x, 0, x + 1, height)
+                })
+                .collect();
+            avc420_to(
+                1,
+                rect(0, 0, width, height),
+                &regions,
+                &unit(u8::try_from(n).expect("small")),
+            )
+        })
+        .collect();
+    let step = three.send(&server.uncompressed(&framed(1, updates)));
+    assert_eq!(
+        on_cpu(&step.gpu),
+        0,
+        "{MAX_HELD_RECTS} stripes held on the GPU"
+    );
+    let read_backs = three.policy().h264_counts().read_backs();
+    three.gpu_picture_payloads();
+    let lines = (0..per_update)
+        .map(|n| rect(0, 2 * n + 1, width, 2 * n + 2))
+        .collect();
+    let (_, [direct, cpu, gpu]) =
+        three.send_timed(&server.uncompressed(&framed(2, vec![solid_fill(lines)])));
+    eprintln!(
+        "{MAX_HELD_RECTS} stripes and a fill of {MAX_UPDATE_RECTS} lines: upstream {direct:?}, \
+         CPU tap {cpu:?}, GPU tap {gpu:?}"
+    );
+    assert_eq!(
+        three.policy().h264_counts().read_backs(),
+        read_backs + 1,
+        "paid back once"
+    );
+    let paid_back: usize = three.gpu_picture_payloads().iter().sum();
+    let whole_stripes = MAX_HELD_RECTS * (super::cpu::UPDATE_OVERHEAD + 4 * usize::from(height));
+    assert!(
+        (1..=whole_stripes).contains(&paid_back),
+        "the pay-back wrote {paid_back} bytes; {MAX_HELD_RECTS} whole stripes are {whole_stripes}"
+    );
+    let step = three.send(&server.uncompressed(&framed(
+        3,
+        vec![avc420_to(
+            1,
+            rect(0, 0, width, height),
+            &[region(0, 0, 64, 64)],
+            &unit(9),
+        )],
+    )));
+    assert_eq!(on_cpu(&step.gpu), 0, "the GPU again");
+    three.leave_gpu();
+    three.assert_surfaces_equal(&server.uncompressed(&refresh(4)));
+}
+
+// Task 3.8 review: the same fragmentation for pixels only the store has.
+// After the tap left the GPU and before the next frame's end, surface 2 is
+// mapped over surface 1's 256 held stripes and surface 1 is deleted: the
+// stripes are orphans, and reported. One solid fill of 64 thin lines on
+// surface 2 would cut them, and the record of what was reported, into about
+// 16,600 rectangles each (455.7 ms in release, cleaning up). They are given
+// up within the fill's bounds instead, and reported. The times are printed
+// only: `a_write_that_would_fragment_orphans_gives_them_up_within_its_bounds`
+// bounds what is left to cut, without a clock.
+#[test]
+fn a_fill_that_would_fragment_orphans_gives_them_up_within_its_bounds() {
+    use super::gpu::{MAX_HELD_RECTS, MAX_UPDATE_RECTS};
+    let (width, height) = (512, 128);
+    let Some((mut three, mut server)) = opened_on(
+        Fake::planes(width, height),
+        Render::Model,
+        (width, height),
+        &[(1, width, height, (0, 0))],
+    ) else {
+        return;
+    };
+    let per_update = u16::try_from(MAX_UPDATE_RECTS).expect("small");
+    let stripes = u16::try_from(MAX_HELD_RECTS).expect("small") / per_update;
+    let updates = (0..stripes)
+        .map(|n| {
+            let regions: Vec<_> = (0..per_update)
+                .map(|k| {
+                    let x = 2 * (n * per_update + k);
+                    region(x, 0, x + 1, height)
+                })
+                .collect();
+            avc420_to(
+                1,
+                rect(0, 0, width, height),
+                &regions,
+                &unit(u8::try_from(n).expect("small")),
+            )
+        })
+        .collect();
+    let step = three.send(&server.uncompressed(&framed(1, updates)));
+    assert_eq!(
+        on_cpu(&step.gpu),
+        0,
+        "{MAX_HELD_RECTS} stripes held on the GPU"
+    );
+    three.leave_gpu();
+    assert!(three.unpaid().is_empty(), "paid back");
+    three.send(&server.uncompressed(&[
+        start_frame(2),
+        create(2, width, height),
+        map(2, 0, 0),
+        GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 1 }),
+    ]));
+    let unpaid = three.unpaid();
+    assert!(
+        matches!(unpaid.as_slice(), [Unpaid::Output { .. }]),
+        "the stripes are orphans, reported: {unpaid:?}"
+    );
+    let lines = (0..per_update)
+        .map(|n| rect(0, 2 * n + 1, width, 2 * n + 2))
+        .collect();
+    let fill = GfxPdu::SolidFill(ironrdp_egfx::pdu::SolidFillPdu {
+        surface_id: 2,
+        fill_pixel: ironrdp_egfx::pdu::Color {
+            b: 1,
+            g: 2,
+            r: 3,
+            xa: 255,
+        },
+        rectangles: lines,
+    });
+    let (_, [direct, cpu, gpu]) = three.send_timed(&server.uncompressed(&[fill]));
+    eprintln!(
+        "{MAX_HELD_RECTS} orphaned stripes and a fill of {MAX_UPDATE_RECTS} lines: upstream \
+         {direct:?}, CPU tap {cpu:?}, GPU tap {gpu:?}"
+    );
+    let unpaid = three.unpaid();
+    assert!(
+        matches!(unpaid.as_slice(), [Unpaid::Output { rects }] if !rects.is_empty()),
+        "given up within the fill's bounds, reported: {unpaid:?}"
+    );
+}
+
+// Task 3.8, from the 3.7 review: a host that loops creating a small surface
+// anew somewhere else on the output, drawing a picture of 64 rectangles on
+// the GPU and ending the frame, leaves orphans that pass their cap again and
+// again; the reports that wait for the session stay capped, however long it
+// does not take them.
+#[test]
+fn reports_of_a_looping_host_stay_capped() {
+    use super::gpu::MAX_UNPAID;
+    let Some((mut three, mut server)) = opened(Fake::planes(W, H), Render::Model) else {
+        return;
+    };
+    let side = 8;
+    for n in 0..200_u16 {
+        let (x, y) = (u32::from(n % 8 * side), u32::from(n / 8 % 8 * side));
+        let mut pdus = vec![create(1, side, side), map(1, x, y)];
+        pdus.extend(framed(
+            u32::from(n) + 1,
+            vec![avc420_to(
+                1,
+                rect(0, 0, side, side),
+                &pixels_as_regions(0, u32::from(side * side), side),
+                &unit(u8::try_from(n % 256).expect("small")),
+            )],
+        ));
+        let step = three.send_after_loss(&server.uncompressed(&pdus));
+        assert_eq!(on_cpu(&step.gpu), 0, "cycle {n}: on the GPU");
+    }
+    let unpaid = three.unpaid();
+    assert!(!unpaid.is_empty(), "orphans were given up");
+    assert!(
+        unpaid.len() <= MAX_UNPAID,
+        "{} reports wait for the session",
+        unpaid.len()
+    );
+}
+
+// Task 3.8: after the tap left the GPU, a surface whose held pixels were
+// paid back into it is deleted before a frame's end put them into upstream's
+// image: they never get there, and are reported for the session to ask the
+// host for the picture again (the store, while it shows, keeps them). Mapped
+// again where it was instead, upstream shows the surface anew and nothing is
+// reported (`avc420_alone_goes_to_the_gpu_and_shows_what_upstream_alone_shows`).
+#[test]
+fn after_leaving_the_gpu_pixels_a_deleted_surface_takes_along_are_reported() {
+    let Some((mut three, mut server)) = opened(Fake::planes(W, H), Render::Model) else {
+        return;
+    };
+    let step = three
+        .send(&server.uncompressed(&framed(1, vec![avc420(&[region(0, 0, 32, 32)], &unit(1))])));
+    assert_eq!(on_cpu(&step.gpu), 0, "on the GPU");
+    three.leave_gpu();
+    assert!(three.unpaid().is_empty(), "paid back");
+    three.send(&server.uncompressed(&framed(
+        2,
+        vec![GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 1 })],
+    )));
+    let unpaid = three.unpaid();
+    assert!(
+        matches!(unpaid.as_slice(), [Unpaid::Output { rects }] if !rects.is_empty()),
+        "{unpaid:?}"
+    );
+    assert_ne!(three.session_image(), three.upstream_image());
+}
+
+// Task 3.8: a switch to the canvas with nothing held pays nothing back and
+// reports nothing; the canvas shows upstream alone's image, the details say
+// conversion on the CPU and why, and later pictures take the CPU mode.
+#[test]
+fn a_switch_to_the_canvas_with_nothing_held_shows_upstreams_image() {
+    let Some((mut three, mut server)) = opened(Fake::planes(W, H), Render::Model) else {
+        return;
+    };
+    three.send(&server.uncompressed(&framed(1, vec![clearcodec(full_rect(W, H), [40, 50, 60])])));
+    let shown = three.use_canvas();
+    assert_eq!(shown, three.upstream_image());
+    assert!(three.unpaid().is_empty());
+    assert_eq!(three.read_backs_asked(), 0);
+    let observation = three.policy().observation();
+    assert_eq!(observation.picture_path, Some(PicturePath::CpuConversion));
+    assert_eq!(
+        observation.picture_path_reason.as_deref(),
+        Some("left the GPU: the canvas shows the session")
+    );
+    let step = three
+        .send(&server.uncompressed(&framed(2, vec![avc420(&[region(0, 0, 32, 32)], &unit(1))])));
+    assert_eq!(on_cpu(&step.gpu), 1, "the CPU mode from now on");
+}
+
+// Task 3.8: a switch to the canvas while pixels are held reads them back
+// and paints them into the session's image at once, before any frame's end
+// would: the canvas gets upstream alone's image without asking the host.
+// The GPU was in use before; on the canvas, later frames show upstream's
+// image.
+#[test]
+fn a_switch_to_the_canvas_paints_held_pixels_into_the_image_at_once() {
+    on_every_render_side(|render| {
+        let Some((mut three, mut server)) = opened(Fake::planes(W, H), render) else {
+            return;
+        };
+        three.send(
+            &server.uncompressed(&framed(1, vec![clearcodec(full_rect(W, H), [40, 50, 60])])),
+        );
+        let step = three.send(&server.uncompressed(&framed(
+            2,
+            vec![
+                avc420(&[region(8, 8, 40, 40), region(30, 2, 64, 10)], &unit(1)),
+                clearcodec(rect(20, 20, 28, 28), [7, 8, 9]),
+            ],
+        )));
+        assert_eq!(on_cpu(&step.gpu), 0, "on the GPU");
+        assert_ne!(
+            three.session_image(),
+            three.upstream_image(),
+            "the session's image lacks the held pixels"
+        );
+        let shown = three.use_canvas();
+        assert_eq!(
+            shown,
+            three.upstream_image(),
+            "the canvas gets upstream alone's image at once"
+        );
+        assert!(three.unpaid().is_empty());
+        assert_eq!(three.read_backs_asked(), 1, "read back once");
+        three.send(&server.uncompressed(&framed(
+            3,
+            vec![
+                avc420(&[region(0, 0, 16, 16)], &unit(2)),
+                copy(1, 1, rect(8, 8, 24, 24), &[(40, 40)]),
+            ],
+        )));
+    });
+}
+
+// Task 3.8: a switch in the middle of a graphics frame, whose picture has
+// not reached the store: it is converted on the CPU, the pixels the store
+// has are read back, and both are painted at once; the image painted is
+// what the frame shows once it ends, and the canvas then shows upstream
+// alone's image.
+#[test]
+fn a_switch_to_the_canvas_in_an_unfinished_frame_paints_its_pictures() {
+    on_every_render_side(|render| {
+        let Some((mut three, mut server)) = opened(Fake::planes(W, H), render) else {
+            return;
+        };
+        let step = three.send(
+            &server.uncompressed(&framed(1, vec![avc420(&[region(0, 0, 48, 48)], &unit(1))])),
+        );
+        assert_eq!(on_cpu(&step.gpu), 0, "on the GPU");
+        let step = three.send(
+            &server.uncompressed(&[start_frame(2), avc420(&[region(16, 16, 64, 64)], &unit(2))]),
+        );
+        assert_eq!(on_cpu(&step.gpu), 0, "on the GPU, not in the store yet");
+        let shown = three.use_canvas();
+        assert!(three.unpaid().is_empty());
+        let step = three.send(&server.uncompressed(&[end_frame(2)]));
+        assert_eq!(
+            shown, step.direct.composited.image,
+            "the switch painted what the frame shows once it ends"
+        );
+    });
+}
+
+// Task 3.8 re-review: what the tap paid back when it left the GPU (the
+// session still on the native layer) is painted at a switch to the canvas
+// only until a frame's end has put it into the session's image. After that
+// end, newer pixels written there on the CPU stay: the canvas shows
+// upstream alone's image, not the older pixels painted over them.
+#[test]
+fn a_switch_to_the_canvas_after_a_frames_end_paints_no_older_pixels() {
+    on_every_render_side(|render| {
+        let Some((mut three, mut server)) = opened(Fake::planes(W, H), render) else {
+            return;
+        };
+        let step = three.send(
+            &server.uncompressed(&framed(1, vec![avc420(&[region(0, 0, 32, 32)], &unit(1))])),
+        );
+        assert_eq!(on_cpu(&step.gpu), 0, "on the GPU");
+        three.leave_gpu();
+        assert!(three.unpaid().is_empty(), "paid back");
+        three.send(&server.uncompressed(&framed(2, Vec::new())));
+        assert_eq!(
+            three.session_image(),
+            three.upstream_image(),
+            "the frame's end put the pixels paid back into the image"
+        );
+        three.send(
+            &server.uncompressed(&framed(3, vec![clearcodec(rect(0, 0, 32, 32), [7, 8, 9])])),
+        );
+        let shown = three.use_canvas();
+        assert!(three.unpaid().is_empty());
+        assert_eq!(
+            shown,
+            three.upstream_image(),
+            "the newer pixels stay on the canvas"
+        );
+    });
+}
+
+// Task 3.8: pixels only the store has (a surface that held them was
+// deleted) are reported at a switch to the canvas, for the session to ask
+// the host for the picture again; so are held pixels when the renderer is
+// gone (the layer failed), promptly and with the reason. Once the host drew
+// them again, the canvas shows upstream alone's image.
+#[test]
+fn a_switch_to_the_canvas_reports_what_it_cannot_paint() {
+    let Some((mut three, mut server)) = opened_on(
+        Fake::planes(W, H),
+        Render::Model,
+        (2 * W, H),
+        &[(1, W, H, (0, 0)), (2, W, H, (u32::from(W), 0))],
+    ) else {
+        return;
+    };
+    let step = three.send(&server.uncompressed(&framed(
+        1,
+        vec![avc420_to(
+            2,
+            full_rect(W, H),
+            &[region(0, 0, 32, 32)],
+            &unit(1),
+        )],
+    )));
+    assert_eq!(on_cpu(&step.gpu), 0, "on the GPU");
+    three.send(&server.uncompressed(&framed(
+        2,
+        vec![GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 2 })],
+    )));
+    assert!(three.unpaid().is_empty(), "the store shows them");
+    let shown = three.use_canvas();
+    let unpaid = three.unpaid();
+    assert!(
+        matches!(unpaid.as_slice(), [Unpaid::Output { rects }] if !rects.is_empty()),
+        "{unpaid:?}"
+    );
+    assert_ne!(shown, three.upstream_image(), "the orphans are lost");
+    three.send(&server.uncompressed(&framed(
+        3,
+        vec![
+            create(2, W, H),
+            map(2, u32::from(W), 0),
+            uncompressed_to(2, full_rect(W, H), [1, 2, 3]),
+        ],
+    )));
+
+    // The renderer gone: read-backs fail at once.
+    let Some((mut three, mut server)) = opened(Fake::planes(W, H), Render::Model) else {
+        return;
+    };
+    let step = three
+        .send(&server.uncompressed(&framed(1, vec![avc420(&[region(0, 0, 32, 32)], &unit(1))])));
+    assert_eq!(on_cpu(&step.gpu), 0, "on the GPU");
+    three.end_renderer();
+    let shown = three.use_canvas();
+    // Without a renderer the read-back fails at once, with `NoRenderer`: one
+    // that waited for an answer would fail with `TimedOut`.
+    let unpaid = three.unpaid();
+    assert!(
+        matches!(
+            unpaid.as_slice(),
+            [Unpaid::Surface {
+                surface: SurfaceId(1),
+                why: ReadBackFailure::NoRenderer,
+                ..
+            }]
+        ),
+        "{unpaid:?}"
+    );
+    assert_eq!(
+        three.policy().observation().picture_path_reason.as_deref(),
+        Some("left the GPU: the canvas shows the session")
+    );
+    assert_ne!(shown, three.upstream_image(), "the held pixels are lost");
+    let step = three
+        .send(&server.uncompressed(&framed(2, vec![avc420(&[region(0, 0, 32, 32)], &unit(1))])));
+    assert_eq!(on_cpu(&step.gpu), 1, "drawn again on the CPU");
+}
