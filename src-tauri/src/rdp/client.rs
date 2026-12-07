@@ -391,7 +391,10 @@ pub async fn attempt_rdp_connection(
         height,
         Vec::new(),
         &|| Err(NotOffered::NotInstalled),
-        crate::renderer::display_path::Path::Canvas,
+        crate::renderer::display_path::Showing {
+            path: crate::renderer::display_path::Path::Canvas,
+            adapter: crate::renderer::display_path::RenderAdapter::NotYet,
+        },
         None,
     )
     .await
@@ -496,10 +499,12 @@ async fn finish_legacy_connection(
 /// the server and folder still match it (rdp-folder-sharing task 5.2), and
 /// asking `find_decoder` for an H.264 decoder when the host is set to H.264
 /// (rdp-terminal-graphics task 8). `display` is the display path the session
-/// is shown by now; the H.264 picture path is chosen for it
-/// (rdp-h264-zero-copy task 1.1). `store` is the session's frame store on
-/// the native layer, which the graphics tap sends H.264 pictures to when the
-/// path is conversion on the GPU (task 3.7).
+/// is shown by now, with the adapter that renders the native layer; the
+/// H.264 picture path is chosen for it (rdp-h264-zero-copy task 1.1), and
+/// the platform's hardware decoder is created on that adapter (task 7.2).
+/// `store` is the session's frame store on the native layer, which the
+/// graphics tap sends H.264 pictures to when the path is conversion on the
+/// GPU or no copy (task 3.7).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn attempt_rdp_connection_with_share(
     config: &ConnectionConfig,
@@ -508,7 +513,7 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     height: u32,
     share: Vec<crate::store::share_grants::ShareGrant>,
     find_decoder: &FindDecoder,
-    display: crate::renderer::display_path::Path,
+    display: crate::renderer::display_path::Showing,
     store: Option<std::sync::Weak<crate::renderer::shared_frame::SharedFrame>>,
 ) -> ConnectionOutcome {
     let password = password.unwrap_or_default();
@@ -544,7 +549,9 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     // connection (requirement 4.3). The connector config and the graphics
     // pipeline both take it from `codecs`; the decoder goes to the pipeline.
     // The H.264 picture path is chosen after the codecs and never changes
-    // them (spec rdp-h264-zero-copy, requirement 4.4).
+    // them (spec rdp-h264-zero-copy, requirement 4.4). Where no copy is the
+    // path, the platform's hardware decoder is tried first (task 7.2); the
+    // session's frame store says whether its pictures failed to import.
     let GraphicsInForce {
         codecs,
         decoder,
@@ -553,7 +560,7 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     } = graphics_in_force(
         config.host_profile.graphics,
         find_decoder,
-        PictureConditions::for_connection(display),
+        PictureConditions::for_connection(display, store.as_ref()),
     );
     match &h264 {
         Some(H264Details::Decoder(name)) => {

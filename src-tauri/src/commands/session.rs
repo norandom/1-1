@@ -227,7 +227,7 @@ pub async fn connect(
     let h264 = h264_source(app.clone());
     let display = {
         let display_path = Arc::clone(&display_path);
-        Arc::new(move || display_path.path())
+        Arc::new(move || display_path.showing())
     };
     let session_id = session_mgr
         .create_session(

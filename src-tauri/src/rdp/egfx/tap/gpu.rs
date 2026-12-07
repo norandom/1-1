@@ -2,7 +2,9 @@
 //! and HeldRegions", "Why the result is right"): an AVC420 picture goes to
 //! the session's frame store as a picture operation, and its rectangles join
 //! the held region, instead of being converted on the CPU and written into
-//! upstream's surface.
+//! upstream's surface. A hardware decoder's picture goes as its surface (no
+//! copy, task 7.2) under the same rules, until the store tells of a failed
+//! import: the decoder is then asked for planes.
 //!
 //! The upstream client then lacks those pixels: its surface, and the session
 //! image its compositor fills, keep their older content where pixels are
@@ -43,11 +45,13 @@ use crate::rdp::egfx::held::{
     Area, Effect, Eligibility, GpuPicture, HeldRegions, Ineligible, MAX_READ_BACKS, Read,
     SurfaceId, meets, placed_rect,
 };
-use crate::rdp::h264::picture::{GpuExit, PictureChoice, ReadBackFailure};
-use crate::renderer::picture::{OutputPoint, OutputRect, Picture, PictureOp, SurfaceRect, View};
+use crate::rdp::h264::picture::{GpuExit, PictureChoice, PictureOutput, ReadBackFailure};
+use crate::renderer::picture::{
+    OutputPoint, OutputRect, Picture, PictureOp, PicturePath, SurfaceRect, View,
+};
 use crate::renderer::region::{OutputRegion, Region};
 use crate::renderer::shared_frame::{QueueFull, RectPixels, SharedFrame};
-use crate::renderer::yuv::{YuvFrame, YuvMatrix};
+use crate::renderer::yuv::YuvMatrix;
 
 /// How long the tap waits for a read-back. The render thread answers after
 /// its current pass, which may wait for up to two frames of the display
@@ -154,9 +158,10 @@ pub enum Unpaid {
     /// image ([`GpuMode::not_painted`]).
     Output { rects: Vec<OutputRect> },
     /// Held pixels of a surface whose picture had not reached the store and
-    /// did not convert on the CPU for a pay-back. Not reachable: the planes
-    /// were checked when the picture went to the GPU. The store never shows
-    /// them either.
+    /// did not convert on the CPU for a pay-back: a hardware decoder's
+    /// surface whose download failed or broke its contract (task 7.2). Not
+    /// reachable for planes, which were checked when the picture went to
+    /// the GPU. The store never shows them either.
     Unconverted {
         surface: SurfaceId,
         rects: Vec<SurfaceRect>,
@@ -195,6 +200,25 @@ enum Mode {
     Left(GpuExit),
 }
 
+/// What the connection's decoder hands over, as the GPU mode follows it
+/// (task 7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecoderOutput {
+    /// Planes in main memory: conversion on the GPU.
+    Planes,
+    /// A hardware decoder's surfaces, which the layer imports as far as the
+    /// store told: no copy.
+    Surfaces,
+    /// Surfaces, after the store told of a failed import or after the tap
+    /// left the GPU: the tap asks the decoder for planes before it decodes
+    /// again.
+    PlanesWanted,
+    /// Surfaces from a decoder that was asked for planes and cannot hand
+    /// them over: each goes on as it is, downloaded where planes are needed
+    /// (by the render thread when its import fails, by the CPU mode).
+    SurfacesOnly,
+}
+
 /// Upstream's capability state, as the tap last followed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Protocol {
@@ -216,7 +240,8 @@ pub(super) enum CpuBecause {
     /// Another surface is shown on part of this one's output area.
     SharedOutput,
     /// The planes would not convert with upstream's function, or not with
-    /// its matrix.
+    /// its matrix; for a hardware decoder's surface, its announced matrix
+    /// or size would not.
     Planes,
     /// The picture's origin is not the surface's (an update without region
     /// rectangles to a destination off the surface's corner).
@@ -231,9 +256,6 @@ pub(super) enum CpuBecause {
     TooManyRects,
     /// Holding the rectangles would pass a cap of held rectangles.
     HeldFull(Full),
-    /// A hardware decoder's surface: the GPU mode takes them with task 7.2;
-    /// until then the CPU mode converts its download.
-    Surface,
 }
 
 /// Which cap of held rectangles an update would pass.
@@ -296,6 +318,8 @@ pub(super) struct GpuMode {
     /// surfaces that are gone or moved.
     orphans: OutputRegion,
     mode: Mode,
+    /// What the decoder hands over (task 7.2).
+    decoder_output: DecoderOutput,
     /// A reason to leave the GPU found while handling a command; the tap
     /// leaves once the command is done.
     exit: Option<GpuExit>,
@@ -318,7 +342,8 @@ pub(super) struct GpuMode {
 }
 
 impl GpuMode {
-    pub(super) fn new(sink: PictureSink) -> Self {
+    /// The GPU mode of a tap whose decoder hands over `decoder` pictures.
+    pub(super) fn new(sink: PictureSink, decoder: PictureOutput) -> Self {
         Self {
             sink,
             held: HeldRegions::default(),
@@ -330,6 +355,10 @@ impl GpuMode {
             committed: Vec::new(),
             orphans: OutputRegion::default(),
             mode: Mode::Gpu,
+            decoder_output: match decoder {
+                PictureOutput::Planes => DecoderOutput::Planes,
+                PictureOutput::Surfaces => DecoderOutput::Surfaces,
+            },
             exit: None,
             protocol: Protocol::Active,
             unpaid: Vec::new(),
@@ -392,6 +421,12 @@ impl GpuMode {
             Ok(eligible) => eligible,
             Err(why) => return Offer::Declined(Arc::new(picture), why),
         };
+        // A surface goes without a copy while the store has told of no
+        // failed import (task 7.2); planes are converted on the GPU.
+        let path = match (&picture, self.decoder_output) {
+            (Picture::Surface(_), DecoderOutput::Surfaces) => PicturePath::NoCopy,
+            (Picture::Surface(_), _) | (Picture::Planes(_), _) => PicturePath::GpuConversion,
+        };
         let op = PictureOp {
             picture: Arc::new(picture),
             view: View::Avc420,
@@ -415,7 +450,7 @@ impl GpuMode {
             .collect();
         self.sink
             .policy
-            .note_gpu_picture(Codec1Type::Avc420, surface_id, &destinations);
+            .note_gpu_picture(Codec1Type::Avc420, path, surface_id, &destinations);
         self.pending.push(Accepted { surface, op });
         Offer::Taken
     }
@@ -456,12 +491,8 @@ impl GpuMode {
         if self.held.shares_output(id) {
             return Err(CpuBecause::SharedOutput);
         }
-        match picture {
-            Picture::Planes(planes) if !converts_as_upstream(planes) => {
-                return Err(CpuBecause::Planes);
-            }
-            Picture::Planes(_) => {}
-            Picture::Surface(_) => return Err(CpuBecause::Surface),
+        if !converts_as_upstream(picture) {
+            return Err(CpuBecause::Planes);
         }
         let rects = operation_rects(pieces, surface).ok_or(CpuBecause::OffOrigin)?;
         if rects.is_empty() {
@@ -962,6 +993,56 @@ impl GpuMode {
         let commit = self.ready.get_or_insert_with(Commit::default);
         commit.accepted.append(&mut self.pending);
         commit.held = held;
+        self.follow_imports();
+    }
+
+    /// Reads whether the layer failed to import a surface of the session
+    /// (task 7.2): the store keeps the first failure for its life. Called
+    /// when the connection starts and at each graphics frame's end. Once it
+    /// failed, the decoder is asked for planes before its next access unit
+    /// ([`Self::wants_planes`]), which the GPU converts: the path in effect
+    /// changes, with the reason, logged once. Surfaces queued meanwhile are
+    /// drawn from their downloads by the render thread (task 7.1).
+    pub(super) fn follow_imports(&mut self) {
+        if self.decoder_output != DecoderOutput::Surfaces {
+            return;
+        }
+        let Some(error) = self
+            .sink
+            .store
+            .upgrade()
+            .and_then(|store| store.import_failure())
+        else {
+            return;
+        };
+        self.decoder_output = DecoderOutput::PlanesWanted;
+        log::warn!(
+            "H.264 pictures: the layer could not import the hardware decoder's pictures \
+             ({error}); the decoder is asked for planes, converted on the GPU from now on"
+        );
+        self.sink
+            .policy
+            .note_picture_path(PictureChoice::import_failed(error));
+    }
+
+    /// Whether the tap asks the decoder for planes before it decodes again:
+    /// the layer did not import its surfaces, or the tap left the GPU.
+    pub(super) fn wants_planes(&self) -> bool {
+        self.decoder_output == DecoderOutput::PlanesWanted
+    }
+
+    /// The decoder, asked for planes, hands over `output` from now on.
+    pub(super) fn planes_answered(&mut self, output: PictureOutput) {
+        self.decoder_output = match output {
+            PictureOutput::Planes => DecoderOutput::Planes,
+            PictureOutput::Surfaces => {
+                log::warn!(
+                    "H.264 pictures: the hardware decoder cannot hand over planes; its pictures \
+                     are downloaded where planes are needed"
+                );
+                DecoderOutput::SurfacesOnly
+            }
+        };
     }
 
     /// The pictures and held region the session writes in the section that
@@ -1030,6 +1111,10 @@ impl GpuMode {
         }
         self.mode = Mode::Left(why);
         self.exit = None;
+        // Nothing takes surfaces any more: the CPU mode needs planes.
+        if self.decoder_output == DecoderOutput::Surfaces {
+            self.decoder_output = DecoderOutput::PlanesWanted;
+        }
         self.held.leave_gpu();
         log::warn!(
             "H.264 pictures leave the GPU: {why}; they are converted on the CPU from now on"
@@ -1100,8 +1185,10 @@ impl GpuMode {
             }
         }
         for (picture, parts) in conversions {
-            // Checked when the picture was taken (`check_planes`): not
-            // reachable, but never lost unreported.
+            // Planes were checked when the picture was taken
+            // (`check_planes`): not reachable for them, but never lost
+            // unreported. A decoder's surface is downloaded here, which can
+            // fail (task 7.2).
             let converted = cpu::copy_planes(&picture)
                 .and_then(|planes| cpu::upstream_frame(Picture::Planes(planes)));
             let Ok(frame) = converted else {
@@ -1369,11 +1456,24 @@ impl GpuMode {
     }
 }
 
-/// Whether the GPU converts `planes` exactly as upstream's CPU conversion:
+/// Whether the GPU converts `picture` exactly as upstream's CPU conversion:
 /// planes `upstream_frame` takes, with upstream's matrix (the GPU converts
-/// with the frame's own; upstream always with MS-RDPEGFX's BT.709).
-fn converts_as_upstream(planes: &YuvFrame) -> bool {
-    cpu::check_planes(planes).is_ok() && planes.matrix == YuvMatrix::Bt709FullRdpegfx
+/// with the frame's own; upstream always with MS-RDPEGFX's BT.709). A
+/// hardware decoder's surface (task 7.2) is held to what it announces, its
+/// matrix and a size upstream takes; its planes are checked by the download
+/// that converts it on the CPU (`checked_download`), and a download that
+/// fails there is reported rather than drawn.
+fn converts_as_upstream(picture: &Picture) -> bool {
+    match picture {
+        Picture::Planes(planes) => {
+            cpu::check_planes(planes).is_ok() && planes.matrix == YuvMatrix::Bt709FullRdpegfx
+        }
+        Picture::Surface(surface) => {
+            let size = surface.visible_size();
+            let fits = |side: u32| u16::try_from(side).is_ok();
+            surface.matrix() == YuvMatrix::Bt709FullRdpegfx && fits(size.width) && fits(size.height)
+        }
+    }
 }
 
 /// The rectangles of a picture operation for `pieces` on a surface of

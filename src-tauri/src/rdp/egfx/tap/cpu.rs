@@ -108,8 +108,10 @@ pub(super) fn upstream_frame(picture: Picture) -> DecoderResult<Yuv420Frame> {
 /// A hardware decoder's surface in main memory, for the CPU mode (spec
 /// rdp-h264-zero-copy, task 7.1), held to the download's contract: planes
 /// of another size than the surface announced, by which the update's
-/// rectangles were placed, fail as a failed download does. Task 7.2 asks
-/// the decoder for planes instead where the tap converts on the CPU.
+/// rectangles were placed, fail as a failed download does. An update that
+/// takes the CPU mode was decoded already, and a decoder cannot decode an
+/// access unit twice, so its surface is downloaded; once the tap converts
+/// every update on the CPU it asks the decoder for planes (task 7.2).
 fn download(surface: &dyn DecoderSurface) -> DecoderResult<YuvFrame> {
     checked_download(surface)
         .map_err(|error| DecoderError::new("the decoder's picture was not downloaded", error))

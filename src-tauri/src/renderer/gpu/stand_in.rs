@@ -10,8 +10,20 @@ use std::time::Duration;
 
 use super::Frames;
 use crate::renderer::display_path::{DisplayPathState, Path, Reason};
-use crate::renderer::session_picture::testing::present_gpu;
+use crate::renderer::session_picture::testing::{import_by_upload, present_gpu};
 use crate::renderer::shared_frame::SharedFrame;
+
+/// How the stand-in imports a decoder's surface (task 7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GpuImports {
+    /// The platform's import, which fails on every platform until tasks
+    /// 8.3, 9.3 and 10.2: the surface is drawn from its download.
+    AsThePlatform,
+    /// An import that works, standing in for those tasks: the surface's
+    /// NV12 download uploaded into two plane textures
+    /// (`testing::import_by_upload`).
+    ByUpload,
+}
 
 /// One store served by the render thread's passes (`Frames::drain`, as
 /// while the window has no size: every picture taken, every read-back
@@ -24,10 +36,11 @@ pub(crate) struct GpuServer {
 }
 
 impl GpuServer {
-    /// Serves `store` on this machine's GPU; `None`, with the reason
-    /// printed, where the render loop's driver cannot be built
-    /// (`testing::present_gpu`: no GPU, or GL).
-    pub(crate) fn start(store: &Arc<SharedFrame>) -> Option<Self> {
+    /// Serves `store` on this machine's GPU, importing decoder surfaces as
+    /// `imports` says; `None`, with the reason printed, where the render
+    /// loop's driver cannot be built (`testing::present_gpu`: no GPU, or
+    /// GL).
+    pub(crate) fn importing(store: &Arc<SharedFrame>, imports: GpuImports) -> Option<Self> {
         let (device, queue) = present_gpu()?;
         let stores = DisplayPathState::new(Path::Native, Reason::Available);
         stores.register("session", store);
@@ -36,6 +49,10 @@ impl GpuServer {
             let (stores, stop) = (Arc::clone(&stores), Arc::clone(&stop));
             thread::spawn(move || {
                 let mut frames = Frames::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
+                frames.import = match imports {
+                    GpuImports::AsThePlatform => crate::renderer::import::import,
+                    GpuImports::ByUpload => import_by_upload,
+                };
                 let wake = stores.wake();
                 let mut seen = 0;
                 while !stop.load(Ordering::Acquire) {

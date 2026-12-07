@@ -21,6 +21,11 @@
 //! instead and holds its pixels, which are paid back into upstream's
 //! surface before anything reads them. A tap built without a sink
 //! ([`PictureSink`]) takes the CPU mode for every picture.
+//!
+//! A hardware decoder's picture is a surface on the GPU (task 7.2): the GPU
+//! mode sends it as it is (no copy), and the CPU mode converts its download.
+//! Once the layer fails to import one, or the tap leaves the GPU, the
+//! decoder is asked for planes before its next access unit.
 
 use std::fmt;
 use std::ops::Range;
@@ -46,7 +51,7 @@ use ironrdp_pdu::{PduError, PduErrorKind, PduResult, decode_err, encode_err};
 use ironrdp_session::SessionResult;
 use ironrdp_session::image::DecodedImage;
 
-use crate::rdp::h264::picture::{GpuExit, PictureDecoder};
+use crate::rdp::h264::picture::{GpuExit, PictureDecoder, PictureOutput};
 use crate::renderer::picture::Picture;
 use crate::renderer::shared_frame::QueueFull;
 
@@ -528,6 +533,9 @@ impl GfxTap {
         let codec = UpdateCodec::default();
         let released = SharedReleases::default();
         let output = SharedOutput::default();
+        let pictures = decoder
+            .as_ref()
+            .map_or(PictureOutput::Planes, |decoder| decoder.output());
         let shared: SharedDecoder = Arc::new(Mutex::new(None));
         let stand_in = decoder.map(|decoder| {
             *lock(&shared) = Some(decoder);
@@ -552,7 +560,7 @@ impl GfxTap {
             dropped: 0,
             #[cfg(test)]
             pay_backs: PayBacks::Written,
-            gpu: sink.map(gpu::GpuMode::new),
+            gpu: sink.map(|sink| gpu::GpuMode::new(sink, pictures)),
             channel_id: None,
         }
     }
@@ -889,6 +897,7 @@ impl GfxTap {
         pdu: &WireToSurface1Pdu,
         replies: &mut Vec<DvcMessage>,
     ) -> PduResult<Handling> {
+        self.ask_for_planes();
         let resetting = self.upstream.resetting();
         let client = &self.upstream.client;
         let destination = &pdu.destination_rectangle;
@@ -1058,6 +1067,24 @@ impl GfxTap {
         Ok(Handling::Written)
     }
 
+    /// Asks the decoder for planes where the GPU mode wants them (spec
+    /// rdp-h264-zero-copy, task 7.2): the layer did not import its surfaces,
+    /// or the tap left the GPU. Called when the channel starts and before
+    /// each H.264 update, so the next access unit is decoded to planes; the
+    /// decoder still decodes every update, in arrival order.
+    fn ask_for_planes(&mut self) {
+        let Some(gpu) = &mut self.gpu else {
+            return;
+        };
+        if !gpu.wants_planes() {
+            return;
+        }
+        let output = lock(&self.decoder)
+            .as_mut()
+            .map_or(PictureOutput::Planes, |decoder| decoder.use_planes());
+        gpu.planes_answered(output);
+    }
+
     /// Counts an update the tap could not decode, and logs it as upstream
     /// logs its own drops: the first, then every 64th.
     fn drop_update(&mut self, pdu: &WireToSurface1Pdu, why: &cpu::Dropped) {
@@ -1217,6 +1244,12 @@ impl DvcProcessor for GfxTap {
         if self.gpu.as_ref().is_some_and(gpu::GpuMode::store_gone) {
             self.leave_gpu(GpuExit::FrameStoreGone)?;
         }
+        // A connection made after the layer failed to import a surface of
+        // the session starts on planes (task 7.2).
+        if let Some(gpu) = &mut self.gpu {
+            gpu.follow_imports();
+        }
+        self.ask_for_planes();
         self.upstream.client.start(channel_id)
     }
 
@@ -1255,6 +1288,8 @@ mod avc420_tests;
 mod avc444_tests;
 #[cfg(test)]
 mod gpu_streams;
+#[cfg(test)]
+mod surface_streams;
 
 #[cfg(test)]
 mod tests {

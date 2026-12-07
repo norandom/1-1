@@ -23,6 +23,9 @@ use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decode
 use ironrdp_egfx::pdu::{avc_to_annex_b_into, is_avc_format};
 
 use crate::rdp::h264::connection::ReadyDecoder;
+use crate::rdp::h264::hardware::NotAvailable;
+use crate::rdp::h264::picture::PictureDecoder;
+use crate::renderer::display_path::RenderAdapter;
 
 /// The decoder's name in the session details (requirement 6.3).
 pub const DECODER_NAME: &str = "VA-API (GStreamer vah264dec)";
@@ -84,6 +87,17 @@ pub fn vaapi_decoder() -> Result<ReadyDecoder, Unavailable> {
         name: DECODER_NAME.to_owned(),
         decoder: Box::new(decoder),
     })
+}
+
+/// The hook of the decoder search for step 2 of spec rdp-h264-zero-copy
+/// (task 7.2): the VA-API decoder in its second output mode, which hands
+/// over DMA-BUF surfaces of `adapter`'s device, the device that renders the
+/// native layer, which Linux does not name yet (`RenderAdapter::Unnamed`;
+/// task 10.1 decides the name, a DRM render node or the Vulkan device's
+/// ids). Task 10.1 fills it in; the search then goes on to
+/// [`vaapi_decoder`] with its read-back, as before.
+pub fn hardware_decoder(_adapter: RenderAdapter) -> Result<Box<dyn PictureDecoder>, NotAvailable> {
+    Err(NotAvailable::NotBuilt)
 }
 
 /// The process's GStreamer, opened and initialised on first use.

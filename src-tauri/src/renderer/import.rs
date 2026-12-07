@@ -29,7 +29,7 @@ pub mod vulkan;
 /// Why a decoder's surface was not imported. The render thread then converts
 /// the surface's download and reports the failure once to the session's
 /// frame store (`SharedFrame::report_import_failure`).
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ImportError {
     /// The surface has no handle the layer could open (a stand-in surface).
     #[error("the decoder's picture has no handle the layer can open")]

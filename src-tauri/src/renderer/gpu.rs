@@ -249,8 +249,12 @@ pub fn spawn(
             // Whatever ends this thread, an error or a panic, ends the
             // stores' read-backs with it.
             let _ended = RendererEnd(Arc::clone(&shared.in_force));
-            let result =
-                Renderer::new(&target).and_then(|mut renderer| renderer.run(&target, &shared));
+            let result = Renderer::new(&target).and_then(|mut renderer| {
+                // Connections from now on create hardware decoders on the
+                // layer's adapter (spec rdp-h264-zero-copy, task 7.2).
+                shared.in_force.publish_adapter(renderer.adapter);
+                renderer.run(&target, &shared)
+            });
             if let Err(error) = result {
                 log::error!("Native layer failed: {error}");
                 on_failure(error);
@@ -405,6 +409,8 @@ struct Renderer {
     format: wgpu::TextureFormat,
     frames: Frames,
     configured: Geometry,
+    /// The adapter the device was made on, for the hardware decoders.
+    adapter: RenderAdapter,
     /// Windows: `configure` reaches the DirectComposition visual, so it runs
     /// under the composition's lock and is committed (amendment 5a).
     #[cfg(windows)]
@@ -480,8 +486,9 @@ impl Renderer {
             })
             .or_else(|| caps.formats.first().copied())
             .ok_or("the surface offers no format")?;
+        let identity = RenderAdapter::of(&adapter);
         log::info!(
-            "Native layer renders with {} ({:?}, {format:?})",
+            "Native layer renders with {} ({:?}, {format:?}; {identity:?})",
             adapter.get_info().name,
             adapter.get_info().backend
         );
@@ -490,6 +497,7 @@ impl Renderer {
             format,
             frames: Frames::new(device, queue, format),
             configured: Geometry::default(),
+            adapter: identity,
             #[cfg(windows)]
             composition: match &target.surface {
                 SurfaceSource::Composition(composition) => Some(Arc::clone(composition)),

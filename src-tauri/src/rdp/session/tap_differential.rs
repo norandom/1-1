@@ -2463,6 +2463,53 @@ async fn pixels_the_render_thread_lost_are_asked_for() {
     host.end().await;
 }
 
+// Task 7.2, from the 7.1 review: pixels the render thread lost while the
+// host sends nothing are asked for on the session's metrics tick, not only
+// after the host's next message.
+#[tokio::test(start_paused = true)]
+async fn pixels_the_render_thread_lost_on_an_idle_host_are_asked_for() {
+    use crate::renderer::picture::OutputRect;
+    use crate::renderer::session_picture::model::ModelServer;
+    use ironrdp_egfx::pdu::Avc420Region;
+    let lost = OutputRect::new(8, 8, 48, 48).expect("a valid rectangle");
+    let mut host = HostedSession::start("lost-pixels-idle").await;
+    let render = ModelServer::start(&host.store);
+    host.open().await;
+    host.frame(
+        1,
+        vec![GfxPdu::WireToSurface1(sub_rect_clearcodec_wire(
+            [5, 6, 7],
+            0,
+            0,
+            W,
+            H,
+        ))],
+    )
+    .await;
+    host.frame(
+        2,
+        vec![avc420_wire(
+            &[Avc420Region::new(8, 8, 40, 40, 22, 100)],
+            &unit(1),
+        )],
+    )
+    .await;
+    assert_eq!(HostedSession::repaint_requests(&host.written().await), 0);
+
+    // The render thread loses pixels; the host sends nothing more.
+    host.store.note_lost_pixels(lost);
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(
+        HostedSession::repaint_requests(&host.written().await),
+        1,
+        "asked on the metrics tick"
+    );
+    assert_eq!(host.store.take_lost_pixels(), None, "the session took it");
+    render.stop().expect("the model takes AVC420");
+    host.assert_never_reconnected().await;
+    host.end().await;
+}
+
 // Task 3.8, from the 3.7 review: a push the store refuses is a broken
 // contract, asserted in debug builds; the assertion fires after the write
 // section ends, so the store's lock is not poisoned and the store stays

@@ -16,7 +16,9 @@
 //! lost pixels, reported to the store, and a surface that reaches no pixel
 //! of the frame is left alone, as on the render thread. The model has no
 //! device, so it imports nothing: it stands for a layer on which every
-//! import fails, which every platform is until tasks 8.3, 9.3 and 10.2.
+//! import fails, which every platform is until tasks 8.3, 9.3 and 10.2, or,
+//! asked to ([`ModelImports::Working`], task 7.2), for one on which every
+//! import works, drawing what the download converts to.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -85,11 +87,21 @@ impl PictureModel {
         full: &Damage,
         update: &Update,
     ) -> Result<Self, ModelError> {
+        Self::starting(store, full, update, ModelImports::AsThePlatform)
+    }
+
+    /// [`Self::start`] on a layer whose imports go as `imports` says.
+    fn starting(
+        store: &SharedFrame,
+        full: &Damage,
+        update: &Update,
+        imports: ModelImports,
+    ) -> Result<Self, ModelError> {
         let mut model = match &update.damage {
             Some(damage) if damage.full => Self::blank(damage.frame_width, damage.frame_height),
             _ => Self::blank(full.frame_width, full.frame_height),
         };
-        model.apply_with(store, update, Some(full))?;
+        model.apply_with(store, update, Some(full), imports)?;
         Ok(model)
     }
 
@@ -102,7 +114,7 @@ impl PictureModel {
         store: &SharedFrame,
         update: &Update,
     ) -> Result<(), ModelError> {
-        self.apply_with(store, update, None)
+        self.apply_with(store, update, None, ModelImports::AsThePlatform)
     }
 
     pub(crate) fn size(&self) -> (u32, u32) {
@@ -154,6 +166,7 @@ impl PictureModel {
         store: &SharedFrame,
         update: &Update,
         base: Option<&Damage>,
+        imports: ModelImports,
     ) -> Result<(), ModelError> {
         for op in &update.pictures {
             match op.view {
@@ -172,7 +185,7 @@ impl PictureModel {
             *self = Self::blank(damage.frame_width, damage.frame_height);
         }
         for op in &update.pictures {
-            self.paint_picture(store, op)?;
+            self.paint_picture(store, op, imports)?;
         }
         let held = self.held_pixels(&update.held);
         for damage in base.into_iter().chain(&update.damage) {
@@ -186,18 +199,28 @@ impl PictureModel {
     /// Every pixel of `op`'s rectangles that lies in the visible picture
     /// and, moved to the surface origin, in the frame. A decoder's surface
     /// that reaches no such pixel is neither imported nor downloaded; any
-    /// other is recorded in `store` as not imported and painted from its
-    /// download, or, when the download fails or breaks its contract, or
-    /// upstream refuses its planes, not painted: its area is reported to
-    /// `store` as lost pixels.
-    fn paint_picture(&mut self, store: &SharedFrame, op: &PictureOp) -> Result<(), ModelError> {
+    /// other is painted from its download, recorded in `store` as not
+    /// imported unless `imports` works, or, when the download fails or
+    /// breaks its contract, or upstream refuses its planes, not painted: its
+    /// area is reported to `store` as lost pixels.
+    fn paint_picture(
+        &mut self,
+        store: &SharedFrame,
+        op: &PictureOp,
+        imports: ModelImports,
+    ) -> Result<(), ModelError> {
         let (frame, rgba) = match &*op.picture {
             Picture::Planes(frame) => (Cow::Borrowed(frame), upstream_rgba(frame)?),
             Picture::Surface(surface) => {
                 let Some(area) = self.reached(op, surface.visible_size()) else {
                     return Ok(());
                 };
-                store.record_import_failure(import_failure(surface.as_ref()));
+                match imports {
+                    ModelImports::AsThePlatform => {
+                        store.record_import_failure(import_failure(surface.as_ref()));
+                    }
+                    ModelImports::Working => {}
+                }
                 let downloaded = checked_download(surface.as_ref()).ok().and_then(|frame| {
                     let rgba = upstream_rgba(&frame).ok()?;
                     Some((frame, rgba))
@@ -316,6 +339,21 @@ impl PictureModel {
 pub(crate) struct ModelSession {
     picture: Option<PictureModel>,
     read_backs: ReadBacks,
+    imports: ModelImports,
+}
+
+/// How the model's layer imports a decoder's surface (task 7.2).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModelImports {
+    /// As every platform's import does until tasks 8.3, 9.3 and 10.2: it
+    /// fails ([`import_failure`]), the failure is recorded in the store and
+    /// the surface is drawn from its download.
+    #[default]
+    AsThePlatform,
+    /// As an import that works: nothing is recorded, and the surface is
+    /// drawn as its download converts, which is what an imported surface
+    /// converts to (the done-when of tasks 8.3, 9.3 and 10.2).
+    Working,
 }
 
 /// How the model answers read-backs.
@@ -334,8 +372,16 @@ impl ModelSession {
     /// [`ReadBackError::Gpu`].
     pub(crate) fn failing_read_backs() -> Self {
         Self {
-            picture: None,
             read_backs: ReadBacks::Failing,
+            ..Self::default()
+        }
+    }
+
+    /// A model whose layer imports decoder surfaces as `imports` says.
+    pub(crate) fn importing(imports: ModelImports) -> Self {
+        Self {
+            imports,
+            ..Self::default()
         }
     }
 
@@ -348,11 +394,13 @@ impl ModelSession {
     pub(crate) fn take(&mut self, store: &SharedFrame) -> Result<(), ModelError> {
         let read_back = store.take_read_back();
         match &mut self.picture {
-            Some(picture) => picture.apply(store, &store.take_update())?,
+            Some(picture) => {
+                picture.apply_with(store, &store.take_update(), None, self.imports)?;
+            }
             None if store.has_queued_pictures() => {
                 let full = store.take_full();
                 let update = store.take_update();
-                self.picture = Some(PictureModel::start(store, &full, &update)?);
+                self.picture = Some(PictureModel::starting(store, &full, &update, self.imports)?);
             }
             None => {}
         }

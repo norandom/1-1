@@ -618,8 +618,9 @@ impl SharedFrame {
     /// (spec rdp-h264-zero-copy, task 7.1). Called on every failed import;
     /// the first is kept for the store's life ([`Self::import_failure`]),
     /// later ones change nothing. [`Recorded::First`] once per store: the
-    /// render thread logs that one.
-    pub(super) fn record_import_failure(&self, error: ImportError) -> Recorded {
+    /// render thread logs that one. Crate-wide for the tests of the
+    /// connections that read it (task 7.2).
+    pub(crate) fn record_import_failure(&self, error: ImportError) -> Recorded {
         let mut reports = self.lock_reports();
         match reports.import_failure {
             None => {
@@ -635,7 +636,7 @@ impl SharedFrame {
     /// long as the session, across reconnects, so every connection's tap
     /// can ask before it takes surfaces to the GPU (task 7.2).
     pub fn import_failure(&self) -> Option<ImportError> {
-        self.lock_reports().import_failure.clone()
+        self.lock_reports().import_failure
     }
 
     /// Render side: the pixels of `area` (output coordinates) were not drawn,

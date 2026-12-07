@@ -154,9 +154,11 @@ pub(crate) type ConnectFn = Arc<
 pub(crate) type ShareSource =
     Arc<dyn Fn(&str) -> Vec<crate::store::share_grants::ShareGrant> + Send + Sync>;
 
-/// The display path that shows sessions now. Read on every attempt, so a
-/// reconnect after the native layer fell back sees the canvas.
-pub(crate) type DisplaySource = Arc<dyn Fn() -> crate::renderer::display_path::Path + Send + Sync>;
+/// The display path that shows sessions now, and the adapter that renders
+/// the native layer (spec rdp-h264-zero-copy, task 7.2). Read on every
+/// attempt, so a reconnect after the native layer fell back sees the canvas.
+pub(crate) type DisplaySource =
+    Arc<dyn Fn() -> crate::renderer::display_path::Showing + Send + Sync>;
 
 /// Writes one section of a session's frame store (spec rdp-native-renderer;
 /// rdp-h264-zero-copy, task 3.7): the damage `plan` gives, from `image` (none
@@ -330,7 +332,10 @@ mod share_source_tests {
             Arc::new(|| panic!("an Automatic host never asks for a decoder")),
             Arc::new(move || {
                 shown.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                crate::renderer::display_path::Path::Canvas
+                crate::renderer::display_path::Showing {
+                    path: crate::renderer::display_path::Path::Canvas,
+                    adapter: crate::renderer::display_path::RenderAdapter::NotYet,
+                }
             }),
             None,
         );
@@ -378,7 +383,10 @@ mod share_source_tests {
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Err(crate::rdp::h264::connection::NotOffered::NotInstalled)
             }),
-            Arc::new(|| crate::renderer::display_path::Path::Native),
+            Arc::new(|| crate::renderer::display_path::Showing {
+                path: crate::renderer::display_path::Path::Native,
+                adapter: crate::renderer::display_path::RenderAdapter::NotYet,
+            }),
             None,
         );
         for _ in 0..2 {
@@ -1749,8 +1757,10 @@ impl SessionActor {
                         return reason;
                     }
                     // A request to draw the picture again that had to wait
-                    // for its spacing (task 3.8).
-                    if let Err(reason) = self.request_repaint(&mut repaints, &mut active_stage, (image.width(), image.height()), &mut writer).await {
+                    // for its spacing (task 3.8), and pixels the render
+                    // thread lost while the host sends nothing (task 7.2,
+                    // from the 7.1 review): an idle host is asked too.
+                    if let Err(reason) = self.repaint_unpaid(&mut graphics_drain, &mut repaints, &mut active_stage, (image.width(), image.height()), &mut writer).await {
                         return reason;
                     }
                     self.network = network_sampler.as_mut().map(|s| s.sample(tokio::time::Instant::now()));

@@ -951,15 +951,17 @@ impl CodecErrorPolicy {
     /// rdp-h264-zero-copy, task 3.7): what the handler reports for a bitmap
     /// upstream decoded (the codec for the details and the overlay, the
     /// decode-success signal, the drawn rectangles `rects` of surface
-    /// `surface_id`), with its graphics frame counted under conversion on
-    /// the GPU.
+    /// `surface_id`), with its graphics frame counted under `path`:
+    /// conversion on the GPU for planes, no copy for a hardware decoder's
+    /// surface (task 7.2).
     pub fn note_gpu_picture(
         &self,
         codec: Codec1Type,
+        path: PicturePath,
         surface_id: u16,
         rects: &[ironrdp_pdu::geometry::ExclusiveRectangle],
     ) {
-        self.note_delivered(codec, PicturePath::GpuConversion);
+        self.note_delivered(codec, path);
         self.note_surface_draw(surface_id, rects);
     }
 
@@ -2308,28 +2310,42 @@ mod tests {
                 path: PicturePath::GpuConversion,
                 reason: PictureReason::Requested,
             }));
+        let gpu = |path| {
+            policy.note_gpu_picture(Codec1Type::Avc420, path, 1, std::slice::from_ref(&rect));
+        };
         // All on the GPU.
-        policy.note_gpu_picture(Codec1Type::Avc420, 1, std::slice::from_ref(&rect));
-        policy.note_gpu_picture(Codec1Type::Avc420, 1, std::slice::from_ref(&rect));
+        gpu(PicturePath::GpuConversion);
+        gpu(PicturePath::GpuConversion);
         policy.note_frame_complete();
         // Mixed, in both orders.
-        policy.note_gpu_picture(Codec1Type::Avc420, 1, std::slice::from_ref(&rect));
+        gpu(PicturePath::GpuConversion);
         policy.note_bitmap_delivered(Codec1Type::Avc420);
         policy.note_frame_complete();
         policy.note_bitmap_delivered(Codec1Type::Avc420);
-        policy.note_gpu_picture(Codec1Type::Avc420, 1, std::slice::from_ref(&rect));
+        gpu(PicturePath::GpuConversion);
         policy.note_frame_complete();
         // All on the CPU, and a frame with a GPU picture besides ClearCodec.
         policy.note_bitmap_delivered(Codec1Type::Avc420);
         policy.note_frame_complete();
         policy.note_bitmap_delivered(Codec1Type::ClearCodec);
-        policy.note_gpu_picture(Codec1Type::Avc420, 1, std::slice::from_ref(&rect));
+        gpu(PicturePath::GpuConversion);
+        policy.note_frame_complete();
+        // Task 7.2: a hardware decoder's surfaces count under no copy, unless
+        // a picture of the frame cost more.
+        gpu(PicturePath::NoCopy);
+        gpu(PicturePath::NoCopy);
+        policy.note_frame_complete();
+        gpu(PicturePath::NoCopy);
+        gpu(PicturePath::GpuConversion);
+        policy.note_frame_complete();
+        gpu(PicturePath::NoCopy);
+        policy.note_bitmap_delivered(Codec1Type::Avc420);
         policy.note_frame_complete();
 
         let counts = policy.h264_counts();
-        assert_eq!(counts.frames(PicturePath::GpuConversion), 2);
-        assert_eq!(counts.frames(PicturePath::CpuConversion), 3);
-        assert_eq!(counts.frames(PicturePath::NoCopy), 0);
+        assert_eq!(counts.frames(PicturePath::GpuConversion), 3);
+        assert_eq!(counts.frames(PicturePath::CpuConversion), 4);
+        assert_eq!(counts.frames(PicturePath::NoCopy), 1);
         let activity = policy.take_graphics_activity();
         assert!(
             activity.bitmap_delivered,

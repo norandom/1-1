@@ -13,7 +13,6 @@ use ironrdp_egfx::pdu::{
 use super::*;
 use crate::rdp::codec_policy::CodecPolicy;
 use crate::rdp::h264::picture::PictureReason;
-use crate::renderer::picture::PicturePath;
 use crate::renderer::session_picture::testing::{i420, output_rect, surface_rect as srect};
 use crate::renderer::shared_frame::MAX_QUEUED_PICTURES;
 use crate::store::connections::GraphicsChoice;
@@ -124,7 +123,10 @@ fn policy() -> Arc<CodecErrorPolicy> {
 }
 
 fn mode(store: &Arc<SharedFrame>) -> GpuMode {
-    let mut gpu = GpuMode::new(PictureSink::new(Arc::downgrade(store), policy()));
+    let mut gpu = GpuMode::new(
+        PictureSink::new(Arc::downgrade(store), policy()),
+        PictureOutput::Planes,
+    );
     gpu.output_reset(u32::from(W), u32::from(H));
     for pdu in [
         GfxPdu::CreateSurface(CreateSurfacePdu {
@@ -310,15 +312,14 @@ fn updates_the_gpu_cannot_show_as_upstream_take_the_cpu_mode() {
         declined(&mut gpu, &pieces, Picture::Planes(short)),
         CpuBecause::Planes
     );
-    // Task 7.1: a decoder's surface takes the CPU mode until task 7.2.
-    let surface = crate::renderer::session_picture::testing::FakeSurface::new(i420(
-        u32::from(W),
-        u32::from(H),
-        1,
-    ));
+    // Task 7.2: a decoder's surface is held to the matrix it announces, as
+    // planes are to theirs.
+    let mut other_matrix = i420(u32::from(W), u32::from(H), 1);
+    other_matrix.matrix = YuvMatrix::Bt601Limited;
+    let surface = crate::renderer::session_picture::testing::FakeSurface::new(other_matrix);
     assert_eq!(
         declined(&mut gpu, &pieces, Picture::Surface(Box::new(surface))),
-        CpuBecause::Surface
+        CpuBecause::Planes
     );
     let off = [piece(
         wire(8, 8, 16, 16),
@@ -328,7 +329,10 @@ fn updates_the_gpu_cannot_show_as_upstream_take_the_cpu_mode() {
     assert_eq!(declined(&mut gpu, &[], picture(1)), CpuBecause::Nothing);
     assert_eq!(
         declined(
-            &mut GpuMode::new(PictureSink::new(Arc::downgrade(&store), policy())),
+            &mut GpuMode::new(
+                PictureSink::new(Arc::downgrade(&store), policy()),
+                PictureOutput::Planes,
+            ),
             &pieces,
             picture(1)
         ),
@@ -475,7 +479,10 @@ fn a_forwarded_command_needs_care_only_where_pixels_are_held() {
 /// A GPU mode for a store of `width` x `height` on an output of the same
 /// size, with surface 1 of that size mapped at the origin.
 fn mode_on(store: &Arc<SharedFrame>, width: u16, height: u16) -> GpuMode {
-    let mut gpu = GpuMode::new(PictureSink::new(Arc::downgrade(store), policy()));
+    let mut gpu = GpuMode::new(
+        PictureSink::new(Arc::downgrade(store), policy()),
+        PictureOutput::Planes,
+    );
     gpu.output_reset(u32::from(width), u32::from(height));
     for pdu in [
         GfxPdu::CreateSurface(CreateSurfacePdu {
@@ -1044,7 +1051,10 @@ fn the_caps_cost_this_much() {
     use std::time::Instant;
     let side: u16 = 128;
     let store = SharedFrame::new(u32::from(side) * 2, u32::from(side));
-    let mut gpu = GpuMode::new(PictureSink::new(Arc::downgrade(&store), policy()));
+    let mut gpu = GpuMode::new(
+        PictureSink::new(Arc::downgrade(&store), policy()),
+        PictureOutput::Planes,
+    );
     gpu.output_reset(u32::from(side) * 2, u32::from(side));
     for (id, x) in [(1, 0), (2, u32::from(side))] {
         gpu.after_forward(&GfxPdu::CreateSurface(CreateSurfacePdu {

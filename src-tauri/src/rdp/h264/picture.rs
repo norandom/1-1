@@ -11,14 +11,16 @@
 //! `PlanesDecoder` makes any upstream decoder one (requirements 2.2, 7.1).
 
 use std::fmt;
+use std::sync::Weak;
 
 use ironrdp_egfx::decode::{DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
 
 use crate::rdp::codec_policy::CodecPolicy;
 use crate::rdp::h264::connection::ReadyDecoder;
-use crate::renderer::display_path::{self, Platform};
+use crate::renderer::display_path::{self, Platform, RenderAdapter, Showing};
+use crate::renderer::import::ImportError;
 use crate::renderer::picture::{Picture, PicturePath};
-use crate::renderer::shared_frame::ReadBackError;
+use crate::renderer::shared_frame::{ReadBackError, SharedFrame};
 use crate::renderer::yuv::{Chroma, YuvFrame, YuvMatrix};
 use crate::store::connections::GraphicsChoice;
 
@@ -98,10 +100,6 @@ pub enum PictureOutput {
     /// with read-back.
     Planes,
     /// Surfaces of a hardware decoder, on the GPU.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the hardware decoders of step 2 yield surfaces")
-    )]
     Surfaces,
 }
 
@@ -111,25 +109,19 @@ pub trait PictureDecoder: Send {
     fn decode(&mut self, access_unit: &[u8]) -> DecoderResult<Picture>;
 
     /// The name the session details show.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the details take the name from the connection")
-    )]
     fn name(&self) -> &str;
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the hardware decoders of step 2 yield surfaces")
-    )]
+    /// What it hands over now.
     fn output(&self) -> PictureOutput;
 
-    /// Asks for planes from now on; a decoder that only has planes ignores
-    /// it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the hardware decoders of step 2 yield surfaces")
-    )]
-    fn use_planes(&mut self);
+    /// Asks for planes from the next access unit on, for good (spec
+    /// rdp-h264-zero-copy, task 7.2): the layer could not import the
+    /// decoder's surfaces, or nothing takes them any more. Says what the
+    /// decoder hands over from then on: a decoder that cannot hand over
+    /// planes answers [`PictureOutput::Surfaces`], and its surfaces are
+    /// downloaded where planes are needed. A decoder of planes answers
+    /// [`PictureOutput::Planes`] and changes nothing.
+    fn use_planes(&mut self) -> PictureOutput;
 
     /// Finishes starting the decoder and says whether it can decode, as
     /// upstream's `H264Decoder::wait_until_ready`. Called once when the
@@ -148,10 +140,6 @@ pub trait PictureDecoder: Send {
 /// Any upstream decoder that returns planes (Cisco's, VA-API with
 /// read-back) as a picture decoder.
 pub struct PlanesDecoder {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the details take the name from the connection")
-    )]
     name: String,
     decoder: Box<dyn H264Decoder>,
 }
@@ -200,7 +188,9 @@ impl PictureDecoder for PlanesDecoder {
         PictureOutput::Planes
     }
 
-    fn use_planes(&mut self) {}
+    fn use_planes(&mut self) -> PictureOutput {
+        PictureOutput::Planes
+    }
 
     fn wait_until_ready(&mut self) -> bool {
         self.decoder.wait_until_ready()
@@ -306,6 +296,28 @@ impl PictureDefaults {
     }
 }
 
+/// Whether the layer could import the decoder surfaces of a session
+/// (requirement 3.5), as the session's frame store recorded it (spec
+/// rdp-h264-zero-copy, task 7.2). The store keeps the first failure for the
+/// session's life, so a connection after a reconnect knows it too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Imports {
+    /// No import failed: none was tried, or every one worked.
+    NoneFailed,
+    /// The first import that failed: no copy is over for the session.
+    Failed(ImportError),
+}
+
+impl Imports {
+    /// What `store` recorded; nothing failed without a store.
+    pub fn of(store: Option<&SharedFrame>) -> Self {
+        match store.and_then(SharedFrame::import_failure) {
+            Some(error) => Self::Failed(error),
+            None => Self::NoneFailed,
+        }
+    }
+}
+
 /// Everything the picture path is chosen from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PictureFacts {
@@ -316,6 +328,8 @@ pub struct PictureFacts {
     pub output: PictureOutput,
     pub defaults: PictureDefaults,
     pub requested: PictureOverride,
+    /// Whether an import of the session's decoder surfaces failed.
+    pub imports: Imports,
 }
 
 /// The facts of a connection that do not depend on its graphics: known
@@ -325,26 +339,44 @@ pub struct PictureConditions {
     pub display: display_path::Path,
     pub requested: PictureOverride,
     pub defaults: PictureDefaults,
+    /// The adapter that renders the native layer, on which a hardware
+    /// decoder is made (task 7.2).
+    pub adapter: RenderAdapter,
+    /// Whether the session has a frame store on the native layer.
+    pub store: FrameStore,
+    /// Whether an import of a decoder surface failed in that store.
+    pub imports: Imports,
 }
 
 impl PictureConditions {
-    /// The conditions of a connection shown by `display` on this platform,
-    /// with `ONE_ONE_H264_PICTURE` as it is now.
-    pub fn for_connection(display: display_path::Path) -> Self {
+    /// The conditions of a connection shown as `showing` says, on this
+    /// platform, with `ONE_ONE_H264_PICTURE` as it is now, for a session
+    /// whose frame store on the native layer is `store`.
+    pub fn for_connection(showing: Showing, store: Option<&Weak<SharedFrame>>) -> Self {
+        let store = store.and_then(Weak::upgrade);
         Self {
-            display,
+            display: showing.path,
             requested: PictureOverride::from_env(),
             defaults: PictureDefaults::of(Platform::current()),
+            adapter: showing.adapter,
+            store: store
+                .as_ref()
+                .map_or(FrameStore::Absent, |_| FrameStore::Present),
+            imports: Imports::of(store.as_deref()),
         }
     }
 
-    /// The canvas with this platform's defaults and no override.
+    /// The canvas with this platform's defaults and no override, no
+    /// adapter and no frame store.
     #[cfg(test)]
     pub fn canvas() -> Self {
         Self {
             display: display_path::Path::Canvas,
             requested: PictureOverride::Defaults,
             defaults: PictureDefaults::of(Platform::current()),
+            adapter: RenderAdapter::NotYet,
+            store: FrameStore::Absent,
+            imports: Imports::NoneFailed,
         }
     }
 
@@ -355,7 +387,71 @@ impl PictureConditions {
             output,
             defaults: self.defaults,
             requested: self.requested,
+            imports: self.imports,
         }
+    }
+
+    /// Whether the decoder search of a connection with `codec` in force
+    /// tries the platform's hardware decoder first, and on which adapter
+    /// (requirements 3.4, 4.1; task 7.2). It does where no copy would be the
+    /// path for a decoder of surfaces, and only there: the canvas,
+    /// `ONE_ONE_H264_PICTURE`, the platform's defaults and an import that
+    /// failed in the session's store decide that, as for every path
+    /// ([`choose_picture_path`]). Even then it does not for AVC444, which the
+    /// GPU does not take yet (task 4.2), without a frame store to send
+    /// surfaces to, or before the layer has made its device on an adapter.
+    pub fn hardware_search(self, codec: H264Codec) -> HardwareSearch {
+        let chosen = choose_picture_path(&self.facts(codec, PictureOutput::Surfaces));
+        if chosen.path != PicturePath::NoCopy {
+            return HardwareSearch::Skip(Skipped::NotChosen);
+        }
+        match (codec, self.store, self.adapter) {
+            (H264Codec::Avc444, _, _) => HardwareSearch::Skip(Skipped::Avc444),
+            (H264Codec::Avc420, FrameStore::Absent, _) => {
+                HardwareSearch::Skip(Skipped::NoFrameStore)
+            }
+            (H264Codec::Avc420, FrameStore::Present, RenderAdapter::NotYet) => {
+                HardwareSearch::Skip(Skipped::NoAdapter)
+            }
+            (H264Codec::Avc420, FrameStore::Present, adapter) => HardwareSearch::Try(adapter),
+        }
+    }
+}
+
+/// Whether a connection's decoder search tries the platform's hardware
+/// decoder first ([`PictureConditions::hardware_search`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HardwareSearch {
+    /// First the hardware decoder made for this adapter, then, if it cannot
+    /// be made, the decoders of `rdp-terminal-graphics`.
+    Try(RenderAdapter),
+    /// Only the decoders of `rdp-terminal-graphics`.
+    Skip(Skipped),
+}
+
+/// Why a connection's decoder search does not try the hardware decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Skipped {
+    /// No copy is not the path: the canvas shows the session,
+    /// `ONE_ONE_H264_PICTURE` or the defaults ask for another, or an import
+    /// failed in the session's frame store.
+    NotChosen,
+    /// AVC444 is in force, which the GPU does not take yet (task 4.2).
+    Avc444,
+    /// The session has no frame store on the native layer.
+    NoFrameStore,
+    /// The native layer has not made its device yet, so no adapter is known.
+    NoAdapter,
+}
+
+impl fmt::Display for Skipped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotChosen => "no copy is not the path for this connection",
+            Self::Avc444 => "AVC444 is not converted on the GPU yet",
+            Self::NoFrameStore => "the session has no frame store on the native layer",
+            Self::NoAdapter => "the native layer has no GPU device yet",
+        })
     }
 }
 
@@ -372,9 +468,10 @@ pub enum PictureReason {
     NoDecoderSurfaces,
     /// The platform's default for this codec.
     PlatformDefault(H264Codec),
-    /// This path was chosen, but 1-1 cannot take it yet: the pictures take
-    /// the next path that is built.
-    NotBuilt(PicturePath),
+    /// The layer could not import the hardware decoder's pictures
+    /// (requirement 3.5): the pictures are planes, converted on the GPU
+    /// (task 7.2). Kept by the session's frame store for the session's life.
+    ImportFailed(ImportError),
     /// The pictures of this codec are not converted on the GPU yet (AVC444
     /// until task 4.2): the tap converts them on the CPU.
     NotBuiltFor(H264Codec),
@@ -394,7 +491,12 @@ impl fmt::Display for PictureReason {
             Self::Requested => write!(f, "chosen with {PICTURE_ENV}"),
             Self::NoDecoderSurfaces => f.write_str("the decoder hands over planes in main memory"),
             Self::PlatformDefault(codec) => write!(f, "the default for {codec} on this platform"),
-            Self::NotBuilt(chosen) => write!(f, "{chosen} is not built yet"),
+            Self::ImportFailed(error) => {
+                write!(
+                    f,
+                    "the layer could not import the decoder's pictures ({error})"
+                )
+            }
             Self::NotBuiltFor(codec) => write!(f, "{codec} is not converted on the GPU yet"),
             Self::RgbaOnly => f.write_str("the decoder returns RGBA only"),
             Self::NoFrameStore => f.write_str("the session has no frame store on the native layer"),
@@ -484,37 +586,61 @@ pub struct PictureChoice {
 }
 
 impl PictureChoice {
-    /// The path the pictures of a connection with `codec` in force take when
-    /// it starts, for the session's details (requirement 6.1); the graphics
-    /// channel is set up for the path chosen
-    /// (`egfx::GraphicsProcessor::for_picture`).
+    /// The path the pictures of a connection with `codec` in force, from a
+    /// decoder that hands over `output`, take when it starts, for the
+    /// session's details (requirement 6.1); the graphics channel is set up
+    /// for the path chosen (`egfx::GraphicsProcessor::for_picture`).
     ///
-    /// Conversion on the GPU is built for AVC420 (task 3.7): the tap sends
-    /// the pictures to the session's frame store, so the path needs one.
-    /// AVC444 pictures are converted on the CPU until task 4.2, and no copy
-    /// (step 2) is not built: chosen, it falls to conversion on the GPU, the
-    /// next path of requirement 4.1. A connection that leaves the GPU later
-    /// reports [`Self::left_gpu`].
-    pub fn in_effect(self, codec: H264Codec, store: FrameStore) -> Self {
+    /// Conversion on the GPU is built for AVC420 (task 3.7), and no copy for
+    /// AVC420 from a decoder of surfaces (task 7.2): the tap sends the
+    /// pictures to the session's frame store, so both need one. AVC444
+    /// pictures are converted on the CPU until task 4.2. No copy chosen for
+    /// a decoder of planes falls to conversion on the GPU, the next path of
+    /// requirement 4.1. A connection that leaves the GPU later reports
+    /// [`Self::left_gpu`], one whose surfaces did not import
+    /// [`Self::import_failed`].
+    pub fn in_effect(self, codec: H264Codec, store: FrameStore, output: PictureOutput) -> Self {
         let cpu = |reason| Self {
             path: PicturePath::CpuConversion,
             reason,
         };
-        match (self.path, codec, store) {
-            (PicturePath::CpuConversion, _, _) => self,
-            (PicturePath::GpuConversion | PicturePath::NoCopy, H264Codec::Avc444, _) => {
+        match (self.path, codec, store, output) {
+            (PicturePath::CpuConversion, _, _, _) => self,
+            (PicturePath::GpuConversion | PicturePath::NoCopy, H264Codec::Avc444, _, _) => {
                 cpu(PictureReason::NotBuiltFor(H264Codec::Avc444))
             }
             (
                 PicturePath::GpuConversion | PicturePath::NoCopy,
                 H264Codec::Avc420,
                 FrameStore::Absent,
+                _,
             ) => cpu(PictureReason::NoFrameStore),
-            (PicturePath::GpuConversion, H264Codec::Avc420, FrameStore::Present) => self,
-            (PicturePath::NoCopy, H264Codec::Avc420, FrameStore::Present) => Self {
+            (PicturePath::GpuConversion, H264Codec::Avc420, FrameStore::Present, _)
+            | (
+                PicturePath::NoCopy,
+                H264Codec::Avc420,
+                FrameStore::Present,
+                PictureOutput::Surfaces,
+            ) => self,
+            (
+                PicturePath::NoCopy,
+                H264Codec::Avc420,
+                FrameStore::Present,
+                PictureOutput::Planes,
+            ) => Self {
                 path: PicturePath::GpuConversion,
-                reason: PictureReason::NotBuilt(PicturePath::NoCopy),
+                reason: PictureReason::NoDecoderSurfaces,
             },
+        }
+    }
+
+    /// The path once the layer could not import a connection's decoder
+    /// surfaces (`error`, requirement 3.5): conversion on the GPU, of the
+    /// planes the decoder hands over from then on (task 7.2).
+    pub fn import_failed(error: ImportError) -> Self {
+        Self {
+            path: PicturePath::GpuConversion,
+            reason: PictureReason::ImportFailed(error),
         }
     }
 
@@ -551,34 +677,39 @@ impl fmt::Display for PictureChoice {
 /// The picture path for these facts: no copy, then conversion on the GPU,
 /// then today's path (requirement 4.1). The canvas always keeps today's
 /// path (requirement 2.4); on the native layer `ONE_ONE_H264_PICTURE`
-/// decides when set, otherwise the codec's defaults on this platform.
+/// decides when set, otherwise the codec's defaults on this platform. No
+/// copy needs surfaces the layer imports: with planes, or once an import
+/// failed in the session's store (requirement 3.5), the path is the next
+/// one, saying why.
 pub fn choose_picture_path(facts: &PictureFacts) -> PictureChoice {
     let choice = |path, reason| PictureChoice { path, reason };
     if facts.display == display_path::Path::Canvas {
         return choice(PicturePath::CpuConversion, PictureReason::Canvas);
     }
-    match (facts.requested, facts.output) {
-        (PictureOverride::Cpu, _) => choice(PicturePath::CpuConversion, PictureReason::Requested),
-        (PictureOverride::Convert, _) => {
-            choice(PicturePath::GpuConversion, PictureReason::Requested)
-        }
-        (PictureOverride::NoCopy, PictureOutput::Surfaces) => {
-            choice(PicturePath::NoCopy, PictureReason::Requested)
-        }
-        (PictureOverride::NoCopy, PictureOutput::Planes) => {
-            choice(PicturePath::GpuConversion, PictureReason::NoDecoderSurfaces)
-        }
-        (PictureOverride::Defaults, output) => {
+    // Why no copy cannot be the path, if it cannot.
+    let no_surfaces = match (facts.imports, facts.output) {
+        (Imports::Failed(error), _) => Some(PictureReason::ImportFailed(error)),
+        (Imports::NoneFailed, PictureOutput::Planes) => Some(PictureReason::NoDecoderSurfaces),
+        (Imports::NoneFailed, PictureOutput::Surfaces) => None,
+    };
+    match facts.requested {
+        PictureOverride::Cpu => choice(PicturePath::CpuConversion, PictureReason::Requested),
+        PictureOverride::Convert => choice(PicturePath::GpuConversion, PictureReason::Requested),
+        PictureOverride::NoCopy => match no_surfaces {
+            None => choice(PicturePath::NoCopy, PictureReason::Requested),
+            Some(reason) => choice(PicturePath::GpuConversion, reason),
+        },
+        PictureOverride::Defaults => {
             let steps = facts.defaults.for_codec(facts.codec);
             // Why the path is not no copy, when it is not.
-            let reason = match (steps.no_copy, output) {
-                (Adoption::Adopted, PictureOutput::Surfaces) => {
+            let reason = match (steps.no_copy, no_surfaces) {
+                (Adoption::Adopted, None) => {
                     return choice(
                         PicturePath::NoCopy,
                         PictureReason::PlatformDefault(facts.codec),
                     );
                 }
-                (Adoption::Adopted, PictureOutput::Planes) => PictureReason::NoDecoderSurfaces,
+                (Adoption::Adopted, Some(reason)) => reason,
                 (Adoption::NotAdopted, _) => PictureReason::PlatformDefault(facts.codec),
             };
             match steps.conversion {
@@ -607,6 +738,10 @@ mod tests {
         PictureOverride::NoCopy,
     ];
     const ADOPTIONS: [Adoption; 2] = [Adoption::Adopted, Adoption::NotAdopted];
+    const IMPORTS: [Imports; 2] = [
+        Imports::NoneFailed,
+        Imports::Failed(ImportError::NotSupported),
+    ];
 
     fn flipped(adoption: Adoption) -> Adoption {
         match adoption {
@@ -651,13 +786,16 @@ mod tests {
                 for output in OUTPUTS {
                     for requested in OVERRIDES {
                         for steps in all_step_defaults() {
-                            all.push(PictureFacts {
-                                display,
-                                codec,
-                                output,
-                                defaults: defaults(codec, steps),
-                                requested,
-                            });
+                            for imports in IMPORTS {
+                                all.push(PictureFacts {
+                                    display,
+                                    codec,
+                                    output,
+                                    defaults: defaults(codec, steps),
+                                    requested,
+                                    imports,
+                                });
+                            }
                         }
                     }
                 }
@@ -686,25 +824,30 @@ mod tests {
     }
 
     // Requirement 4.3: on the native layer the variable decides over the
-    // defaults; `nocopy` goes on to step 1 without surfaces.
+    // defaults; `nocopy` goes on to step 1 without surfaces, or once an
+    // import failed in the session (requirement 3.5, task 7.2).
     #[test]
     fn on_the_native_layer_the_variable_wins_over_the_defaults() {
         let native = all_facts()
             .into_iter()
             .filter(|f| f.display == Path::Native);
         for facts in native {
-            let expected = match (facts.requested, facts.output) {
-                (PictureOverride::Defaults, _) => continue,
-                (PictureOverride::Cpu, _) => {
+            let expected = match (facts.requested, facts.output, facts.imports) {
+                (PictureOverride::Defaults, _, _) => continue,
+                (PictureOverride::Cpu, _, _) => {
                     choice(PicturePath::CpuConversion, PictureReason::Requested)
                 }
-                (PictureOverride::Convert, _) => {
+                (PictureOverride::Convert, _, _) => {
                     choice(PicturePath::GpuConversion, PictureReason::Requested)
                 }
-                (PictureOverride::NoCopy, PictureOutput::Surfaces) => {
+                (PictureOverride::NoCopy, _, Imports::Failed(error)) => choice(
+                    PicturePath::GpuConversion,
+                    PictureReason::ImportFailed(error),
+                ),
+                (PictureOverride::NoCopy, PictureOutput::Surfaces, Imports::NoneFailed) => {
                     choice(PicturePath::NoCopy, PictureReason::Requested)
                 }
-                (PictureOverride::NoCopy, PictureOutput::Planes) => {
+                (PictureOverride::NoCopy, PictureOutput::Planes, Imports::NoneFailed) => {
                     choice(PicturePath::GpuConversion, PictureReason::NoDecoderSurfaces)
                 }
             };
@@ -730,6 +873,7 @@ mod tests {
             (Planes, NotAdopted, Adopted, GpuConversion, true),
             (Planes, NotAdopted, NotAdopted, CpuConversion, true),
         ];
+        let failed = ImportError::NoHandle;
         for codec in CODECS {
             for (output, no_copy, conversion, path, by_default) in table {
                 let facts = PictureFacts {
@@ -744,6 +888,7 @@ mod tests {
                         },
                     ),
                     requested: PictureOverride::Defaults,
+                    imports: Imports::NoneFailed,
                 };
                 let reason = if by_default {
                     PictureReason::PlatformDefault(codec)
@@ -754,6 +899,27 @@ mod tests {
                     choose_picture_path(&facts),
                     choice(path, reason),
                     "{facts:?}"
+                );
+                // Task 7.2: after a failed import, surfaces are as good as
+                // planes, and the reason says why.
+                let after_failure = PictureFacts {
+                    imports: Imports::Failed(failed),
+                    ..facts
+                };
+                let (path, reason) = match no_copy {
+                    NotAdopted => (path, PictureReason::PlatformDefault(codec)),
+                    Adopted => (
+                        match conversion {
+                            Adopted => GpuConversion,
+                            NotAdopted => CpuConversion,
+                        },
+                        PictureReason::ImportFailed(failed),
+                    ),
+                };
+                assert_eq!(
+                    choose_picture_path(&after_failure),
+                    choice(path, reason),
+                    "{after_failure:?}"
                 );
             }
         }
@@ -772,21 +938,24 @@ mod tests {
         for platform in platforms {
             for codec in CODECS {
                 for output in OUTPUTS {
-                    let facts = PictureFacts {
-                        display: Path::Native,
-                        codec,
-                        output,
-                        defaults: PictureDefaults::of(platform),
-                        requested: PictureOverride::Defaults,
-                    };
-                    assert_eq!(
-                        choose_picture_path(&facts),
-                        choice(
-                            PicturePath::CpuConversion,
-                            PictureReason::PlatformDefault(codec)
-                        ),
-                        "{platform:?} {codec:?} {output:?}"
-                    );
+                    for imports in IMPORTS {
+                        let facts = PictureFacts {
+                            display: Path::Native,
+                            codec,
+                            output,
+                            defaults: PictureDefaults::of(platform),
+                            requested: PictureOverride::Defaults,
+                            imports,
+                        };
+                        assert_eq!(
+                            choose_picture_path(&facts),
+                            choice(
+                                PicturePath::CpuConversion,
+                                PictureReason::PlatformDefault(codec)
+                            ),
+                            "{platform:?} {codec:?} {output:?} {imports:?}"
+                        );
+                    }
                 }
             }
         }
@@ -856,20 +1025,27 @@ mod tests {
                 choice(PicturePath::NoCopy, PictureReason::Requested),
                 "no copy (chosen with ONE_ONE_H264_PICTURE)",
             ),
+            (
+                PictureChoice::import_failed(ImportError::NotSupported),
+                "conversion on the GPU (the layer could not import the decoder's pictures (the \
+                 layer cannot import decoder pictures on this platform yet))",
+            ),
         ];
         for (choice, line) in cases {
             assert_eq!(choice.to_string(), line);
         }
     }
 
-    // Requirement 6.1 (task 3.7): conversion on the GPU is in effect for
-    // AVC420 on a session with a frame store; AVC444 is converted on the CPU
-    // until task 4.2, a session without a store converts on the CPU, no copy
-    // falls to conversion on the GPU, and today's path stays as chosen. Each
-    // says why.
+    // Requirement 6.1 (tasks 3.7 and 7.2): conversion on the GPU is in
+    // effect for AVC420 on a session with a frame store, and no copy where
+    // the decoder hands over surfaces; AVC444 is converted on the CPU until
+    // task 4.2, a session without a store converts on the CPU, no copy from
+    // a decoder of planes falls to conversion on the GPU, and today's path
+    // stays as chosen. Each says why.
     #[test]
     fn in_effect_avc420_with_a_frame_store_is_converted_on_the_gpu() {
         use FrameStore::{Absent, Present};
+        use PictureOutput::{Planes, Surfaces};
         let reasons = [
             PictureReason::Canvas,
             PictureReason::Requested,
@@ -882,58 +1058,194 @@ mod tests {
             let no_copy = choice(PicturePath::NoCopy, reason);
             for codec in [H264Codec::Avc420, H264Codec::Avc444] {
                 for store in [Present, Absent] {
-                    assert_eq!(cpu.in_effect(codec, store), cpu, "{cpu}");
+                    for output in OUTPUTS {
+                        assert_eq!(cpu.in_effect(codec, store, output), cpu, "{cpu}");
+                    }
                 }
             }
-            assert_eq!(gpu.in_effect(H264Codec::Avc420, Present), gpu);
+            for output in OUTPUTS {
+                assert_eq!(gpu.in_effect(H264Codec::Avc420, Present, output), gpu);
+            }
             assert_eq!(
-                no_copy.in_effect(H264Codec::Avc420, Present),
-                choice(
-                    PicturePath::GpuConversion,
-                    PictureReason::NotBuilt(PicturePath::NoCopy)
-                )
+                no_copy.in_effect(H264Codec::Avc420, Present, Surfaces),
+                no_copy
+            );
+            assert_eq!(
+                no_copy.in_effect(H264Codec::Avc420, Present, Planes),
+                choice(PicturePath::GpuConversion, PictureReason::NoDecoderSurfaces)
             );
             for chosen in [gpu, no_copy] {
-                assert_eq!(
-                    chosen.in_effect(H264Codec::Avc420, Absent),
-                    choice(PicturePath::CpuConversion, PictureReason::NoFrameStore),
-                    "{chosen}"
-                );
-                for store in [Present, Absent] {
+                for output in OUTPUTS {
                     assert_eq!(
-                        chosen.in_effect(H264Codec::Avc444, store),
-                        choice(
-                            PicturePath::CpuConversion,
-                            PictureReason::NotBuiltFor(H264Codec::Avc444)
-                        ),
+                        chosen.in_effect(H264Codec::Avc420, Absent, output),
+                        choice(PicturePath::CpuConversion, PictureReason::NoFrameStore),
                         "{chosen}"
                     );
+                    for store in [Present, Absent] {
+                        assert_eq!(
+                            chosen.in_effect(H264Codec::Avc444, store, output),
+                            choice(
+                                PicturePath::CpuConversion,
+                                PictureReason::NotBuiltFor(H264Codec::Avc444)
+                            ),
+                            "{chosen}"
+                        );
+                    }
                 }
             }
         }
         let requested = choice(PicturePath::GpuConversion, PictureReason::Requested);
+        let no_copy = choice(PicturePath::NoCopy, PictureReason::Requested);
         let lines = [
             (
-                requested.in_effect(H264Codec::Avc420, Present),
+                requested.in_effect(H264Codec::Avc420, Present, Planes),
                 "conversion on the GPU (chosen with ONE_ONE_H264_PICTURE)",
             ),
             (
-                choice(PicturePath::NoCopy, PictureReason::Requested)
-                    .in_effect(H264Codec::Avc420, Present),
-                "conversion on the GPU (no copy is not built yet)",
+                no_copy.in_effect(H264Codec::Avc420, Present, Surfaces),
+                "no copy (chosen with ONE_ONE_H264_PICTURE)",
             ),
             (
-                requested.in_effect(H264Codec::Avc444, Present),
+                no_copy.in_effect(H264Codec::Avc420, Present, Planes),
+                "conversion on the GPU (the decoder hands over planes in main memory)",
+            ),
+            (
+                requested.in_effect(H264Codec::Avc444, Present, Planes),
                 "conversion on the CPU (AVC444 is not converted on the GPU yet)",
             ),
             (
-                requested.in_effect(H264Codec::Avc420, Absent),
+                requested.in_effect(H264Codec::Avc420, Absent, Planes),
                 "conversion on the CPU (the session has no frame store on the native layer)",
             ),
         ];
         for (choice, line) in lines {
             assert_eq!(choice.to_string(), line);
         }
+    }
+
+    // Task 7.2 (requirements 3.4, 4.1): the decoder search tries the
+    // hardware decoder exactly where no copy would be the path for a decoder
+    // of surfaces, on AVC420, with a frame store and a known adapter.
+    #[test]
+    fn the_hardware_decoder_is_tried_only_where_no_copy_would_be_the_path() {
+        use FrameStore::{Absent, Present};
+        let adapters = [RenderAdapter::NotYet, RenderAdapter::Unnamed];
+        for display in DISPLAYS {
+            for requested in OVERRIDES {
+                for steps in all_step_defaults() {
+                    for imports in IMPORTS {
+                        for store in [Present, Absent] {
+                            for adapter in adapters {
+                                for codec in CODECS {
+                                    let conditions = PictureConditions {
+                                        display,
+                                        requested,
+                                        defaults: defaults(codec, steps),
+                                        adapter,
+                                        store,
+                                        imports,
+                                    };
+                                    let no_copy = choose_picture_path(
+                                        &conditions.facts(codec, PictureOutput::Surfaces),
+                                    )
+                                    .path
+                                        == PicturePath::NoCopy;
+                                    let expected = match (no_copy, codec, store, adapter) {
+                                        (false, _, _, _) => {
+                                            HardwareSearch::Skip(Skipped::NotChosen)
+                                        }
+                                        (true, H264Codec::Avc444, _, _) => {
+                                            HardwareSearch::Skip(Skipped::Avc444)
+                                        }
+                                        (true, H264Codec::Avc420, Absent, _) => {
+                                            HardwareSearch::Skip(Skipped::NoFrameStore)
+                                        }
+                                        (
+                                            true,
+                                            H264Codec::Avc420,
+                                            Present,
+                                            RenderAdapter::NotYet,
+                                        ) => HardwareSearch::Skip(Skipped::NoAdapter),
+                                        (true, H264Codec::Avc420, Present, adapter) => {
+                                            HardwareSearch::Try(adapter)
+                                        }
+                                    };
+                                    assert_eq!(
+                                        conditions.hardware_search(codec),
+                                        expected,
+                                        "{conditions:?} {codec:?}"
+                                    );
+                                    if let HardwareSearch::Try(_) = expected {
+                                        assert_eq!(display, Path::Native);
+                                        assert_eq!(imports, Imports::NoneFailed);
+                                        assert!(
+                                            requested == PictureOverride::NoCopy
+                                                || (requested == PictureOverride::Defaults
+                                                    && steps.no_copy == Adoption::Adopted)
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // On every platform's defaults, unset: never.
+        let native = PictureConditions {
+            display: Path::Native,
+            store: Present,
+            adapter: RenderAdapter::Unnamed,
+            ..PictureConditions::canvas()
+        };
+        assert_eq!(
+            native.hardware_search(H264Codec::Avc420),
+            HardwareSearch::Skip(Skipped::NotChosen)
+        );
+    }
+
+    // Task 7.2: a connection reads its session's frame store for a failed
+    // import; the store keeps it, so every later connection reads it too.
+    #[test]
+    fn a_connection_reads_the_imports_and_the_adapter_where_it_starts() {
+        let showing = Showing {
+            path: Path::Native,
+            adapter: RenderAdapter::Unnamed,
+        };
+        let without = PictureConditions::for_connection(showing, None);
+        assert_eq!(
+            (
+                without.display,
+                without.adapter,
+                without.store,
+                without.imports
+            ),
+            (
+                Path::Native,
+                RenderAdapter::Unnamed,
+                FrameStore::Absent,
+                Imports::NoneFailed
+            )
+        );
+        let store = SharedFrame::new(4, 4);
+        let weak = std::sync::Arc::downgrade(&store);
+        let fresh = PictureConditions::for_connection(showing, Some(&weak));
+        assert_eq!(
+            (fresh.store, fresh.imports),
+            (FrameStore::Present, Imports::NoneFailed)
+        );
+        store.record_import_failure(ImportError::NoHandle);
+        store.record_import_failure(ImportError::NotSupported);
+        for _ in 0..2 {
+            let after = PictureConditions::for_connection(showing, Some(&weak));
+            assert_eq!(after.imports, Imports::Failed(ImportError::NoHandle));
+        }
+        drop(store);
+        let gone = PictureConditions::for_connection(showing, Some(&weak));
+        assert_eq!(
+            (gone.store, gone.imports),
+            (FrameStore::Absent, Imports::NoneFailed)
+        );
     }
 
     // Requirement 5.4: a connection that leaves the GPU converts on the CPU

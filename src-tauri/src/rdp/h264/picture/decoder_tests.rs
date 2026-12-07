@@ -138,7 +138,7 @@ fn the_adapter_keeps_the_name_and_hands_over_planes() {
     let mut adapter = adapter();
     assert_eq!(adapter.name(), "Test decoder");
     assert_eq!(adapter.output(), PictureOutput::Planes);
-    adapter.use_planes();
+    assert_eq!(adapter.use_planes(), PictureOutput::Planes);
     assert_eq!(adapter.output(), PictureOutput::Planes);
     let Picture::Planes(frame) = adapter.decode(&access_units()[0]).expect("decodes") else {
         panic!("the adapter hands over planes");

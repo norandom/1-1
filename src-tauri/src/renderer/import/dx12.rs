@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{ImportError, ImportedPlanes};
+use crate::renderer::display_path::AdapterLuid;
 use crate::renderer::picture::PictureSize;
 
 /// A picture of the Windows decoder: a texture of its pool and the point of
@@ -160,6 +161,24 @@ impl SharedId {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
+}
+
+/// The LUID of `adapter`, a wgpu adapter on DX12, through which the Windows
+/// decoder finds the same DXGI adapter (task 7.2; the probe of task 8.1 read
+/// it the same way). `None` for an adapter of another backend, or when DXGI
+/// does not describe it.
+pub(in crate::renderer) fn adapter_luid(adapter: &wgpu::Adapter) -> Option<AdapterLuid> {
+    // SAFETY: the guard is used only to read the DXGI adapter's description;
+    // nothing is created, changed or destroyed through it, and it is dropped
+    // at the end of this function, before the adapter.
+    let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() }?;
+    // SAFETY: `raw_adapter` is a live `IDXGIAdapter3`, which wgpu keeps for
+    // the adapter's life; `GetDesc2` only fills a struct it returns.
+    let description = unsafe { hal.raw_adapter().GetDesc2() }.ok()?;
+    Some(AdapterLuid {
+        low: description.AdapterLuid.LowPart,
+        high: description.AdapterLuid.HighPart,
+    })
 }
 
 /// Not supported until task 8.3.

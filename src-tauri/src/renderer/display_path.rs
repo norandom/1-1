@@ -454,6 +454,66 @@ mod tests {
         assert!(stores.stores().is_empty());
     }
 
+    // Spec rdp-h264-zero-copy, task 7.2: the render thread publishes the
+    // layer's adapter once its device is made; a connection reads it with
+    // the path. Before that, after a fallback to the canvas and after the
+    // render thread ended, no adapter renders the layer.
+    #[test]
+    fn the_adapter_is_known_from_the_layers_device_until_the_layer_ends() {
+        let not_yet = |path| Showing {
+            path,
+            adapter: RenderAdapter::NotYet,
+        };
+        for end in [
+            |stores: &DisplayPathState| stores.fall_back(Reason::RuntimeFailure("lost".into())),
+            |stores: &DisplayPathState| stores.renderer_ended(),
+        ] {
+            let stores = DisplayPathState::new(Path::Native, Reason::Available);
+            assert_eq!(stores.showing(), not_yet(Path::Native), "no device yet");
+            stores.publish_adapter(RenderAdapter::Unnamed);
+            assert_eq!(
+                stores.showing(),
+                Showing {
+                    path: Path::Native,
+                    adapter: RenderAdapter::Unnamed,
+                }
+            );
+            end(&stores);
+            assert_eq!(stores.showing().adapter, RenderAdapter::NotYet);
+        }
+        let canvas = DisplayPathState::new(Path::Canvas, Reason::ForcedCanvas);
+        assert_eq!(canvas.showing(), not_yet(Path::Canvas));
+    }
+
+    // Task 7.2: on Windows the layer's adapter is named by its LUID, read
+    // through the hal; the same adapter reads the same LUID, and each
+    // adapter of the system reads its own. Elsewhere it is not named yet.
+    // Skips without an adapter.
+    #[test]
+    fn the_layers_adapter_is_named_by_its_luid_on_windows() {
+        let instance = wgpu::Instance::new(instance_descriptor(layer_backends()));
+        let adapters = pollster::block_on(instance.enumerate_adapters(layer_backends()));
+        if adapters.is_empty() {
+            eprintln!("skipped: no adapter for the layer's backends");
+            return;
+        }
+        let names: Vec<RenderAdapter> = adapters.iter().map(RenderAdapter::of).collect();
+        for (adapter, name) in adapters.iter().zip(&names) {
+            eprintln!("GPU: {} -> {name:?}", adapter.get_info().name);
+            assert_eq!(RenderAdapter::of(adapter), *name, "read twice");
+            #[cfg(windows)]
+            assert!(matches!(name, RenderAdapter::Luid(_)), "{name:?}");
+            #[cfg(not(windows))]
+            assert_eq!(*name, RenderAdapter::Unnamed);
+        }
+        #[cfg(windows)]
+        for (i, a) in names.iter().enumerate() {
+            for b in &names[i + 1..] {
+                assert_ne!(a, b, "two adapters, two LUIDs");
+            }
+        }
+    }
+
     #[test]
     fn closed_sessions_are_pruned_when_another_registers() {
         let stores = DisplayPathState::new(Path::Native, Reason::Available);
@@ -519,6 +579,60 @@ mod tests {
     }
 }
 
+/// The GPU adapter that renders the native layer, as a platform's hardware
+/// H.264 decoder needs to know it (spec rdp-h264-zero-copy, task 7.2): the
+/// decoder makes its pictures on that adapter, because a picture can be
+/// imported only on the adapter that holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderAdapter {
+    /// No adapter renders the layer: the render thread has not made its
+    /// device yet, the canvas shows the sessions, or the layer ended.
+    NotYet,
+    /// The layer renders on an adapter this platform does not name yet:
+    /// macOS and Linux until tasks 9.2 and 10.1 decide what names it (a
+    /// Metal device's registry id; a DRM render node or the Vulkan device's
+    /// ids), and Windows when the adapter's LUID could not be read.
+    Unnamed,
+    /// Windows: the DXGI adapter's locally unique identifier, by which the
+    /// decoder's D3D11 device is made on the same adapter (task 8.2).
+    #[cfg(windows)]
+    Luid(AdapterLuid),
+}
+
+impl RenderAdapter {
+    /// The identity of `adapter`, the layer's: its LUID on Windows, read
+    /// through the hal (wgpu's adapter info has none); unnamed elsewhere.
+    pub fn of(adapter: &wgpu::Adapter) -> Self {
+        #[cfg(windows)]
+        {
+            super::import::dx12::adapter_luid(adapter).map_or(Self::Unnamed, Self::Luid)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = adapter;
+            Self::Unnamed
+        }
+    }
+}
+
+/// A DXGI adapter's LUID (`DXGI_ADAPTER_DESC2::AdapterLuid`), as its two
+/// parts: unique among the adapters until the system restarts.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdapterLuid {
+    pub low: u32,
+    pub high: i32,
+}
+
+/// What shows the sessions now, as a connection reads it when it starts
+/// (spec rdp-h264-zero-copy, task 7.2): the path, and the adapter that
+/// renders the native layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Showing {
+    pub path: Path,
+    pub adapter: RenderAdapter,
+}
+
 /// The path in force, shared with the frontend.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -533,6 +647,9 @@ pub struct DisplayPathState {
     in_force: Mutex<(Reason, Option<Stores>)>,
     /// The render thread's signal; every registered store rings it.
     wake: Arc<Wake>,
+    /// The adapter the layer renders with, once its device is made (spec
+    /// rdp-h264-zero-copy, task 7.2).
+    adapter: Mutex<RenderAdapter>,
 }
 
 type Stores = HashMap<String, Weak<SharedFrame>>;
@@ -545,7 +662,31 @@ impl DisplayPathState {
         Arc::new(Self {
             in_force: Mutex::new((reason, (path == Path::Native).then(HashMap::new))),
             wake: Arc::default(),
+            adapter: Mutex::new(RenderAdapter::NotYet),
         })
+    }
+
+    /// Render thread: the layer's device is made on `adapter` (spec
+    /// rdp-h264-zero-copy, task 7.2); connections that start from now on
+    /// create a hardware decoder for it. A connection that started before
+    /// saw [`RenderAdapter::NotYet`] and tried none.
+    pub fn publish_adapter(&self, adapter: RenderAdapter) {
+        *self.lock_adapter() = adapter;
+    }
+
+    /// What shows the sessions now, for a connection that starts.
+    pub fn showing(&self) -> Showing {
+        Showing {
+            path: self.path(),
+            adapter: *self.lock_adapter(),
+        }
+    }
+
+    /// The adapter's lock; a poisoned one still holds a whole value.
+    fn lock_adapter(&self) -> std::sync::MutexGuard<'_, RenderAdapter> {
+        self.adapter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn info(&self) -> DisplayPathInfo {
@@ -568,8 +709,9 @@ impl DisplayPathState {
     /// failed while running); the layer lets go of its stores
     /// ([`SharedFrame::let_go`]): their read-backs end (the canvas reads
     /// nothing back) and their queued pictures, decoder surfaces among them,
-    /// are dropped.
+    /// are dropped. No adapter renders the sessions from now on.
     pub fn fall_back(&self, reason: Reason) {
+        self.publish_adapter(RenderAdapter::NotYet);
         let left = std::mem::replace(&mut *self.in_force.lock().unwrap(), (reason, None)).1;
         // A store registered from now on is refused; one of `left` that
         // files from now on sees the ended wake.
@@ -615,12 +757,14 @@ impl DisplayPathState {
     /// ([`SharedFrame::let_go`]): a waiting read-back fails at once, and so
     /// does every later one, of these stores and of stores registered from
     /// now on; their queued pictures, decoder surfaces among them, are
-    /// dropped, those of sessions a failed pass never reached too.
+    /// dropped, those of sessions a failed pass never reached too. No
+    /// adapter renders the layer from now on.
     ///
     /// Runs while the render thread unwinds, so a poisoned lock is not a
     /// panic here: the stores then are not reached, and their waits end at
     /// their own bound.
     pub fn renderer_ended(&self) {
+        self.publish_adapter(RenderAdapter::NotYet);
         // The wake first: a store registered after the list is taken sees it
         // ended.
         self.wake.end();

@@ -52,9 +52,10 @@ use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageOutput, SessionResult};
 
 use crate::rdp::codec_policy::{AvcVariant, CodecErrorPolicy, CodecPolicy};
-use crate::rdp::h264::connection::ReadyDecoder;
+use crate::rdp::h264::connection::{DecoderInForce, ReadyDecoder};
 use crate::rdp::h264::picture::{
-    FrameStore, GpuExit, H264Codec, PictureChoice, PictureDecoder, PlanesDecoder, RgbaOnly,
+    FrameStore, GpuExit, H264Codec, PictureChoice, PictureDecoder, PictureOutput, PlanesDecoder,
+    RgbaOnly,
 };
 use crate::renderer::picture::PicturePath;
 use crate::renderer::region::OutputRegion;
@@ -280,7 +281,7 @@ impl GraphicsChannel {
     /// where it can be.
     pub fn for_connection(
         codecs: CodecPolicy,
-        decoder: Option<ReadyDecoder>,
+        decoder: Option<DecoderInForce>,
         picture: Option<PictureChoice>,
         store: Option<Weak<SharedFrame>>,
     ) -> Self {
@@ -298,24 +299,32 @@ impl GraphicsChannel {
     /// decoder hands over planes (tasks 2.4, 2.5); it sends AVC420 pictures
     /// to the GPU when the session has a frame store (`store`, task 3.7).
     /// With an RGBA-only decoder the upstream client keeps it as before the
-    /// tap existed. Without a decoder the processor asked for serves the
-    /// channel. The path in effect says what the pictures take
+    /// tap existed. A hardware decoder only the tap can own (task 7.2).
+    /// Without a decoder the processor asked for serves the channel. The
+    /// path in effect says what the pictures take
     /// ([`PictureChoice::in_effect`]).
     pub fn new(
         asked: GraphicsProcessor,
         codecs: CodecPolicy,
-        decoder: Option<ReadyDecoder>,
+        decoder: Option<DecoderInForce>,
         picture: Option<PictureChoice>,
         store: Option<Weak<SharedFrame>>,
     ) -> Self {
         let codec = H264Codec::in_force(codecs);
+        // Only the tap can send pictures to the store, and only for AVC420.
+        let present = store.as_ref().is_some_and(|store| store.strong_count() > 0);
+        let decoder = match decoder {
+            Some(DecoderInForce::Hardware(hardware)) => {
+                return Self::for_hardware(asked, codec, hardware, picture, store, present);
+            }
+            Some(DecoderInForce::Ready(ready)) => Some(ready),
+            None => None,
+        };
         let in_effect = |store: FrameStore| {
             picture
                 .zip(codec)
-                .map(|(choice, codec)| choice.in_effect(codec, store))
+                .map(|(choice, codec)| choice.in_effect(codec, store, PictureOutput::Planes))
         };
-        // Only the tap can send pictures to the store, and only for AVC420.
-        let present = store.as_ref().is_some_and(|store| store.strong_count() > 0);
         let upstream = |decoder: Option<ReadyDecoder>, path: Option<PictureChoice>| Self {
             owner: DecoderOwner::Upstream(decoder.map(|ready| ready.decoder)),
             picture: path,
@@ -366,6 +375,50 @@ impl GraphicsChannel {
                     ),
                 }
             }
+        }
+    }
+
+    /// The channel of a connection whose decoder is the platform's hardware
+    /// decoder (spec rdp-h264-zero-copy, task 7.2), which only the tap can
+    /// own: the decoder search makes one only where no copy is the path,
+    /// which the tap serves. With the session's frame store and AVC420 in
+    /// force, its surfaces go to the store (no copy); otherwise nothing can
+    /// take them, and the decoder is asked for planes at once.
+    fn for_hardware(
+        asked: GraphicsProcessor,
+        codec: Option<H264Codec>,
+        mut decoder: Box<dyn PictureDecoder>,
+        picture: Option<PictureChoice>,
+        store: Option<Weak<SharedFrame>>,
+        present: bool,
+    ) -> Self {
+        debug_assert_eq!(
+            asked,
+            GraphicsProcessor::Tap,
+            "a hardware decoder is made only where no copy is the path"
+        );
+        let frame_store = match (codec, present) {
+            (Some(H264Codec::Avc420), true) => FrameStore::Present,
+            _ => FrameStore::Absent,
+        };
+        let in_effect = picture
+            .zip(codec)
+            .map(|(choice, codec)| choice.in_effect(codec, frame_store, decoder.output()));
+        let path = in_effect.map(|choice| choice.path);
+        if path != Some(PicturePath::NoCopy) {
+            // A decoder that cannot hand over planes keeps its surfaces,
+            // which the tap downloads where it needs planes.
+            decoder.use_planes();
+        }
+        let on_gpu = matches!(path, Some(PicturePath::NoCopy | PicturePath::GpuConversion));
+        Self {
+            owner: DecoderOwner::Tap {
+                decoder: Some(decoder),
+                store: store.filter(|_| on_gpu),
+            },
+            picture: in_effect,
+            #[cfg(test)]
+            pay_backs: tap::PayBacks::default(),
         }
     }
 
@@ -1319,7 +1372,7 @@ mod tests {
             PictureReason::Requested,
             PictureReason::NoDecoderSurfaces,
             PictureReason::PlatformDefault(H264Codec::Avc444),
-            PictureReason::NotBuilt(PicturePath::GpuConversion),
+            PictureReason::ImportFailed(crate::renderer::import::ImportError::NotSupported),
         ];
         for reason in reasons {
             for (path, processor) in [
@@ -1487,6 +1540,134 @@ mod tests {
         );
         assert_eq!(missing.processor(), GraphicsProcessor::Upstream);
         assert_eq!(missing.picture_in_effect(), None, "Automatic in force");
+    }
+
+    use crate::rdp::h264::picture::{FrameStore, PictureChoice, PictureDecoder, PictureOutput};
+    use std::sync::Weak;
+
+    /// A hardware decoder of surfaces, which can switch to planes, that decodes
+    /// nothing.
+    struct FakeSurfaceDecoder {
+        output: PictureOutput,
+    }
+
+    impl PictureDecoder for FakeSurfaceDecoder {
+        fn decode(
+            &mut self,
+            _access_unit: &[u8],
+        ) -> ironrdp_egfx::decode::DecoderResult<crate::renderer::picture::Picture> {
+            Err(ironrdp_egfx::decode::DecoderError::msg("not decoding"))
+        }
+
+        fn name(&self) -> &str {
+            "Surface decoder"
+        }
+
+        fn output(&self) -> PictureOutput {
+            self.output
+        }
+
+        fn use_planes(&mut self) -> PictureOutput {
+            self.output = PictureOutput::Planes;
+            self.output
+        }
+
+        fn wait_until_ready(&mut self) -> bool {
+            true
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    // Spec rdp-h264-zero-copy, task 7.2: a hardware decoder the search made
+    // is owned by the tap, whose surfaces go to the session's frame store
+    // without a copy; the details say no copy. Where nothing can take them
+    // (no frame store, or one that is gone), the decoder is asked for
+    // planes at once and the pictures are converted on the CPU, saying why.
+    #[test]
+    fn the_tap_owns_a_hardware_decoder_and_sends_its_surfaces_without_a_copy() {
+        use crate::rdp::h264::connection::graphics_in_force_with;
+        use crate::rdp::h264::picture::{PictureOverride, PictureReason};
+        use crate::renderer::display_path::{Path, RenderAdapter};
+        use crate::renderer::picture::PicturePath;
+
+        let conditions = PictureConditions {
+            display: Path::Native,
+            requested: PictureOverride::NoCopy,
+            adapter: RenderAdapter::Unnamed,
+            store: FrameStore::Present,
+            ..PictureConditions::canvas()
+        };
+        let channel = |store: Option<Weak<SharedFrame>>| {
+            let in_force = graphics_in_force_with(
+                GraphicsChoice::Avc420,
+                |_| {
+                    Ok(Box::new(FakeSurfaceDecoder {
+                        output: PictureOutput::Surfaces,
+                    }))
+                },
+                || Err(NotOffered::NotInstalled),
+                conditions,
+            );
+            super::GraphicsChannel::for_connection(
+                in_force.codecs,
+                in_force.decoder,
+                in_force.picture,
+                store,
+            )
+        };
+        let decoder_output = |channel: &super::GraphicsChannel| match &channel.owner {
+            super::DecoderOwner::Tap {
+                decoder: Some(decoder),
+                ..
+            } => decoder.output(),
+            _ => panic!("the tap owns the hardware decoder"),
+        };
+        let sends_to_store = |channel: &super::GraphicsChannel| match &channel.owner {
+            super::DecoderOwner::Upstream(_) => false,
+            super::DecoderOwner::Tap { store, .. } => store.is_some(),
+        };
+
+        let store = SharedFrame::new(u32::from(W), u32::from(H));
+        let tap = channel(Some(Arc::downgrade(&store)));
+        assert_eq!(tap.processor(), GraphicsProcessor::Tap);
+        assert!(sends_to_store(&tap));
+        assert_eq!(decoder_output(&tap), PictureOutput::Surfaces);
+        let in_effect = tap.picture_in_effect().expect("H.264 in force");
+        assert_eq!(
+            in_effect,
+            PictureChoice {
+                path: PicturePath::NoCopy,
+                reason: PictureReason::Requested,
+            }
+        );
+        assert_eq!(
+            in_effect.to_string(),
+            "no copy (chosen with ONE_ONE_H264_PICTURE)"
+        );
+
+        let gone = {
+            let dropped = SharedFrame::new(1, 1);
+            let weak = Arc::downgrade(&dropped);
+            drop(dropped);
+            weak
+        };
+        for storeless in [channel(None), channel(Some(gone))] {
+            assert_eq!(storeless.processor(), GraphicsProcessor::Tap);
+            assert!(!sends_to_store(&storeless));
+            assert_eq!(
+                decoder_output(&storeless),
+                PictureOutput::Planes,
+                "asked for planes"
+            );
+            assert_eq!(
+                storeless.picture_in_effect(),
+                Some(PictureChoice {
+                    path: PicturePath::CpuConversion,
+                    reason: PictureReason::NoFrameStore,
+                })
+            );
+        }
     }
 
     for_each_graphics_processor! {

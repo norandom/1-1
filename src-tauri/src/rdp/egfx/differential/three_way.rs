@@ -14,6 +14,12 @@
 //! The render side is the CPU model of task 3.4, so the test runs without a
 //! GPU and in CI, or the render thread's real passes where a GPU can build
 //! them ([`Render::Gpu`]).
+//!
+//! (c) can also own a hardware decoder of surfaces (task 7.2,
+//! [`ThreeWay::with_surfaces`]): the fake's pictures handed over as decoder
+//! surfaces, which the render side imports as the platform does today
+//! (failing, so they are drawn from their downloads) or as a working import
+//! does.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -21,17 +27,21 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use ironrdp_egfx::client::GraphicsPipelineClient;
+use ironrdp_egfx::decode::DecoderResult;
 use ironrdp_pdu::geometry::InclusiveRectangle;
 
 use super::{Advertised, CHANNEL_ID, Composited, Fake, Observed, Outcome, Pixels, picture_decoder};
 use crate::rdp::codec_policy::{CodecErrorPolicy, CodecPolicy};
 use crate::rdp::egfx::tap::{GfxTap, PictureSink, Unpaid};
-use crate::rdp::h264::picture::{GpuExit, PictureChoice, PictureReason};
-use crate::renderer::gpu::stand_in::GpuServer;
+use crate::rdp::h264::picture::{
+    GpuExit, PictureChoice, PictureDecoder, PictureOutput, PictureReason,
+};
+use crate::renderer::gpu::stand_in::{GpuImports, GpuServer};
 use crate::renderer::native_layer::Wake;
-use crate::renderer::picture::{OutputRect, PicturePath};
+use crate::renderer::picture::{OutputRect, Picture, PicturePath};
 use crate::renderer::region::{OutputRegion, Region};
-use crate::renderer::session_picture::model::ModelSession;
+use crate::renderer::session_picture::model::{ModelImports, ModelSession};
+use crate::renderer::session_picture::testing::{FakeSurface, nv12};
 use crate::renderer::shared_frame::{ReadBackError, SharedFrame};
 use crate::store::connections::GraphicsChoice;
 
@@ -61,10 +71,10 @@ struct ModelSide {
 }
 
 impl ModelSide {
-    fn start(store: &Arc<SharedFrame>, serving: Render) -> Self {
+    fn start(store: &Arc<SharedFrame>, serving: Render, session: ModelSession) -> Self {
         let wake = Arc::new(Wake::default());
         store.set_wake(Arc::clone(&wake));
-        let session = Arc::new(Mutex::new(ModelSession::default()));
+        let session = Arc::new(Mutex::new(session));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = (serving == Render::Model).then(|| {
             let (store, wake, stop, session) = (
@@ -127,6 +137,73 @@ enum RenderSide {
     Gpu(#[expect(dead_code, reason = "kept for its drop, which ends it")] GpuServer),
 }
 
+/// How the render side imports the surfaces of (c)'s hardware decoder
+/// (task 7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SurfaceImports {
+    /// As every platform does until tasks 8.3, 9.3 and 10.2: the import
+    /// fails (the surfaces have no handle), the store records it, and the
+    /// surfaces are drawn from their downloads.
+    AsThePlatform,
+    /// As a working import: the model draws what the download converts to,
+    /// the render thread's passes import by upload.
+    Working,
+}
+
+/// What (c)'s decoder hands over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decoding {
+    /// The fake's planes, as the decoders of `rdp-terminal-graphics`.
+    Planes,
+    /// A hardware decoder's surfaces, imported as this says.
+    Surfaces(SurfaceImports),
+}
+
+/// A hardware decoder that hands over surfaces, standing in for a
+/// platform's (task 7.2): the planes of the decoder it wraps, as NV12, in a
+/// surface without a handle whose download gives them back; asked for
+/// planes, it hands over those planes from the next access unit on. It logs
+/// what it handed over for each access unit it decoded.
+struct SurfaceDecoder {
+    planes: Box<dyn PictureDecoder>,
+    output: PictureOutput,
+    handed_over: Arc<Mutex<Vec<PictureOutput>>>,
+}
+
+impl PictureDecoder for SurfaceDecoder {
+    fn decode(&mut self, access_unit: &[u8]) -> DecoderResult<Picture> {
+        let picture = match (self.output, self.planes.decode(access_unit)?) {
+            (PictureOutput::Surfaces, Picture::Planes(frame)) => {
+                Picture::Surface(Box::new(FakeSurface::new(nv12(&frame))))
+            }
+            (_, picture) => picture,
+        };
+        lock(&self.handed_over).push(self.output);
+        Ok(picture)
+    }
+
+    fn name(&self) -> &str {
+        "Test hardware decoder"
+    }
+
+    fn output(&self) -> PictureOutput {
+        self.output
+    }
+
+    fn use_planes(&mut self) -> PictureOutput {
+        self.output = PictureOutput::Planes;
+        self.output
+    }
+
+    fn wait_until_ready(&mut self) -> bool {
+        self.planes.wait_until_ready()
+    }
+
+    fn reset(&mut self) {
+        self.planes.reset();
+    }
+}
+
 /// What shows (c)'s session (task 3.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Display {
@@ -170,6 +247,9 @@ pub(crate) struct ThreeWay {
     /// Whether the store refuses the next push of pictures.
     refuse_next: Refusal,
     display: Display,
+    /// What (c)'s hardware decoder handed over per access unit; empty for
+    /// a decoder of planes.
+    handed_over: Arc<Mutex<Vec<PictureOutput>>>,
 }
 
 /// A push the store is made to refuse, to follow the tap's handling of a
@@ -186,19 +266,60 @@ impl ThreeWay {
     /// sets, (c) rendered by `render`; `None`, with the reason printed, for
     /// [`Render::Gpu`] without a GPU that can build the render loop.
     pub(crate) fn new(fake: Fake, render: Render) -> Option<Self> {
+        Self::decoding(fake, render, Decoding::Planes)
+    }
+
+    /// [`Self::new`], (c) owning a hardware decoder of surfaces (task 7.2),
+    /// which the render side imports as `imports` says; the path in effect
+    /// starts as no copy. (a) and (b) keep the fake's planes: the surfaces'
+    /// downloads give the same samples.
+    pub(crate) fn with_surfaces(
+        fake: Fake,
+        render: Render,
+        imports: SurfaceImports,
+    ) -> Option<Self> {
+        Self::decoding(fake, render, Decoding::Surfaces(imports))
+    }
+
+    fn decoding(fake: Fake, render: Render, decoding: Decoding) -> Option<Self> {
         let advertised = Advertised::Policy(GraphicsChoice::Avc420);
         let (direct_observed, cpu_observed, gpu_observed) =
             (Observed::new(), Observed::new(), Observed::new());
         let (width, height) = super::INITIAL_IMAGE;
         let store = SharedFrame::new(u32::from(width), u32::from(height));
+        let (model_imports, gpu_imports) = match decoding {
+            Decoding::Planes | Decoding::Surfaces(SurfaceImports::AsThePlatform) => {
+                (ModelImports::AsThePlatform, GpuImports::AsThePlatform)
+            }
+            Decoding::Surfaces(SurfaceImports::Working) => {
+                (ModelImports::Working, GpuImports::ByUpload)
+            }
+        };
         let render = match render {
-            Render::Model | Render::Silent => RenderSide::Model(ModelSide::start(&store, render)),
-            Render::Gpu => RenderSide::Gpu(GpuServer::start(&store)?),
+            Render::Model | Render::Silent => RenderSide::Model(ModelSide::start(
+                &store,
+                render,
+                ModelSession::importing(model_imports),
+            )),
+            Render::Gpu => RenderSide::Gpu(GpuServer::importing(&store, gpu_imports)?),
+        };
+        let planes = picture_decoder(Box::new(gpu_observed.decoder(fake)));
+        let handed_over = Arc::new(Mutex::new(Vec::new()));
+        let (gpu_decoder, path) = match decoding {
+            Decoding::Planes => (planes, PicturePath::GpuConversion),
+            Decoding::Surfaces(_) => (
+                Box::new(SurfaceDecoder {
+                    planes,
+                    output: PictureOutput::Surfaces,
+                    handed_over: Arc::clone(&handed_over),
+                }) as Box<dyn PictureDecoder>,
+                PicturePath::NoCopy,
+            ),
         };
         let policy = Arc::new(
             CodecErrorPolicy::for_codecs(CodecPolicy::new(GraphicsChoice::Avc420)).with_picture(
                 Some(PictureChoice {
-                    path: PicturePath::GpuConversion,
+                    path,
                     reason: PictureReason::Requested,
                 }),
             ),
@@ -214,7 +335,7 @@ impl ThreeWay {
         );
         let gpu = GfxTap::new(
             |codec| gpu_observed.handler(codec, advertised),
-            Some(picture_decoder(Box::new(gpu_observed.decoder(fake)))),
+            Some(gpu_decoder),
             Some(PictureSink::new(
                 Arc::downgrade(&store),
                 Arc::clone(&policy),
@@ -235,6 +356,7 @@ impl ThreeWay {
             refusals: 0,
             refuse_next: Refusal::None,
             display: Display::Store,
+            handed_over,
         })
     }
 
@@ -532,6 +654,17 @@ impl ThreeWay {
     /// order.
     pub(crate) fn gpu_picture_payloads(&mut self) -> Vec<usize> {
         self.gpu.take_picture_payloads()
+    }
+
+    /// What (c)'s hardware decoder handed over for each access unit it
+    /// decoded, in order ([`Self::with_surfaces`]; empty otherwise).
+    pub(crate) fn handed_over(&self) -> Vec<PictureOutput> {
+        lock(&self.handed_over).clone()
+    }
+
+    /// (c)'s frame store, while the session has it.
+    pub(crate) fn store(&self) -> Option<&Arc<SharedFrame>> {
+        self.store.as_ref()
     }
 
     /// The upstream clients of all three sides, for calls of the
