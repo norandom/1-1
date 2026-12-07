@@ -25,7 +25,7 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::core::{IUnknown, Interface};
 
 use super::Unavailable;
-use super::com::Failure;
+use super::com::{Apartment, Failure, apartment};
 use super::d3d11::{Area, Device};
 use super::mfplat::MfPlat;
 use crate::renderer::picture::PictureSize;
@@ -59,11 +59,12 @@ pub(super) struct Transform {
 // SAFETY: the transform and its device manager are COM objects of the
 // process's multithreaded apartment: the decoder MFT is registered with
 // ThreadingModel "Both" and is created on a thread of the MTA (`com::start`
-// keeps the MTA for the process's life, and the decoder refuses to be made
-// or used on a thread of a single-threaded apartment, `com::apartment`), and
-// the DXGI device manager is free-threaded. Objects of the MTA may be called
-// from any thread of the MTA without marshalling. `Transform` is not `Sync`:
-// it is used through `&mut` by one thread at a time.
+// keeps the MTA for the process's life), and the DXGI device manager is
+// free-threaded. Objects of the MTA may be called from any thread of the MTA
+// without marshalling, and every call into the transform checks first that
+// it is on one (`com::apartment`): making it, `decode`, `reset`, and the
+// messages of `Drop`. `Transform` is not `Sync`: it is used through `&mut`
+// by one thread at a time.
 unsafe impl Send for Transform {}
 
 /// One decoded picture, as the decoder hands it over: a slice of its own
@@ -106,7 +107,7 @@ impl Transform {
     /// There is no decoder MFT, it is asynchronous, low latency does not
     /// read back as on, it refuses the device, or another setup step fails.
     pub fn new(device: &Device) -> Result<Self, Unavailable> {
-        let mf = MfPlat::get().map_err(Unavailable::Startup)?;
+        let mf = MfPlat::get().map_err(Unavailable::NoMediaFoundation)?;
         let manager = device_manager(mf, device).map_err(Unavailable::Setup)?;
         // SAFETY: COM is started for the process and this thread is in its
         // MTA (checked by the caller); the CLSID names an in-process server.
@@ -390,7 +391,21 @@ impl Transform {
 impl Drop for Transform {
     /// Ends streaming and detaches the device, best effort, so the decoder
     /// lets go of its GPU surfaces now rather than when COM gets to it.
+    ///
+    /// The decoder is dropped where the graphics tap is: on the session's
+    /// task or where the connection ends, tokio threads that belong to the
+    /// MTA. A drop cannot refuse: on a thread of another apartment the
+    /// messages are skipped (and logged), and only the references are
+    /// released, a direct call into the in-process object like every other
+    /// `Release` of it.
     fn drop(&mut self) {
+        if apartment() != Apartment::Multithreaded {
+            log::warn!(
+                "The hardware H.264 decoder was dropped outside COM's multithreaded \
+                 apartment; it is released without ending its stream"
+            );
+            return;
+        }
         for kind in [
             MFT_MESSAGE_NOTIFY_END_OF_STREAM,
             MFT_MESSAGE_NOTIFY_END_STREAMING,

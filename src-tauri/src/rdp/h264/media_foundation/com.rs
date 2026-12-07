@@ -20,6 +20,7 @@ use windows::Win32::System::Com::{
 };
 use windows::core::HRESULT;
 
+use super::Unavailable;
 use super::mfplat::MfPlat;
 
 /// A system call that failed: what was called and the code it returned.
@@ -66,17 +67,21 @@ impl std::error::Error for Failure {}
 ///
 /// # Errors
 ///
-/// The call that failed the first time; `mfplat.dll` missing among them.
-pub(super) fn start() -> Result<(), Failure> {
-    static STARTED: OnceLock<Result<(), Failure>> = OnceLock::new();
+/// What failed the first time: no Media Foundation (`mfplat.dll` missing),
+/// or a start-up call.
+pub(super) fn start() -> Result<(), Unavailable> {
+    static STARTED: OnceLock<Result<(), Unavailable>> = OnceLock::new();
     *STARTED.get_or_init(|| {
         // SAFETY: no preconditions. The cookie is deliberately never handed
         // to `CoDecrementMTAUsage`: the MTA stays for the process's life.
         let _cookie = unsafe { CoIncrementMTAUsage() }
-            .map_err(|error| Failure::of("CoIncrementMTAUsage", &error))?;
+            .map_err(|error| Unavailable::Startup(Failure::of("CoIncrementMTAUsage", &error)))?;
         // The process has an MTA now; Media Foundation starts in it and is
         // never shut down, like the MTA.
-        MfPlat::get()?.startup()
+        MfPlat::get()
+            .map_err(Unavailable::NoMediaFoundation)?
+            .startup()
+            .map_err(Unavailable::Startup)
     })
 }
 

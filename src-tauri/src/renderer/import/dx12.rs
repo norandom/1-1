@@ -133,6 +133,33 @@ impl FencePoint {
     }
 }
 
+/// What the decoder's tests read of a picture's handle (task 8.2); the
+/// import of task 8.3 reads the same.
+#[cfg(test)]
+impl SharedNv12 {
+    pub(crate) fn ready(&self) -> &FencePoint {
+        &self.ready
+    }
+}
+
+#[cfg(test)]
+impl FencePoint {
+    pub(crate) fn fence(&self) -> &SharedFence {
+        &self.fence
+    }
+
+    pub(crate) fn value(&self) -> u64 {
+        self.value
+    }
+}
+
+#[cfg(test)]
+impl SharedFence {
+    pub(crate) fn handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        std::os::windows::io::AsHandle::as_handle(&self.handle)
+    }
+}
+
 /// Tells shared textures and fences apart for the life of the process, so an
 /// import keeps what it opened and opens each once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

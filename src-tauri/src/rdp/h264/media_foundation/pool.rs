@@ -29,12 +29,25 @@ use crate::renderer::yuv::{YuvFrame, YuvMatrix};
 /// 250 MB; a pool makes only what it needs, usually a few.
 pub(super) const MAX_TEXTURES: usize = 20;
 
-/// Items made on demand up to a cap, each lent out to one holder at a time.
+/// After a texture could not be made, the pictures that would have needed a
+/// new one before the pool tries again; they go as planes. A texture that
+/// fails to be made means the GPU's memory is short, which does not change
+/// from one picture to the next, and each try costs a texture creation under
+/// the pool's lock that a dropped surface waits for. Counted in pictures, so
+/// it needs no clock: about a second of a fast stream.
+pub(super) const RETRY_AFTER: usize = 64;
+
+/// Items made on demand up to a cap, each lent out to one holder at a time;
+/// after making one failed, none is tried for the next `retry_after` takes
+/// that would need it.
 #[derive(Debug)]
 pub(super) struct Slots<T> {
     items: Vec<T>,
     free: Vec<usize>,
     cap: usize,
+    retry_after: usize,
+    /// Takes left before making is tried again.
+    resting: usize,
 }
 
 /// What [`Slots::take`] found.
@@ -46,18 +59,23 @@ pub(super) enum Taken<E> {
     Full,
     /// Making a new item failed.
     Failed(E),
+    /// Every item is lent, and a new one is not tried yet after a failure.
+    Resting,
 }
 
 impl<T> Slots<T> {
-    pub fn new(cap: usize) -> Self {
+    pub fn new(cap: usize, retry_after: usize) -> Self {
         Self {
             items: Vec::new(),
             free: Vec::new(),
             cap,
+            retry_after,
+            resting: 0,
         }
     }
 
-    /// A free item, else a new one from `make` while below the cap.
+    /// A free item, else a new one from `make` while below the cap and not
+    /// resting after a failure.
     pub fn take<E>(&mut self, make: impl FnOnce() -> Result<T, E>) -> Taken<E> {
         if let Some(index) = self.free.pop() {
             return Taken::Lent(index);
@@ -65,12 +83,19 @@ impl<T> Slots<T> {
         if self.items.len() >= self.cap {
             return Taken::Full;
         }
+        if self.resting > 0 {
+            self.resting -= 1;
+            return Taken::Resting;
+        }
         match make() {
             Ok(item) => {
                 self.items.push(item);
                 Taken::Lent(self.items.len() - 1)
             }
-            Err(error) => Taken::Failed(error),
+            Err(error) => {
+                self.resting = self.retry_after;
+                Taken::Failed(error)
+            }
         }
     }
 
@@ -108,6 +133,9 @@ pub(super) enum Leased {
     Full,
     /// A new texture could not be made.
     Failed(Failure),
+    /// Every texture is lent, and no new one is tried yet after a failure
+    /// ([`RETRY_AFTER`]).
+    Paused,
 }
 
 /// A texture of a pool: the decoder's D3D11 side and the shareable handle
@@ -131,7 +159,7 @@ impl Pool {
         Self {
             device,
             visible,
-            textures: Mutex::new(Slots::new(MAX_TEXTURES)),
+            textures: Mutex::new(Slots::new(MAX_TEXTURES, RETRY_AFTER)),
         }
     }
 
@@ -142,7 +170,8 @@ impl Pool {
 
     /// A texture for a picture: a free one, else a new one below the cap.
     /// The texture is made under the pool's lock, which a dropped surface
-    /// takes too: that happens at most [`MAX_TEXTURES`] times per pool.
+    /// takes too: that happens at most [`MAX_TEXTURES`] times per pool, and
+    /// after a failure only every [`RETRY_AFTER`] pictures that need one.
     pub fn lease(self: &Arc<Self>) -> Leased {
         let mut textures = self.textures();
         let taken = textures.take(|| {
@@ -162,6 +191,7 @@ impl Pool {
             },
             Taken::Full => Leased::Full,
             Taken::Failed(failure) => Leased::Failed(failure),
+            Taken::Resting => Leased::Paused,
         }
     }
 
@@ -282,7 +312,7 @@ mod tests {
 
     #[test]
     fn slots_lend_what_was_given_back_before_making_more() {
-        let mut slots: Slots<&str> = Slots::new(3);
+        let mut slots: Slots<&str> = Slots::new(3, RETRY_AFTER);
         let mut made = 0;
         let mut make = || {
             made += 1;
@@ -299,7 +329,7 @@ mod tests {
 
     #[test]
     fn slots_at_their_cap_answer_full_until_one_comes_back() {
-        let mut slots: Slots<u8> = Slots::new(2);
+        let mut slots: Slots<u8> = Slots::new(2, RETRY_AFTER);
         assert_eq!(slots.take(|| Ok::<_, ()>(1)), Taken::Lent(0));
         assert_eq!(slots.take(|| Ok::<_, ()>(2)), Taken::Lent(1));
         assert_eq!(
@@ -314,12 +344,41 @@ mod tests {
 
     #[test]
     fn slots_that_cannot_make_an_item_say_so_and_stay_as_they_were() {
-        let mut slots: Slots<u8> = Slots::new(2);
+        let mut slots: Slots<u8> = Slots::new(2, 0);
         assert_eq!(
             slots.take(|| Err::<u8, _>("no memory")),
             Taken::Failed("no memory")
         );
         assert_eq!((slots.made(), slots.lent()), (0, 0));
         assert_eq!(slots.take(|| Ok::<_, &str>(7)), Taken::Lent(0));
+    }
+
+    // After a failure, the next `retry_after` takes that would make an item
+    // do not try (`make` is not called); a free item is still lent meanwhile,
+    // and that take does not count; then making is tried again, and another
+    // failure rests again.
+    #[test]
+    fn slots_rest_after_a_failure_before_trying_again() {
+        let mut slots: Slots<u8> = Slots::new(4, 3);
+        let not_tried = || -> Result<u8, &str> { panic!("nothing is made while resting") };
+        assert_eq!(slots.take(|| Ok::<_, &str>(1)), Taken::Lent(0));
+        assert_eq!(
+            slots.take(|| Err::<u8, _>("no memory")),
+            Taken::Failed("no memory")
+        );
+        assert_eq!(slots.take(not_tried), Taken::Resting);
+        slots.give_back(0);
+        assert_eq!(slots.take(not_tried), Taken::Lent(0), "a free item is lent");
+        assert_eq!(slots.take(not_tried), Taken::Resting);
+        assert_eq!(slots.take(not_tried), Taken::Resting);
+        assert_eq!(
+            slots.take(|| Err::<u8, _>("still none")),
+            Taken::Failed("still none")
+        );
+        for _ in 0..3 {
+            assert_eq!(slots.take(not_tried), Taken::Resting);
+        }
+        assert_eq!(slots.take(|| Ok::<_, &str>(2)), Taken::Lent(1));
+        assert_eq!((slots.made(), slots.lent()), (2, 2));
     }
 }

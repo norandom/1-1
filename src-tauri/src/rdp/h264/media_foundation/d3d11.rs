@@ -238,13 +238,13 @@ impl Device {
     }
 
     /// Records the copy of both planes of `area` of subresource
-    /// `subresource` of `source` to the origin of `target`, which is at least
-    /// [`Area::texels`] in size (one `CopySubresourceRegion`: D3D11 has no
-    /// plane subresources for NV12).
+    /// `subresource` of `source` to the origin of `target` (one
+    /// `CopySubresourceRegion`: D3D11 has no plane subresources for NV12).
     ///
     /// # Errors
     ///
-    /// The box is not inside `source` or has odd edges.
+    /// The box is not inside `source` or has odd edges, or `target` is
+    /// smaller than [`Area::texels`].
     pub fn copy(
         &self,
         target: &ID3D11Texture2D,
@@ -268,6 +268,13 @@ impl Device {
                 E_UNEXPECTED,
             ));
         }
+        let (target_width, target_height) = texture_size(target);
+        if target_width < size.width || target_height < size.height {
+            return Err(Failure::new(
+                "a copy target as large as the picture",
+                E_UNEXPECTED,
+            ));
+        }
         let source_box = D3D11_BOX {
             left: area.left,
             top: area.top,
@@ -277,9 +284,8 @@ impl Device {
             back: 1,
         };
         // SAFETY: both textures are NV12 textures of this device; the box
-        // lies inside the source subresource (checked above) and has even
-        // edges; the target is at least the box's size (the caller's
-        // contract: a pool or staging texture of `area.texels()`).
+        // lies inside the source subresource and has even edges, and the
+        // target is at least the box's size (both checked above).
         unsafe {
             self.context.CopySubresourceRegion(
                 target,
@@ -320,6 +326,14 @@ impl Device {
     /// The copy into a staging texture is recorded on the immediate context
     /// after everything recorded before, so it reads a pool texture after
     /// the decoder's copy into it, and the map waits until it is done.
+    ///
+    /// Copy, map and unmap are three calls, each under D3D11's own lock, not
+    /// one held across them (`ID3D11Multithread::Enter`): the system decoder,
+    /// on another thread, may record its work in between. That is harmless,
+    /// since the source (a leased pool texture, or the decoder's slice held
+    /// by its sample) and the staging texture (taken from the cache) are this
+    /// call's alone; and holding the lock through the waiting map would stop
+    /// the decoder's thread for as long as the GPU takes to reach the copy.
     ///
     /// # Errors
     ///
@@ -365,15 +379,19 @@ impl Device {
                 E_UNEXPECTED,
             ))
         } else {
-            // SAFETY: D3D11 maps an NV12 staging texture of `rows` rows (even)
-            // as `rows` luma rows followed by `rows / 2` chroma rows, each
-            // `pitch` bytes, from `pData` (DXGI_FORMAT_NV12: the chroma plane
-            // starts at RowPitch times the height; `DepthPitch` covers the
-            // luma plane alone on the probe's driver, so it is no bound); the
-            // mapping stays valid until the Unmap below, after the last use of
-            // `bytes`.
+            // SAFETY: the mapping of an NV12 staging texture of `rows` rows
+            // (even) is `pitch * (rows + rows / 2)` bytes from `pData`: `rows`
+            // luma rows, then `rows / 2` chroma rows, each `pitch` bytes, as
+            // the DXGI_FORMAT documentation states for NV12 ("Direct3D 11
+            // staging resources ... use (rowPitch * (height + (height / 2)))
+            // bytes. The first (SysMemPitch * height) bytes are the Y plane,
+            // the remaining (SysMemPitch * (height / 2)) bytes are the UV
+            // plane"). (Observed on the AMD driver here: `DepthPitch` is
+            // `pitch * rows`, the luma plane alone, so it is no bound.) The
+            // mapping stays valid until the Unmap below, after the last use
+            // of `bytes`.
             let bytes = unsafe {
-                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * rows * 3 / 2)
+                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * (rows + rows / 2))
             };
             let plane = |offset: usize, count: usize, row_bytes: usize| -> Vec<u8> {
                 let mut plane = Vec::with_capacity(count * row_bytes);
@@ -453,6 +471,31 @@ impl Fence {
     /// The fence as the layer opens it.
     pub fn shared(&self) -> Arc<SharedFence> {
         Arc::clone(&self.shared)
+    }
+}
+
+#[cfg(test)]
+impl Device {
+    /// The value `fence` has completed, opened on this device from its
+    /// shared handle, as the layer opens it.
+    pub fn completed(&self, fence: &SharedFence) -> Result<u64, Failure> {
+        let device: ID3D11Device5 = self
+            .device
+            .cast()
+            .map_err(|error| Failure::of("ID3D11Device5", &error))?;
+        let handle = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(
+            &fence.handle(),
+        ));
+        let mut opened: Option<ID3D11Fence> = None;
+        // SAFETY: `handle` is the live NT handle of a shared fence, borrowed
+        // for the call (opening does not take it over); the out pointer is a
+        // valid local.
+        unsafe { device.OpenSharedFence(handle, &raw mut opened) }
+            .map_err(|error| Failure::of("ID3D11Device5::OpenSharedFence", &error))?;
+        let opened =
+            opened.ok_or_else(|| Failure::new("ID3D11Device5::OpenSharedFence", E_POINTER))?;
+        // SAFETY: reads the completed value of a live fence.
+        Ok(unsafe { opened.GetCompletedValue() })
     }
 }
 

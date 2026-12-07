@@ -795,7 +795,8 @@ pub(crate) mod tests {
     // `nocopy` on the native layer with AVC420 and a hardware adapter, the
     // search takes the system's decoder, H.264 is offered with it, Cisco's
     // library is not touched, and the path is no copy. (c) skips with a
-    // printed reason where no adapter has a hardware decoder (CI).
+    // printed reason only where no adapter has a hardware decoder (CI), by the
+    // rule of `media_foundation::testing::hardware_decoder_or_skip`.
     #[cfg(windows)]
     #[test]
     fn on_windows_only_nocopy_makes_the_system_decoder() {
@@ -864,10 +865,15 @@ pub(crate) mod tests {
         assert_eq!(summary(&in_force), summary(&before), "{}", software.name);
         assert_eq!(live_decoders(), 0);
 
-        let Some(adapter) = hardware.first() else {
-            eprintln!("skipped: no hardware adapter for the system's decoder");
+        // The adapter whose system decoder can be made; the shared rule of the
+        // hardware tests decides when there is none (skip) and when that is a
+        // failure (any reason but "no hardware decoder here", or
+        // `ONE_ONE_REQUIRE_HW_H264=1`).
+        let Some((adapter, probe)) = testing::hardware_decoder_or_skip() else {
             return;
         };
+        drop(probe);
+        assert_eq!(live_decoders(), 0);
         let loaded = RefCell::new(Vec::new());
         let conditions = PictureConditions {
             requested: PictureOverride::NoCopy,
@@ -879,20 +885,11 @@ pub(crate) mod tests {
             conditions,
         );
         let Some(DecoderInForce::Hardware(decoder)) = &in_force.decoder else {
-            eprintln!(
-                "skipped: {} has no hardware H.264 decoder (the search took {:?})",
+            panic!(
+                "{} makes the system decoder, but the search took {:?}",
                 adapter.name,
                 summary(&in_force).1
             );
-            assert_eq!(
-                summary(&in_force),
-                summary(&software_in_force(
-                    GraphicsChoice::Avc420,
-                    cisco(Library::Loads, &RefCell::new(Vec::new())),
-                    conditions,
-                ))
-            );
-            return;
         };
         let name = decoder.name().to_owned();
         assert!(name.contains("(hardware, "), "{name}");

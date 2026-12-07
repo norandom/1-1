@@ -135,9 +135,11 @@ pub enum Unavailable {
     NoneFree,
     /// The connection runs on a thread of a single-threaded COM apartment.
     Apartment,
-    /// COM's multithreaded apartment or Media Foundation did not start; its
-    /// library is absent on Windows N without the Media Feature Pack and on
-    /// Windows Server without Media Foundation.
+    /// Media Foundation is not installed: its library, `mfplat.dll`, is
+    /// absent on Windows N without the Media Feature Pack and on Windows
+    /// Server without Media Foundation.
+    NoMediaFoundation(Failure),
+    /// COM's multithreaded apartment or Media Foundation did not start.
     Startup(Failure),
     /// The adapter is not there any more.
     AdapterGone(Failure),
@@ -176,6 +178,9 @@ impl fmt::Display for Unavailable {
                 "the connection runs in a single-threaded COM apartment, which the decoder \
                  is not used from",
             ),
+            Self::NoMediaFoundation(failure) => {
+                write!(f, "Media Foundation is not installed: {failure}")
+            }
             Self::Startup(failure) => write!(f, "Media Foundation did not start: {failure}"),
             Self::AdapterGone(failure) => write!(f, "the render adapter is gone: {failure}"),
             Self::NoVideoDevice(failure) => {
@@ -232,7 +237,7 @@ pub struct Decoder {
     next_time: i64,
     /// Pictures handed over as planes because the pool was full or could
     /// not grow.
-    pool_misses: u64,
+    pool_misses: PoolMisses,
     _seat: Seat,
 }
 
@@ -244,7 +249,7 @@ impl Decoder {
     /// Why it is not available ([`Unavailable`]).
     fn new(luid: AdapterLuid) -> Result<Self, Unavailable> {
         let seat = SEATS.take().ok_or(Unavailable::NoneFree)?;
-        com::start().map_err(Unavailable::Startup)?;
+        com::start()?;
         if com::apartment() != Apartment::Multithreaded {
             return Err(Unavailable::Apartment);
         }
@@ -264,7 +269,7 @@ impl Decoder {
             pool: None,
             output: PictureOutput::Surfaces,
             next_time: 0,
-            pool_misses: 0,
+            pool_misses: PoolMisses::default(),
             _seat: seat,
         })
     }
@@ -322,8 +327,21 @@ impl PictureDecoder for Decoder {
         true
     }
 
-    /// Flushes the MFT; the output stays as it is (planes stay planes).
+    /// Flushes the MFT: it drops its references and decodes again from the
+    /// next IDR picture. The output stays as it is (planes stay planes).
+    ///
+    /// The trait gives no way to report a failure. On a thread outside COM's
+    /// multithreaded apartment the MFT is not called (that would break what
+    /// the transform's `Send` rests on): the flush is skipped and logged, and
+    /// the next `decode` on such a thread fails anyway.
     fn reset(&mut self) {
+        if com::apartment() != Apartment::Multithreaded {
+            log::warn!(
+                "The hardware H.264 decoder was reset outside COM's multithreaded apartment; \
+                 not flushed"
+            );
+            return;
+        }
         self.transform.flush();
     }
 }
@@ -334,7 +352,7 @@ fn surface(
     device: &Arc<Device>,
     fence: &mut Fence,
     pool: &mut Option<Arc<Pool>>,
-    pool_misses: &mut u64,
+    pool_misses: &mut PoolMisses,
     decoded: &Decoded,
 ) -> DecoderResult<Picture> {
     let visible = within_16_bits(decoded.area().visible)?;
@@ -347,22 +365,15 @@ fn surface(
     let lease = match leased {
         Leased::Lease(lease) => lease,
         Leased::Full => {
-            *pool_misses += 1;
-            if pool_misses.is_power_of_two() {
-                log::warn!(
-                    "Hardware H.264 decoder: all {} pool textures are in use; this picture \
-                     goes as planes ({pool_misses} so far)",
-                    pool::MAX_TEXTURES
-                );
-            }
+            pool_misses.full();
             return planes(device, decoded);
         }
         Leased::Failed(failure) => {
-            *pool_misses += 1;
-            log::warn!(
-                "Hardware H.264 decoder: no new pool texture ({failure}); this picture goes as \
-                 planes"
-            );
+            pool_misses.failed(failure);
+            return planes(device, decoded);
+        }
+        Leased::Paused => {
+            pool_misses.paused();
             return planes(device, decoded);
         }
     };
@@ -381,6 +392,56 @@ fn surface(
     Ok(Picture::Surface(Box::new(Surface::new(
         lease, ready, visible,
     ))))
+}
+
+/// The pictures a decoder handed over as planes for want of a pool texture,
+/// per cause, each logged the 1st, 2nd, 4th, 8th… time.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PoolMisses {
+    /// Every texture lent and the pool at its cap.
+    full: u64,
+    /// Making a texture failed (then the pool rests, `pool::RETRY_AFTER`).
+    failed: u64,
+    /// The pool rested after a failure.
+    paused: u64,
+}
+
+impl PoolMisses {
+    fn full(&mut self) {
+        self.full += 1;
+        if self.full.is_power_of_two() {
+            log::warn!(
+                "Hardware H.264 decoder: all {} pool textures are in use; a picture goes as \
+                 planes ({} so far)",
+                pool::MAX_TEXTURES,
+                self.full
+            );
+        }
+    }
+
+    fn failed(&mut self, failure: Failure) {
+        self.failed += 1;
+        if self.failed.is_power_of_two() {
+            log::warn!(
+                "Hardware H.264 decoder: no new pool texture ({failure}); the picture goes as \
+                 planes, and the next {} pictures without a free texture too ({} failures so \
+                 far)",
+                pool::RETRY_AFTER,
+                self.failed
+            );
+        }
+    }
+
+    fn paused(&mut self) {
+        self.paused += 1;
+        if self.paused.is_power_of_two() {
+            log::warn!(
+                "Hardware H.264 decoder: the pool does not try a new texture yet after a \
+                 failure; a picture goes as planes ({} so far)",
+                self.paused
+            );
+        }
+    }
 }
 
 /// `decoded` downloaded from the decoder's own texture.

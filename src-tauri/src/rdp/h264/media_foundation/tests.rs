@@ -1,10 +1,18 @@
 //! Tests of the Windows decoder (task 8.2).
 //!
 //! Those that need the hardware decoder make it on the first hardware
-//! adapter that has one, and print a "skipped:" line and pass where none
-//! has: CI's Windows runners have only the software adapter, so there they
-//! prove nothing. The others (the software adapter, unnamed adapters, the
-//! seats, the pool's bookkeeping) run everywhere on Windows.
+//! adapter that has one, and print a "skipped:" line and pass only where the
+//! machine has none (`testing::no_decoder_here`): CI's Windows runners have
+//! only the software adapter, so there they prove nothing. Any other reason
+//! the decoder is not made fails them, and `ONE_ONE_REQUIRE_HW_H264=1` turns
+//! every skip into a failure. The others (the software adapter, unnamed
+//! adapters, the seats, the pool's bookkeeping, the import table) run
+//! everywhere on Windows.
+//!
+//! The seat counts (`live_decoders`) are per process, and several tests
+//! assert them: they rely on nextest running each test in a process of its
+//! own, the gate here. Under `cargo test`, which runs tests on threads of
+//! one process, a decoder of a test running beside them can move the counts.
 //!
 //! Fixtures, so that these run without any recorded stream: two small
 //! Annex B streams made with Cisco's OpenH264 2.7.0 encoder (screen content,
@@ -98,29 +106,13 @@ fn hash(frame: &YuvFrame) -> u64 {
     hash
 }
 
-/// The decoder on the first hardware adapter that has one, or why none.
-fn first_decoder() -> Result<Decoder, String> {
-    let mut reasons = Vec::new();
-    for adapter in testing::hardware_adapters() {
-        match Decoder::new(adapter.luid) {
-            Ok(decoder) => {
-                eprintln!("decoder: {}", decoder.name());
-                return Ok(decoder);
-            }
-            Err(why) => reasons.push(format!("{}: {why}", adapter.name)),
-        }
-    }
-    if reasons.is_empty() {
-        reasons.push("no hardware adapter".to_owned());
-    }
-    Err(reasons.join("; "))
-}
-
-/// The decoder on this machine's hardware, or `None` with a "skipped:" line.
+/// The decoder on this machine's hardware, or `None` with a "skipped:" line
+/// where it has none ([`testing::hardware_decoder_or_skip`]: any other
+/// reason fails the test, and so does a skip with `ONE_ONE_REQUIRE_HW_H264=1`).
 fn decoder_or_skip() -> Option<Decoder> {
-    first_decoder()
-        .inspect_err(|why| eprintln!("skipped: no hardware H.264 decoder ({why})"))
-        .ok()
+    let (_, decoder) = testing::hardware_decoder_or_skip()?;
+    eprintln!("decoder: {}", decoder.name());
+    Some(decoder)
 }
 
 /// `picture`, which must be a surface.
@@ -266,6 +258,91 @@ fn one_picture_per_access_unit_each_equal_to_ciscos() {
     assert_eq!(decoder.pool_counts(), Some((units.len(), 0)), "all back");
 }
 
+// Each surface waits for the next value of the decoder's one shared fence,
+// signalled after its copy: 1, 2, 3, … one per picture copied. The fence,
+// opened from the surface's shared handle as the layer will open it, has
+// completed that value once the picture downloads (the download comes after
+// the signal on the same device), and never more than the last one
+// signalled.
+#[test]
+fn each_surface_waits_for_the_next_value_of_one_shared_fence() {
+    let Some(mut decoder) = decoder_or_skip() else {
+        return;
+    };
+    let units = access_units(TINY);
+    let mut values = Vec::new();
+    let mut kept = Vec::new();
+    for (index, unit) in units.iter().enumerate() {
+        let surface = surface(decoder.decode(unit).expect("a picture"));
+        let Some(SurfaceHandle::SharedNv12(shared)) = surface.handle() else {
+            panic!("#{index}: a shared NV12 handle");
+        };
+        let ready = shared.ready();
+        assert_eq!(downloaded(surface.as_ref()), TINY_HASHES[index], "#{index}");
+        let completed = decoder
+            .device
+            .completed(ready.fence())
+            .expect("the shared fence opens");
+        assert!(
+            (ready.value()..=index as u64 + 1).contains(&completed),
+            "#{index}: completed {completed}, the picture waits for {}",
+            ready.value()
+        );
+        values.push(ready.value());
+        kept.push(surface);
+    }
+    let expected: Vec<u64> = (1..=units.len() as u64).collect();
+    assert_eq!(values, expected, "one more per picture");
+    let fence = |surface: &dyn DecoderSurface| match surface.handle() {
+        Some(SurfaceHandle::SharedNv12(shared)) => std::ptr::from_ref(shared.ready().fence()),
+        _ => std::ptr::null(),
+    };
+    assert!(
+        kept.iter()
+            .all(|surface| fence(surface.as_ref()) == fence(kept[0].as_ref())),
+        "one fence for every picture"
+    );
+}
+
+// The only reasons a hardware test may skip for are those that say the
+// machine has no hardware decoder; `ONE_ONE_REQUIRE_HW_H264=1` fails even
+// those.
+#[test]
+fn hardware_tests_skip_only_where_there_is_no_hardware_decoder() {
+    use windows::Win32::Foundation::E_FAIL;
+
+    let failure = |code| com::Failure::new("a step", code);
+    for skips in [
+        Unavailable::NoVideoDevice(failure(DXGI_ERROR_UNSUPPORTED)),
+        Unavailable::NoH264Profile,
+        Unavailable::NoSharedNv12,
+        Unavailable::NoDecoder(failure(E_FAIL)),
+        Unavailable::NoMediaFoundation(failure(E_FAIL)),
+    ] {
+        assert!(testing::no_decoder_here(&skips), "{skips:?}");
+    }
+    for fails in [
+        Unavailable::NoVideoDevice(failure(E_FAIL)),
+        Unavailable::LowLatency,
+        Unavailable::DeviceRefused(failure(E_FAIL)),
+        Unavailable::NotAccelerated,
+        Unavailable::Asynchronous,
+        Unavailable::Setup(failure(E_FAIL)),
+        Unavailable::Startup(failure(E_FAIL)),
+        Unavailable::NoneFree,
+        Unavailable::Apartment,
+        Unavailable::AdapterGone(failure(E_FAIL)),
+    ] {
+        assert!(!testing::no_decoder_here(&fails), "{fails:?}");
+    }
+    testing::WithoutDecoder::Skip.skip("a reason");
+    let required = std::panic::catch_unwind(|| testing::WithoutDecoder::Fail.skip("a reason"));
+    assert!(
+        required.is_err(),
+        "ONE_ONE_REQUIRE_HW_H264=1 fails the skip"
+    );
+}
+
 // A resolution change makes a new pool; the old one lives on with its
 // surfaces, which still download what they held.
 #[test]
@@ -338,7 +415,14 @@ fn a_full_pool_hands_over_planes_and_takes_back_dropped_surfaces() {
         "the planes of a full pool"
     );
     assert_eq!(frame.visible(), TINY_SIZE);
-    assert_eq!(decoder.pool_misses, 1);
+    assert_eq!(
+        decoder.pool_misses,
+        PoolMisses {
+            full: 1,
+            failed: 0,
+            paused: 0
+        }
+    );
     assert_eq!(decoder.pool_counts(), Some(full));
 
     drop(held.remove(0));
@@ -356,12 +440,22 @@ fn a_full_pool_hands_over_planes_and_takes_back_dropped_surfaces() {
         Some((pool::MAX_TEXTURES, 0)),
         "all back"
     );
-    assert_eq!(decoder.pool_misses, 1);
+    assert_eq!(
+        decoder.pool_misses,
+        PoolMisses {
+            full: 1,
+            failed: 0,
+            paused: 0
+        }
+    );
 }
 
 // `use_planes` answers planes, and the decoder hands over planes from then
-// on, also after a reset (which flushes it; the stream goes on from an IDR
-// picture). A surface handed over before still downloads.
+// on, also after a reset. The reset flushes the decoder: it drops its
+// reference pictures, so the P picture that follows the ones decoded before
+// gives no picture (an error), where without the flush it decodes as
+// Cisco's; from the next IDR picture on, one picture per access unit again.
+// A surface handed over before still downloads.
 #[test]
 fn planes_for_good_after_use_planes_and_across_a_reset() {
     let Some(mut decoder) = decoder_or_skip() else {
@@ -380,6 +474,15 @@ fn planes_for_good_after_use_planes_and_across_a_reset() {
     decoder.reset();
     assert_eq!(decoder.output(), PictureOutput::Planes, "after the reset");
     assert!(decoder.wait_until_ready());
+    match decoder.decode(units[3]) {
+        Ok(_) => {
+            panic!("#3, a P picture, decoded after the reset: the decoder kept its references")
+        }
+        Err(error) => assert!(
+            error.to_string().contains("no picture for the access unit"),
+            "{error}"
+        ),
+    }
     for (index, unit) in units.iter().enumerate().skip(4) {
         let frame = planes(decoder.decode(unit).expect("a picture"));
         assert_eq!(hash(&frame), TINY_HASHES[index], "#{index} after the reset");
@@ -609,7 +712,8 @@ fn every_picture_of_the_streams_equals_ciscos() {
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
         let stream = std::fs::read(&path).expect("a readable stream");
         let units = access_units(&stream);
-        let mut decoder = first_decoder().expect("a hardware H.264 decoder");
+        let (_, mut decoder) =
+            testing::hardware_decoder_or_skip().expect("a hardware H.264 decoder");
         let mut cisco = cisco_decoder(CiscoOpenH264::for_app(&app_data).status(), load_openh264)
             .expect("Cisco's library installed for the app")
             .decoder;
