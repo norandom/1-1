@@ -41,7 +41,9 @@ const GPU_WAIT: Duration = Duration::from_secs(60);
 /// `Device::poll` until every submission is done, or [`GPU_WAIT`] has passed.
 pub(in crate::renderer) fn wait_for_gpu(device: &wgpu::Device) {
     // A wait that times out leaves the map's callback uncalled, which
-    // `map` answers as an unfinished copy, as with wgpu 24. The other
+    // `map` answers as an unfinished copy. (wgpu 24 called it after its
+    // 60 s although the copy might not be done, and the read-back then
+    // returned pixels that were perhaps not written yet.) The other
     // `PollError`s cannot happen here: no submission index is named, and a
     // native backend can wait.
     let _ = device.poll(wgpu::PollType::Wait {

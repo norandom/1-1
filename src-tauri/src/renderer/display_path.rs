@@ -647,10 +647,14 @@ pub fn layer_backends() -> wgpu::Backends {
 /// display handle, and FXC for DX12 shaders as in wgpu 24. wgpu 31's default
 /// compiler (`Auto`) loads a `dxcompiler.dll` found on the DLL search path,
 /// PATH included, and fails the DX12 instance when that DLL cannot make a
-/// compiler.
+/// compiler. Likewise without wgpu 31's validation of indirect draws, on in
+/// every build by default: each device would compile its pipelines, and the
+/// layer draws nothing indirect.
 pub fn instance_descriptor(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = backends;
+    descriptor.flags = wgpu::InstanceFlags::from_build_config()
+        .difference(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
     descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
     descriptor
 }

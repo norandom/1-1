@@ -10,7 +10,7 @@ Tauri v2 desktop app: React 19 + TypeScript webview UI overlay, Rust backend. RD
 - **Backend**: Rust 2024, MSRV 1.94 (current Cargo.toml), Tokio async runtime
 - **Shell**: Tauri v2 (macOS WebKit, Linux WebKitGTK, Windows WebView2)
 - **Protocol**: pinned IronRDP component crates aligned with ironrdp-egfx 0.5.0; the facade migration is complete. Cargo.toml/Cargo.lock are authoritative for component versions. The shared DRDYNVC registers graphics and Display Control. Use upstream APIs rather than custom protocol implementations.
-- **GPU**: wgpu 24 (Metal / Vulkan / DX12)
+- **GPU**: wgpu 31 (Metal / Vulkan / DX12)
 - **Credentials**: `keyring` crate → macOS Keychain, Linux Secret Service, Windows Credential Manager
 
 ## Key Libraries

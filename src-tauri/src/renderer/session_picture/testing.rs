@@ -95,7 +95,10 @@ pub(crate) fn read_back(
     queue.submit([encoder.finish()]);
     buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
     device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(60)),
+        })
         .expect("the GPU finishes the copy");
     let mapped = buffer
         .slice(..)

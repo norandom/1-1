@@ -88,7 +88,7 @@ graph TB
 | Layer | Choice / Version | Role in Feature | Notes |
 |-------|------------------|-----------------|-------|
 | Protocol | `ironrdp-egfx` =0.5.0, `ironrdp-graphics` =0.11.0, `ironrdp-session` =0.13.0 | PDU types, ZGFX, compositor, CPU reference conversions | Public API only |
-| GPU | wgpu 24 for step 1; upgraded before step 2 | Conversion, per-session picture, read-back, surface import | Upgrade is its own task group |
+| GPU | wgpu 31.0.1 since task 6.2 (step 1 was built on 24) | Conversion, per-session picture, read-back, surface import | Upgrade is its own task group |
 | Windows decoder | Media Foundation H.264 decoder, D3D11, `windows` =0.62.2 | Step 2 | Probe first; system component |
 | macOS decoder | VideoToolbox through `objc2-video-toolbox` | Step 2 | New dependencies, macOS only |
 | Linux decoder | GStreamer `vah264dec` through the existing FFI, DMA-BUF output | Step 2 | GStreamer ≥ 1.24 for DMA-BUF; else step 1 |
@@ -517,7 +517,7 @@ Stages 7 to 9 depend only on the contracts of stage 3 and on stage 6, and do not
 
 - **A hardware decoder that fails while running**: one automatic reconnect with the hardware decoder disabled for that host until the app restarts. This is how requirement 5.2 is met for that failure.
 - **Upstream**: the tap is built now, and the hook proposal goes upstream with the measurements.
-- **wgpu**: upgraded after step 1 and before any import code.
+- **wgpu**: upgraded after step 1 and before any import code. Done in task 6.2: 31.0.1.
 - **Defaults**: per platform, step and codec.
 
 ## Open Questions
