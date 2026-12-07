@@ -9,6 +9,7 @@ use crate::renderer::session_picture::testing::{
     Download, FakeSurface, Step, Writer, i420, nv12, op, output_rect, output_region, pattern_pixel,
     surface_op, surface_rect,
 };
+use crate::renderer::shared_frame::{LostPixels, Recorded};
 
 const W: u32 = 12;
 const H: u32 = 8;
@@ -300,10 +301,10 @@ fn damage_of_another_size_without_the_whole_frame_is_refused() {
 
 /// A decoder's surface (task 7.1): the model stands for a layer whose import
 /// fails, so it paints the surface's download, exactly as the same planes,
-/// and reports the failure to the store, which files the session's first
-/// only.
+/// and records the failure in the store, which keeps the session's first
+/// for good and says "first" once.
 #[test]
-fn a_surface_is_painted_from_its_download_and_reported_once() {
+fn a_surface_is_painted_from_its_download_and_recorded_once() {
     let (store, mut writer) = shown_store();
     let (planes_store, mut planes_writer) = shown_store();
     let (mut session, mut reference) = (ModelSession::default(), ModelSession::default());
@@ -331,7 +332,7 @@ fn a_surface_is_painted_from_its_download_and_reported_once() {
     session.take(&store).expect("a surface's download");
     reference.take(&planes_store).expect("planes");
     assert_eq!(started(&session), started(&reference), "the first take");
-    assert_eq!(store.take_import_failure(), Some(ImportError::NoHandle));
+    assert_eq!(store.import_failure(), Some(ImportError::NoHandle));
 
     both(
         &[
@@ -344,62 +345,139 @@ fn a_surface_is_painted_from_its_download_and_reported_once() {
     session.take(&store).expect("two surfaces' downloads");
     reference.take(&planes_store).expect("planes");
     assert_eq!(started(&session), started(&reference), "the second take");
-    assert_eq!(store.take_import_failure(), None, "reported once");
+    assert_eq!(
+        store.import_failure(),
+        Some(ImportError::NoHandle),
+        "it stays"
+    );
+    assert_eq!(
+        store.record_import_failure(ImportError::NotSupported),
+        Recorded::Again,
+        "the first was had"
+    );
+    assert_eq!(store.take_lost_pixels(), None, "nothing lost");
     for count in &downloads {
         assert_eq!(count.load(AtomicOrdering::SeqCst), 1, "one download each");
     }
 }
 
-/// A surface whose download fails too is refused after its import failure
-/// was reported, as the GPU picture refuses it; nothing is painted.
+/// A surface whose download fails, or breaks its contract (another size),
+/// is not painted, as on the render thread (task 7.1 review): its area keeps
+/// what it showed, the store gets the lost pixels, and the model goes on
+/// with the pictures after it.
 #[test]
-fn a_surface_neither_imported_nor_downloaded_is_refused() {
+fn a_surface_that_is_not_drawn_is_lost_pixels_and_the_model_goes_on() {
     let (store, mut writer) = shown_store();
+    let drawn = |seed| op(i420(3, 3, seed), (9, 0), &[surface_rect(0, 0, 3, 3)]);
+    writer.section(&[&store], vec![Step::Picture(drawn(3))]);
+    let mut session = ModelSession::default();
+    session.take(&store).expect("AVC420");
     let failing = FakeSurface::new(i420(4, 4, 1)).with_download(Download::Fails);
+    let resized =
+        FakeSurface::new(nv12(&i420(4, 3, 2))).with_download(Download::Gives(nv12(&i420(2, 2, 2))));
+    writer.section(
+        &[&store],
+        vec![
+            Step::Picture(surface_op(failing, (0, 0), &[surface_rect(0, 0, 4, 4)])),
+            Step::Picture(surface_op(resized, (6, 4), &[surface_rect(0, 0, 4, 3)])),
+            Step::Picture(drawn(4)),
+        ],
+    );
+    // What the session showed, with only the picture after the lost ones.
+    let mut expected = started(&session).clone();
+    let reference_store = SharedFrame::new(W, H);
+    Writer::new(W, H).section(&[&reference_store], vec![Step::Picture(drawn(4))]);
+    expected
+        .apply(&reference_store, &reference_store.take_update())
+        .expect("planes");
+    session.take(&store).expect("lost pixels are no error");
+    assert_eq!(
+        started(&session),
+        &expected,
+        "the lost areas keep what they showed; the picture after them is drawn"
+    );
+    assert_eq!(
+        store.take_lost_pixels(),
+        Some(LostPixels {
+            around: output_rect(0, 0, 10, 7),
+            pictures: 2,
+        })
+    );
+    assert_eq!(store.import_failure(), Some(ImportError::NoHandle));
+}
+
+/// A surface that reaches no pixel of the frame is left alone, as on the
+/// render thread (task 7.1 review): no download, nothing recorded.
+#[test]
+fn a_surface_that_reaches_no_pixel_is_left_alone() {
+    let (store, mut writer) = shown_store();
+    let beyond = FakeSurface::new(i420(4, 4, 1));
+    let downloads = beyond.downloads();
+    writer.section(
+        &[&store],
+        vec![
+            Step::Picture(op(i420(2, 2, 2), (0, 0), &[surface_rect(0, 0, 2, 2)])),
+            Step::Picture(surface_op(beyond, (W, 0), &[surface_rect(0, 0, 4, 4)])),
+        ],
+    );
+    let mut session = ModelSession::default();
+    session.take(&store).expect("AVC420");
+    assert_eq!(downloads.load(AtomicOrdering::SeqCst), 0);
+    assert_eq!(store.import_failure(), None);
+    assert_eq!(store.take_lost_pixels(), None);
+}
+
+/// The render side keeps serving after lost pixels: a read-back of their
+/// area gives what it kept, so the tap pays those pixels back, and the host
+/// asked by the lost report draws them again.
+#[test]
+fn a_read_back_of_lost_pixels_gives_what_the_area_kept() {
+    let store = SharedFrame::new(W, H);
+    let server = ModelServer::start(&store);
+    let mut writer = Writer::new(W, H);
+    // RGBA, and a picture elsewhere that starts the session's picture.
+    writer.section(
+        &[&store],
+        vec![
+            Step::Rgba(output_rect(0, 0, W, H), 1),
+            Step::Picture(op(i420(2, 2, 1), (10, 6), &[surface_rect(0, 0, 2, 2)])),
+        ],
+    );
+    // A read-back is served after the update before it: the model took the
+    // first section on its own before the next is written.
+    store
+        .read_back(
+            &output_region(&[output_rect(0, 0, 1, 1)]),
+            Duration::from_secs(30),
+        )
+        .expect("served");
+    let failing = FakeSurface::new(i420(4, 4, 2)).with_download(Download::Fails);
     writer.section(
         &[&store],
         vec![Step::Picture(surface_op(
             failing,
-            (0, 0),
+            (1, 1),
             &[surface_rect(0, 0, 4, 4)],
         ))],
     );
-    let mut session = ModelSession::default();
+    let answer = store
+        .read_back(
+            &output_region(&[output_rect(1, 1, 5, 5)]),
+            Duration::from_secs(30),
+        )
+        .expect("served");
+    let kept: Vec<u8> = (1..5)
+        .flat_map(|y| (1..5).flat_map(move |x| pattern_pixel(x, y, 1)))
+        .collect();
     assert_eq!(
-        session.take(&store),
-        Err(ModelError::Download(
-            "the decoder's picture was not downloaded: failure forced by a test".into()
-        ))
+        answer
+            .into_iter()
+            .flat_map(|part| part.rgba)
+            .collect::<Vec<_>>(),
+        kept
     );
-    assert!(session.picture().is_none());
-    assert_eq!(store.take_import_failure(), Some(ImportError::NoHandle));
-}
-
-/// The render side of a session that refuses a surface ends as a failed
-/// layer does: the session's read-back is answered with "no renderer", the
-/// answer on which the tap asks the host for the pixels again (task 3.8).
-#[test]
-fn after_a_refused_surface_a_read_back_finds_no_renderer() {
-    let store = SharedFrame::new(W, H);
-    let server = ModelServer::start(&store);
-    let failing = FakeSurface::new(i420(4, 4, 1)).with_download(Download::Fails);
-    Writer::new(W, H).section(
-        &[&store],
-        vec![Step::Picture(surface_op(
-            failing,
-            (0, 0),
-            &[surface_rect(0, 0, 4, 4)],
-        ))],
-    );
-    let answer = store.read_back(
-        &output_region(&[output_rect(0, 0, 4, 4)]),
-        Duration::from_secs(30),
-    );
-    assert!(
-        matches!(answer, Err(ReadBackError::NoRenderer)),
-        "{answer:?}"
-    );
-    assert!(matches!(server.stop(), Err(ModelError::Download(_))));
+    assert!(store.take_lost_pixels().is_some());
+    server.stop().expect("the model goes on");
 }
 
 #[test]

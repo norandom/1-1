@@ -2322,6 +2322,147 @@ async fn the_last_request_to_draw_again_is_kept_for_leaving_the_gpu() {
     host.end().await;
 }
 
+// Task 7.1 review: pictures the render thread never took when the layer
+// falls back (no render thread served the store yet; a failed pass leaves
+// the sessions after the failing one so) are dropped with the fallback, a
+// decoder's surface among them going back to its decoder; their pixels are
+// lost, and the session asks the host, once, to draw the picture again when
+// it moves to the canvas. No reconnect.
+#[tokio::test(start_paused = true)]
+async fn pictures_still_queued_when_the_layer_falls_back_are_dropped_and_asked_for() {
+    use crate::renderer::display_path::{DisplayPathState, Path, Reason};
+    use ironrdp_egfx::pdu::Avc420Region;
+    let mut host = HostedSession::start("queued-at-fallback").await;
+    let display = DisplayPathState::new(Path::Native, Reason::Available);
+    assert!(display.register(&host.id, &host.store));
+    host.open().await;
+    host.frame(
+        1,
+        vec![GfxPdu::WireToSurface1(sub_rect_clearcodec_wire(
+            [5, 6, 7],
+            0,
+            0,
+            W,
+            H,
+        ))],
+    )
+    .await;
+    host.frame(
+        2,
+        vec![avc420_wire(
+            &[Avc420Region::new(8, 8, 40, 40, 22, 100)],
+            &unit(1),
+        )],
+    )
+    .await;
+    assert_eq!(HostedSession::repaint_requests(&host.written().await), 0);
+    assert_eq!(
+        host.policy.h264_counts().frames(PicturePath::GpuConversion),
+        1
+    );
+    assert!(host.store.has_queued_pictures(), "nothing took the picture");
+
+    display.fall_back(Reason::RuntimeFailure("injected".into()));
+    assert!(
+        !host.store.has_queued_pictures(),
+        "dropped with the fallback"
+    );
+    assert_eq!(host.manager.use_canvas_everywhere().await, 1);
+    assert_eq!(
+        HostedSession::repaint_requests(&host.written().await),
+        1,
+        "the host is asked once for the dropped picture's pixels"
+    );
+    host.frame(
+        3,
+        vec![avc420_wire(
+            &[Avc420Region::new(8, 8, 40, 40, 22, 100)],
+            &unit(2),
+        )],
+    )
+    .await;
+    until("the canvas shows the reference image", || {
+        host.canvas() == host.reference_image()
+    })
+    .await;
+    host.assert_never_reconnected().await;
+    host.end().await;
+}
+
+// Task 7.1 review: pixels the render thread could not draw (a decoder's
+// picture neither imported nor downloaded) are reported through the store;
+// the session asks the host to draw the picture again, as for the tap's own
+// reports: while the tap stays on the GPU, and at a switch to the canvas,
+// which takes the store away. The layer and the tap go on; no reconnect.
+#[tokio::test(start_paused = true)]
+async fn pixels_the_render_thread_lost_are_asked_for() {
+    use crate::renderer::picture::OutputRect;
+    use crate::renderer::session_picture::model::ModelServer;
+    use ironrdp_egfx::pdu::Avc420Region;
+    let lost = OutputRect::new(8, 8, 48, 48).expect("a valid rectangle");
+    let mut host = HostedSession::start("lost-pixels").await;
+    let render = ModelServer::start(&host.store);
+    host.open().await;
+    host.frame(
+        1,
+        vec![GfxPdu::WireToSurface1(sub_rect_clearcodec_wire(
+            [5, 6, 7],
+            0,
+            0,
+            W,
+            H,
+        ))],
+    )
+    .await;
+    host.frame(
+        2,
+        vec![avc420_wire(
+            &[Avc420Region::new(8, 8, 40, 40, 22, 100)],
+            &unit(1),
+        )],
+    )
+    .await;
+    assert_eq!(HostedSession::repaint_requests(&host.written().await), 0);
+
+    // What the render thread does when it cannot draw a picture.
+    host.store.note_lost_pixels(lost);
+    host.frame(
+        3,
+        vec![GfxPdu::WireToSurface1(sub_rect_clearcodec_wire(
+            [9, 130, 240],
+            48,
+            48,
+            16,
+            16,
+        ))],
+    )
+    .await;
+    assert_eq!(
+        HostedSession::repaint_requests(&host.written().await),
+        1,
+        "asked once while on the GPU"
+    );
+    assert_eq!(host.store.take_lost_pixels(), None, "the session took it");
+    assert_eq!(
+        host.policy.h264_counts().frames(PicturePath::CpuConversion),
+        0,
+        "the tap stays on the GPU"
+    );
+
+    // Requests are spaced; then pixels are lost just before a switch.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    host.store.note_lost_pixels(lost);
+    assert_eq!(host.manager.use_canvas_everywhere().await, 1);
+    assert_eq!(
+        HostedSession::repaint_requests(&host.written().await),
+        1,
+        "asked once at the switch"
+    );
+    render.stop().expect("the model takes AVC420");
+    host.assert_never_reconnected().await;
+    host.end().await;
+}
+
 // Task 3.8, from the 3.7 review: a push the store refuses is a broken
 // contract, asserted in debug builds; the assertion fires after the write
 // section ends, so the store's lock is not poisoned and the store stays

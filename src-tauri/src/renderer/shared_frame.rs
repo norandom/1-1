@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use std::{fmt, mem};
 
 use super::import::ImportError;
-use super::picture::PictureOp;
+use super::picture::{OutputRect, PictureOp};
 use super::region::OutputRegion;
 
 mod read_back;
@@ -156,6 +156,21 @@ struct SharedFrameInner {
     /// The session's read-back request and its answer
     /// ([`SharedFrame::read_back`]).
     read_back: read_back::ReadBackSlot,
+    /// Whether a render thread takes the pictures ([`SharedFrame::let_go`]).
+    taker: Taker,
+}
+
+/// Whether a render thread takes a store's pictures (spec
+/// rdp-h264-zero-copy, task 7.1 review).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Taker {
+    /// The layer's render thread, or the one that starts once the store is
+    /// registered.
+    #[default]
+    RenderThread,
+    /// None, for good: the layer fell back to the canvas, its render thread
+    /// ended, or it let go of this store.
+    Gone,
 }
 
 /// A session's picture on the native path: written by the session actor,
@@ -185,24 +200,51 @@ pub struct SharedFrame {
     /// Signals a change of the read-back slot (an answer, a freed slot),
     /// with `inner`'s lock: the session waits on it in `read_back`.
     read_back_done: Condvar,
-    /// The first decoder surface of the session the render thread could not
-    /// import ([`Self::report_import_failure`]). A lock of its own, like
-    /// `presents`.
-    import_failure: Mutex<ImportReport>,
+    /// What the render thread tells the session side about decoder surfaces
+    /// ([`Self::record_import_failure`], [`Self::note_lost_pixels`]). A
+    /// lock of its own, like `presents`.
+    reports: Mutex<RenderReports>,
 }
 
-/// Where the session's report of a failed import stands (spec
-/// rdp-h264-zero-copy, task 7.1): filed once per store, for the session's
-/// life, and taken once by the session side.
+/// What the render thread tells the session side about decoder surfaces
+/// (spec rdp-h264-zero-copy, task 7.1).
 #[derive(Debug, Default)]
-enum ImportReport {
-    /// No import of the session's surfaces has failed.
+struct RenderReports {
+    /// The session's first failed import, kept for the store's life: the
+    /// store outlives the connection, and every later connection's tap asks.
+    import_failure: Option<ImportError>,
+    /// Pixels lost since the session side last took them.
+    lost: Option<LostPixels>,
+    /// Whether pixels were ever lost, for logging that once.
+    lost_before: Seen,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Seen {
     #[default]
-    Clear,
-    /// The first failure, until the session side takes it.
-    Filed(ImportError),
-    /// Taken. Later failures are not filed again.
-    Taken,
+    Never,
+    Before,
+}
+
+/// Whether a report of the render thread was the store's first of its kind:
+/// the render thread logs only that one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recorded {
+    First,
+    Again,
+}
+
+/// Output pixels the render thread could not draw (task 7.1): pictures whose
+/// decoder surface was neither imported nor downloaded. Their area keeps the
+/// pixels the session's picture had; the session asks the host to draw the
+/// picture again (task 3.8). Bounded whatever the number of pictures: one
+/// rectangle around them all, and their count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LostPixels {
+    /// The rectangle around every lost area, in output coordinates.
+    pub around: OutputRect,
+    /// How many pictures were lost.
+    pub pictures: u64,
 }
 
 /// Guard for batched writes. Holds the mutex for the duration of multiple update_rect calls.
@@ -308,11 +350,23 @@ impl WriteGuard<'_> {
     /// - On a resize or graphics reset it pushes the new held region in the
     ///   same section as the full update ([`Self::update_full`]), so the
     ///   render thread never sees the new frame with the old region.
+    ///
+    /// Once the render side let go of the store ([`SharedFrame::let_go`]),
+    /// `ops` are dropped at once (a decoder surface goes back to its
+    /// decoder) and only the held region is kept: nothing would ever take
+    /// them. Their pixels are lost like those of pictures dropped at the let
+    /// go, and asked for the same way. Not refused: the writer asked
+    /// [`SharedFrame::has_room_for`] before the let go, and a refusal is a
+    /// broken contract to it.
     pub fn push_pictures(
         &mut self,
         ops: Vec<PictureOp>,
         held: OutputRegion,
     ) -> Result<(), QueueFull> {
+        if self.inner.taker == Taker::Gone {
+            self.inner.held = held;
+            return Ok(());
+        }
         if !fits(&self.inner.pictures, &ops) {
             return Err(QueueFull { ops, held });
         }
@@ -344,12 +398,13 @@ impl SharedFrame {
                 pictures: Vec::new(),
                 held: OutputRegion::default(),
                 read_back: read_back::ReadBackSlot::default(),
+                taker: Taker::RenderThread,
             }),
             dirty: AtomicBool::new(false),
             version: AtomicU64::new(0),
             presents: Mutex::default(),
             read_back_done: Condvar::new(),
-            import_failure: Mutex::default(),
+            reports: Mutex::default(),
         })
     }
 
@@ -470,16 +525,54 @@ impl SharedFrame {
     /// Ask before [`Self::begin_write`], never while a [`WriteGuard`] is
     /// alive: both take the same mutex, so asking under a guard deadlocks.
     /// Ask with every picture the graphics frame will push, not per update.
+    ///
+    /// No, whatever `ops`, once the render side let go of the store
+    /// ([`Self::let_go`]): nothing would take them, so the writer converts
+    /// on the CPU instead.
     pub fn has_room_for(&self, ops: &[PictureOp]) -> bool {
-        fits(&self.inner.lock().unwrap().pictures, ops)
+        let inner = self.inner.lock().unwrap();
+        inner.taker == Taker::RenderThread && fits(&inner.pictures, ops)
+    }
+
+    /// The render side lets go of this store for good: the layer fell back
+    /// to the canvas, its render thread ended (by any path, a failed pass
+    /// included), or another store took the session's id (spec
+    /// rdp-h264-zero-copy, tasks 3.5 and 7.1). The read-back filed or being
+    /// served fails with [`ReadBackError::NoRenderer`], and so does every
+    /// later one; the queued pictures are dropped, so a decoder surface among
+    /// them goes back to its decoder now and not when the session ends (the
+    /// layer never keeps a decoder surface); pictures pushed from now on are
+    /// dropped as they come, and [`Self::has_room_for`] says no.
+    ///
+    /// The held region stays: its pixels existed only on the GPU. The
+    /// graphics tap reads them back when it leaves the GPU or meets a
+    /// reader, gets `NoRenderer`, and reports them, so the session asks the
+    /// host to draw the picture again (task 3.8). A poisoned store is
+    /// skipped: this runs while a render thread unwinds.
+    pub(super) fn let_go(&self) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        inner.taker = Taker::Gone;
+        let dropped = mem::take(&mut inner.pictures);
+        if inner.damage.is_none() {
+            inner.received = None;
+        }
+        let ended = inner.read_back.end();
+        drop(inner);
+        if ended {
+            self.read_back_done.notify_all();
+        }
+        // Outside the lock: a surface's drop reaches its decoder.
+        drop(dropped);
     }
 
     /// Whether pictures wait to be taken. The render thread asks it of a
     /// session without a GPU picture of its own, whose damage it must leave
     /// alone while the session is hidden: the first queued picture makes
     /// the session's picture ([`Self::take_full`], then
-    /// [`Self::take_update`]).
-    pub(super) fn has_queued_pictures(&self) -> bool {
+    /// [`Self::take_update`]). The tests of the let go ask it too.
+    pub(crate) fn has_queued_pictures(&self) -> bool {
         !self
             .inner
             .lock()
@@ -521,48 +614,62 @@ impl SharedFrame {
         }
     }
 
-    /// The render thread could not import a decoder surface of this session
-    /// and drew its download instead (spec rdp-h264-zero-copy, task 7.1).
-    /// Called on every failed import; only the session's first is filed, for
-    /// the store's life, so the session side hears of it once
-    /// ([`Self::take_import_failure`]). Returns whether this one was filed.
-    pub(super) fn report_import_failure(&self, error: ImportError) -> bool {
-        let mut report = self
-            .import_failure
-            .lock()
-            .expect("import report lock poisoned");
-        match *report {
-            ImportReport::Clear => {
-                *report = ImportReport::Filed(error);
-                true
+    /// Render side: an import of this session's decoder surfaces failed
+    /// (spec rdp-h264-zero-copy, task 7.1). Called on every failed import;
+    /// the first is kept for the store's life ([`Self::import_failure`]),
+    /// later ones change nothing. [`Recorded::First`] once per store: the
+    /// render thread logs that one.
+    pub(super) fn record_import_failure(&self, error: ImportError) -> Recorded {
+        let mut reports = self.lock_reports();
+        match reports.import_failure {
+            None => {
+                reports.import_failure = Some(error);
+                Recorded::First
             }
-            ImportReport::Filed(_) | ImportReport::Taken => false,
+            Some(_) => Recorded::Again,
         }
     }
 
-    /// The session's failed import, once: the first call after the render
-    /// thread filed it gives it, every other call `None`. The store lives as
-    /// long as the session, across reconnects, so a later connection does
-    /// not hear of it again: the session side keeps it.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the tap asks its decoder for planes after it with task 7.2"
-        )
-    )]
-    pub fn take_import_failure(&self) -> Option<ImportError> {
-        let mut report = self
-            .import_failure
-            .lock()
-            .expect("import report lock poisoned");
-        if !matches!(*report, ImportReport::Filed(_)) {
-            return None;
+    /// Whether imports of this session's decoder surfaces failed: the first
+    /// failure, for the store's life, as often as asked. The store lives as
+    /// long as the session, across reconnects, so every connection's tap
+    /// can ask before it takes surfaces to the GPU (task 7.2).
+    pub fn import_failure(&self) -> Option<ImportError> {
+        self.lock_reports().import_failure.clone()
+    }
+
+    /// Render side: the pixels of `area` (output coordinates) were not drawn,
+    /// because a picture's decoder surface was neither imported nor
+    /// downloaded (task 7.1). They join the report the session side takes
+    /// ([`Self::take_lost_pixels`]). [`Recorded::First`] for the store's
+    /// first lost pixels: the render thread logs that once.
+    pub(crate) fn note_lost_pixels(&self, area: OutputRect) -> Recorded {
+        let mut reports = self.lock_reports();
+        reports.lost = Some(match reports.lost {
+            None => LostPixels {
+                around: area,
+                pictures: 1,
+            },
+            Some(lost) => LostPixels {
+                around: lost.around.around(area),
+                pictures: lost.pictures.saturating_add(1),
+            },
+        });
+        match mem::replace(&mut reports.lost_before, Seen::Before) {
+            Seen::Never => Recorded::First,
+            Seen::Before => Recorded::Again,
         }
-        match mem::replace(&mut *report, ImportReport::Taken) {
-            ImportReport::Filed(error) => Some(error),
-            ImportReport::Clear | ImportReport::Taken => None,
-        }
+    }
+
+    /// Session side: the pixels the render thread lost since the last call
+    /// ([`Self::note_lost_pixels`]). The session asks the host to draw the
+    /// picture again, as for the graphics tap's reports (task 3.8).
+    pub fn take_lost_pixels(&self) -> Option<LostPixels> {
+        self.lock_reports().lost.take()
+    }
+
+    fn lock_reports(&self) -> std::sync::MutexGuard<'_, RenderReports> {
+        self.reports.lock().expect("render reports lock poisoned")
     }
 
     /// The whole picture, for a reader that has nothing yet (a session

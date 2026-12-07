@@ -19,7 +19,7 @@ use std::mem;
 use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 
-use super::{SharedFrame, SharedFrameInner};
+use super::{SharedFrame, SharedFrameInner, Taker};
 use crate::renderer::picture::OutputRect;
 use crate::renderer::region::OutputRegion;
 
@@ -176,8 +176,9 @@ impl ReadBackSlot {
     }
 
     /// Answers a request filed or being served with
-    /// [`ReadBackError::NoRenderer`]; false when there was none.
-    fn end(&mut self) -> bool {
+    /// [`ReadBackError::NoRenderer`] (the render side let go of the store,
+    /// [`SharedFrame::let_go`]); false when there was none.
+    pub(super) fn end(&mut self) -> bool {
         match self.state {
             SlotState::Filed { id, .. } | SlotState::Serving { id } => {
                 self.state = SlotState::Answered {
@@ -291,11 +292,13 @@ impl SharedFrame {
         let Some(wake) = self.wake.get() else {
             return Err(ReadBackError::NoRenderer);
         };
-        // Asked under this lock: the render side ends the wake before it
-        // fails what is filed, so a request is either refused here or
-        // failed there.
+        // Asked under this lock: the render side ends the wake, or lets go
+        // of the store under this lock (a store that lost its session id to
+        // another one, whose shared wake still rings), before it fails what
+        // is filed, so a request is either refused here or failed there.
+        let unserved = |inner: &SharedFrameInner| wake.has_ended() || inner.taker == Taker::Gone;
         while !inner.read_back.is_free() {
-            if wake.has_ended() {
+            if unserved(&inner) {
                 return Err(ReadBackError::NoRenderer);
             }
             let (guard, waited) = self.wait_for_slot(inner, deadline);
@@ -304,7 +307,7 @@ impl SharedFrame {
                 return Err(ReadBackError::TimedOut);
             }
         }
-        if wake.has_ended() {
+        if unserved(&inner) {
             return Err(ReadBackError::NoRenderer);
         }
         let id = inner.read_back.file(rects);
@@ -338,20 +341,6 @@ impl SharedFrame {
             id: Some(id),
             rects,
         })
-    }
-
-    /// Fails the read-back filed or being served with
-    /// [`ReadBackError::NoRenderer`]: the render side ended (its `Wake` is
-    /// ended first) or let go of this store. A poisoned store is skipped,
-    /// as in [`Self::finish_read_back`]; this runs while a render thread
-    /// unwinds.
-    pub(in crate::renderer) fn end_read_backs(&self) {
-        let Ok(mut inner) = self.inner.lock() else {
-            return;
-        };
-        if inner.read_back.end() {
-            self.read_back_done.notify_all();
-        }
     }
 
     /// Answers request `id`, if it is still being served, and wakes its

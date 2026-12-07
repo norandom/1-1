@@ -57,9 +57,9 @@ impl Picture {
 /// `Sync` as well as `Send`: a picture is shared (`Arc<Picture>`) between the
 /// session's thread and the render thread.
 pub trait DecoderSurface: Send + Sync + fmt::Debug {
-    /// The handle the layer imports it by; `None` when it has none the layer
-    /// could open (a stand-in surface in tests), so the import fails and the
-    /// download is drawn.
+    /// The handle the layer imports it by. Every hardware decoder gives one;
+    /// `None` exists for stand-in surfaces in tests, whose import then fails
+    /// with `ImportError::NoHandle` and whose download is drawn.
     fn handle(&self) -> Option<&SurfaceHandle>;
 
     /// The pixels that are shown; the surface's texture may be larger.
@@ -69,13 +69,40 @@ pub trait DecoderSurface: Send + Sync + fmt::Debug {
     fn matrix(&self) -> YuvMatrix;
 
     /// The picture copied to main memory, for a layer that cannot import it
-    /// (requirement 3.5).
+    /// (requirement 3.5) and for the graphics tap's CPU mode.
+    ///
+    /// The contract callers rely on: planes of exactly [`Self::visible_size`]
+    /// (`YuvFrame::visible`) in [`Self::matrix`], whose strides and lengths
+    /// hold every visible row. Callers go through [`checked_download`],
+    /// which counts a download of another size or matrix as failed.
     ///
     /// # Errors
     ///
     /// The decoder could not copy the picture (its device was lost, for
     /// example).
     fn download(&self) -> Result<YuvFrame, PictureError>;
+}
+
+/// `surface`'s download ([`DecoderSurface::download`]), held to its
+/// contract: planes of another size or matrix than the surface announced
+/// count as a failed download, so no caller sizes rectangles by the one and
+/// reads the other.
+///
+/// # Errors
+///
+/// The download failed, or broke the contract
+/// ([`PictureError::NotAsAnnounced`]).
+pub fn checked_download(surface: &dyn DecoderSurface) -> Result<YuvFrame, PictureError> {
+    let frame = surface.download()?;
+    let announced = (surface.visible_size(), surface.matrix());
+    let downloaded = (frame.visible(), frame.matrix);
+    if downloaded != announced {
+        return Err(PictureError::NotAsAnnounced {
+            announced,
+            downloaded,
+        });
+    }
+    Ok(frame)
 }
 
 /// The handle a decoder's surface is imported by: one kind per platform,
@@ -126,6 +153,17 @@ pub enum PictureError {
     )]
     #[error("the decoder's picture was not downloaded: {0}")]
     Download(String),
+    /// The download's planes are not the size or the matrix the surface
+    /// announced ([`checked_download`]).
+    #[error(
+        "the decoder's picture downloaded as {}x{} in {:?}, announced as {}x{} in {:?}",
+        .downloaded.0.width, .downloaded.0.height, .downloaded.1,
+        .announced.0.width, .announced.0.height, .announced.1
+    )]
+    NotAsAnnounced {
+        announced: (PictureSize, YuvMatrix),
+        downloaded: (PictureSize, YuvMatrix),
+    },
 }
 
 /// What an H.264 picture is for.
@@ -283,6 +321,16 @@ impl OutputRect {
     /// Whether the rectangle covers no pixel.
     pub fn is_empty(self) -> bool {
         self.width() == 0 || self.height() == 0
+    }
+
+    /// The smallest rectangle that holds both.
+    pub fn around(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
     }
 }
 

@@ -12,17 +12,24 @@
 //! A hardware decoder's surface (task 7.1) is imported, converted and
 //! released in one pass: its plane views live for the conversion's call,
 //! and the update that holds it is dropped by the render thread after the
-//! pass. When the import fails, the surface's download is converted instead
-//! and the failure is reported to the session's frame store, which files
-//! the session's first (`SharedFrame::report_import_failure`).
+//! pass. When the import fails, the failure is recorded in the session's
+//! frame store (`SharedFrame::record_import_failure`) and the surface's
+//! download is converted instead. When the download fails too, the picture
+//! is not drawn: its area keeps the pixels it had, the store hears of the
+//! lost pixels (`SharedFrame::note_lost_pixels`), and the session asks the
+//! host to draw the picture again; the layer goes on for every session
+//! (requirement 5.2). A surface none of whose rectangles lands in the
+//! picture is neither imported nor downloaded.
 
 use std::ops::Range;
 
 use super::import::{Import, ImportError};
-use super::picture::{DecoderSurface, OutputRect, Picture, PictureError, PictureOp, View};
+use super::picture::{
+    DecoderSurface, OutputRect, Picture, PictureError, PictureOp, View, checked_download,
+};
 use super::region::OutputRegion;
-use super::shared_frame::{Damage, SharedFrame, Update};
-use super::yuv::{PlaneError, YuvConverter};
+use super::shared_frame::{Damage, Recorded, SharedFrame, Update};
+use super::yuv::{self, PlaneError, YuvConverter};
 
 /// The format of every session picture, and so the target format of the
 /// converter that draws into it.
@@ -57,12 +64,6 @@ pub enum SessionPictureError {
     /// The planes of a picture cannot be converted.
     #[error("an H.264 picture was not converted: {0}")]
     Planes(#[from] PlaneError),
-    /// A decoder surface that was not imported could not be downloaded
-    /// either (task 7.1). Its pixels exist nowhere else, so the layer ends
-    /// as for any picture it cannot convert; the session then shows on the
-    /// canvas and asks the host for the pixels it lost (task 3.8).
-    #[error("an H.264 picture was neither imported nor downloaded: {0}")]
-    Download(PictureError),
     /// The device failed while a read-back waited for it (task 3.5): it is
     /// not used again, and the layer ends.
     #[error("the GPU device failed during a read-back: {0}")]
@@ -76,7 +77,8 @@ pub(super) struct Imports<'a> {
     /// Opens a surface on the layer's device: [`super::import::import`], or
     /// a stand-in in tests.
     pub import: Import,
-    /// The session's frame store, told of every import that fails.
+    /// The session's frame store, told of every import that fails and of
+    /// pixels lost.
     pub store: &'a SharedFrame,
 }
 
@@ -141,10 +143,10 @@ impl SessionPicture {
     ///
     /// An AVC444 view, before anything is drawn; damage of another frame
     /// size without the whole frame, or a frame no texture can hold, before
-    /// anything is drawn; planes the converter refuses, or a decoder surface
-    /// neither imported nor downloaded, after the pictures before them were
-    /// drawn. Each ends the native layer, which shows the session on the
-    /// canvas instead.
+    /// anything is drawn; planes the converter refuses, after the pictures
+    /// before them were drawn. Each ends the native layer, which shows the
+    /// session on the canvas instead. A decoder surface neither imported nor
+    /// downloaded is no error: its pixels are lost and reported to the store.
     pub(super) fn apply(
         &mut self,
         device: &wgpu::Device,
@@ -288,7 +290,7 @@ fn draw(
             surface.as_ref(),
             op,
             target,
-        )?,
+        ),
     }
     Ok(())
 }
@@ -296,7 +298,11 @@ fn draw(
 /// Draws the decoder surface of `op` from its imported planes, which are
 /// released when this returns. When the import fails, the failure goes to
 /// the store and the surface's download is converted instead (design
-/// "Error Handling", requirement 3.5).
+/// "Error Handling", requirement 3.5); when no planes come of that either,
+/// the picture's area is lost pixels for the store, and nothing is drawn.
+/// A surface none of whose rectangles lands in `target` is neither imported
+/// nor downloaded: an import could stage work (a fence wait, task 8.3) for
+/// a submit that never comes.
 fn draw_surface(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -305,38 +311,66 @@ fn draw_surface(
     surface: &dyn DecoderSurface,
     op: &PictureOp,
     target: &wgpu::Texture,
-) -> Result<(), SessionPictureError> {
-    match (imports.import)(device, queue, surface) {
+) {
+    let drawn = yuv::drawn_rects(
+        &op.rects,
+        surface.visible_size(),
+        op.surface_origin,
+        target.size(),
+    );
+    let Some(area) = around(&drawn) else {
+        return;
+    };
+    let error = match (imports.import)(device, queue, surface) {
         Ok(planes) => {
             let views = planes.views(surface.matrix());
             converter.convert_views(device, queue, &views, &op.rects, op.surface_origin, target);
+            return;
         }
-        Err(error) => {
-            report(imports.store, error);
-            let frame = surface.download().map_err(SessionPictureError::Download)?;
-            converter.convert_planes(
-                device,
-                queue,
-                &frame,
-                &op.rects,
-                op.surface_origin,
-                target,
-            )?;
-        }
+        Err(error) => error,
+    };
+    record_import_failure(imports.store, error);
+    let converted = checked_download(surface)
+        .map_err(Undrawn::Download)
+        .and_then(|frame| {
+            converter
+                .convert_planes(device, queue, &frame, &op.rects, op.surface_origin, target)
+                .map_err(Undrawn::Planes)
+        });
+    if let Err(why) = converted
+        && imports.store.note_lost_pixels(area) == Recorded::First
+    {
+        log::warn!(
+            "Session picture: a decoder's picture was neither imported nor downloaded ({why}); \
+             its pixels are lost until the host draws them again"
+        );
     }
-    Ok(())
 }
 
-/// Tells the store of a failed import; logged once, when the store files it.
-fn report(store: &SharedFrame, error: ImportError) {
-    let message = error.to_string();
-    if store.report_import_failure(error) {
+/// Why a decoder surface's download was not drawn.
+#[derive(Debug, thiserror::Error)]
+enum Undrawn {
+    #[error("{0}")]
+    Download(PictureError),
+    #[error("its planes were refused: {0}")]
+    Planes(PlaneError),
+}
+
+/// The rectangle around `rects`; `None` without any.
+fn around(rects: &[OutputRect]) -> Option<OutputRect> {
+    rects.iter().copied().reduce(OutputRect::around)
+}
+
+/// Records a failed import in the store; logged once per store, the only
+/// one formatted.
+fn record_import_failure(store: &SharedFrame, error: ImportError) {
+    if store.record_import_failure(error) == Recorded::First
+        && let Some(error) = store.import_failure()
+    {
         log::warn!(
-            "Session picture: a decoder's picture was not imported ({message}); \
-             it is drawn from its download"
+            "Session picture: a decoder's picture was not imported ({error}); \
+             this session's decoder pictures are drawn from their downloads"
         );
-    } else {
-        log::debug!("Session picture: a decoder's picture was not imported ({message})");
     }
 }
 

@@ -15,7 +15,7 @@ use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, Yuv420Fram
 use ironrdp_egfx::pdu::{Codec1Type, GfxPdu, PixelFormat, WireToSurface1Pdu};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 
-use crate::renderer::picture::{DecoderSurface, Picture};
+use crate::renderer::picture::{DecoderSurface, Picture, checked_download};
 use crate::renderer::yuv::{Chroma, YuvFrame};
 
 const BYTES_PER_PIXEL: usize = 4;
@@ -106,11 +106,12 @@ pub(super) fn upstream_frame(picture: Picture) -> DecoderResult<Yuv420Frame> {
 }
 
 /// A hardware decoder's surface in main memory, for the CPU mode (spec
-/// rdp-h264-zero-copy, task 7.1). Task 7.2 asks the decoder for planes
-/// instead where the tap converts on the CPU.
+/// rdp-h264-zero-copy, task 7.1), held to the download's contract: planes
+/// of another size than the surface announced, by which the update's
+/// rectangles were placed, fail as a failed download does. Task 7.2 asks
+/// the decoder for planes instead where the tap converts on the CPU.
 fn download(surface: &dyn DecoderSurface) -> DecoderResult<YuvFrame> {
-    surface
-        .download()
+    checked_download(surface)
         .map_err(|error| DecoderError::new("the decoder's picture was not downloaded", error))
 }
 
@@ -681,6 +682,17 @@ mod tests {
             panic!("a failed download gives no planes");
         };
         assert!(error.to_string().contains("not downloaded"), "{error}");
+        // A download of another size than announced (task 7.1 review): the
+        // update's rectangles were placed by the announced size, so it fails
+        // as a failed download does, without a panic.
+        let resized = Picture::Surface(Box::new(
+            FakeSurface::new(nv12(&i420(37, 21, 5)))
+                .with_download(Download::Gives(nv12(&i420(20, 21, 5)))),
+        ));
+        let Err(error) = upstream_frame(resized) else {
+            panic!("a download of another size gives no planes");
+        };
+        assert!(error.to_string().contains("announced"), "{error:?}");
     }
 
     // Task 3.7: the GPU mode's check of a picture's planes accepts exactly

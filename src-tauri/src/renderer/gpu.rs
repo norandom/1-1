@@ -885,9 +885,15 @@ impl Frames {
     /// with a picture applies its next update; a session whose store queued
     /// its first pictures gets its picture, from its whole frame and that
     /// update; a session whose store is gone, or was replaced, loses its
-    /// picture, and a read-back still waiting on that store ends. Returns
-    /// what the picture of the visible session (as the last pass set it)
-    /// took.
+    /// picture, and the layer lets go of a replaced store
+    /// ([`SharedFrame::let_go`]: a read-back waiting on it ends, its queued
+    /// pictures are dropped). Returns what the picture of the visible
+    /// session (as the last pass set it) took.
+    ///
+    /// When a session's picture fails, the pass stops there: the sessions
+    /// after it are not taken, and the layer ends. The render thread's end
+    /// lets go of every store ([`DisplayPathState::renderer_ended`]), so
+    /// their queued surfaces go back to their decoders then.
     ///
     /// A session's read-back (task 3.5) is taken before its update and
     /// answered after it, from its picture, so the answer shows every
@@ -904,7 +910,7 @@ impl Frames {
                 .iter()
                 .any(|(live_id, store)| live_id == id && session.is_for(store));
             if !kept && let Some(store) = session.store.upgrade() {
-                store.end_read_backs();
+                store.let_go();
             }
             kept
         });

@@ -8,7 +8,7 @@
 
 use std::ops::Range;
 
-use super::picture::{OutputPoint, PictureSize, SurfaceRect};
+use super::picture::{OutputPoint, OutputRect, PictureSize, SurfaceRect};
 
 /// How YUV maps to RGB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,6 +303,30 @@ struct Scissor {
     y: u32,
     width: u32,
     height: u32,
+}
+
+/// The target pixels the converter draws for `rects` of a picture of
+/// `visible` size whose top-left pixel sits at `origin` of a target of
+/// `target` size ([`YuvConverter::convert_views`]): each rectangle clipped
+/// to the visible picture and to the target, those left without a pixel
+/// dropped. Empty when a conversion would draw nothing.
+pub fn drawn_rects(
+    rects: &[SurfaceRect],
+    visible: PictureSize,
+    origin: OutputPoint,
+    target: wgpu::Extent3d,
+) -> Vec<OutputRect> {
+    scissors(rects, visible, origin, target)
+        .into_iter()
+        .filter_map(|scissor| {
+            OutputRect::new(
+                scissor.x,
+                scissor.y,
+                scissor.x + scissor.width,
+                scissor.y + scissor.height,
+            )
+        })
+        .collect()
 }
 
 /// Where `rects` of a picture of `visible` size land in a target of

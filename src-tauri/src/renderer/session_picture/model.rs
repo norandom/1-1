@@ -11,10 +11,12 @@
 //! that one.
 //!
 //! A decoder's surface (task 7.1) is drawn from its download, as the render
-//! thread draws it when the import fails, and the failure is reported to
-//! the store as the render thread reports it. The model has no device, so
-//! it imports nothing: it stands for a layer on which every import fails,
-//! which every platform is until tasks 8.3, 9.3 and 10.2.
+//! thread draws it when the import fails, and the failure is recorded in the
+//! store as the render thread records it; a surface whose download fails is
+//! lost pixels, reported to the store, and a surface that reaches no pixel
+//! of the frame is left alone, as on the render thread. The model has no
+//! device, so it imports nothing: it stands for a layer on which every
+//! import fails, which every platform is until tasks 8.3, 9.3 and 10.2.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -27,7 +29,9 @@ use ironrdp_egfx::decode::Yuv420Frame;
 
 use crate::renderer::import::ImportError;
 use crate::renderer::native_layer::Wake;
-use crate::renderer::picture::{DecoderSurface, OutputRect, Picture, PictureOp, View};
+use crate::renderer::picture::{
+    DecoderSurface, OutputRect, Picture, PictureOp, PictureSize, View, checked_download,
+};
 use crate::renderer::region::OutputRegion;
 use crate::renderer::shared_frame::{
     Damage, ReadBackAnswer, ReadBackError, RectPixels, SharedFrame, Update,
@@ -43,8 +47,6 @@ pub(crate) enum ModelError {
     PartialResize,
     #[error("upstream refuses the planes: {0}")]
     Planes(String),
-    #[error("a decoder's picture was neither imported nor downloaded: {0}")]
-    Download(String),
 }
 
 /// A session's picture as shown, on the CPU: tight RGBA rows.
@@ -183,20 +185,31 @@ impl PictureModel {
 
     /// Every pixel of `op`'s rectangles that lies in the visible picture
     /// and, moved to the surface origin, in the frame. A decoder's surface
-    /// is reported to `store` as not imported and painted from its download.
+    /// that reaches no such pixel is neither imported nor downloaded; any
+    /// other is recorded in `store` as not imported and painted from its
+    /// download, or, when the download fails or breaks its contract, or
+    /// upstream refuses its planes, not painted: its area is reported to
+    /// `store` as lost pixels.
     fn paint_picture(&mut self, store: &SharedFrame, op: &PictureOp) -> Result<(), ModelError> {
-        let frame = match &*op.picture {
-            Picture::Planes(frame) => Cow::Borrowed(frame),
+        let (frame, rgba) = match &*op.picture {
+            Picture::Planes(frame) => (Cow::Borrowed(frame), upstream_rgba(frame)?),
             Picture::Surface(surface) => {
-                store.report_import_failure(import_failure(surface.as_ref()));
-                let frame = surface
-                    .download()
-                    .map_err(|error| ModelError::Download(error.to_string()))?;
-                Cow::Owned(frame)
+                let Some(area) = self.reached(op, surface.visible_size()) else {
+                    return Ok(());
+                };
+                store.record_import_failure(import_failure(surface.as_ref()));
+                let downloaded = checked_download(surface.as_ref()).ok().and_then(|frame| {
+                    let rgba = upstream_rgba(&frame).ok()?;
+                    Some((frame, rgba))
+                });
+                let Some((frame, rgba)) = downloaded else {
+                    store.note_lost_pixels(area);
+                    return Ok(());
+                };
+                (Cow::Owned(frame), rgba)
             }
         };
         let frame = frame.as_ref();
-        let rgba = upstream_rgba(frame)?;
         for rect in &op.rects {
             for y in u32::from(rect.top())..u32::from(rect.bottom()) {
                 for x in u32::from(rect.left())..u32::from(rect.right()) {
@@ -216,6 +229,36 @@ impl PictureModel {
             }
         }
         Ok(())
+    }
+
+    /// The rectangle around the frame pixels that `op`'s rectangles reach
+    /// within a visible picture of `visible` size; `None` when they reach
+    /// none.
+    fn reached(&self, op: &PictureOp, visible: PictureSize) -> Option<OutputRect> {
+        let (origin_x, origin_y) = (
+            u64::from(op.surface_origin.x),
+            u64::from(op.surface_origin.y),
+        );
+        op.rects
+            .iter()
+            .filter_map(|rect| {
+                let right = u64::from(rect.right()).min(u64::from(visible.width));
+                let bottom = u64::from(rect.bottom()).min(u64::from(visible.height));
+                let left = origin_x + u64::from(rect.left());
+                let top = origin_y + u64::from(rect.top());
+                let right = (origin_x + right).min(u64::from(self.width));
+                let bottom = (origin_y + bottom).min(u64::from(self.height));
+                if left >= right || top >= bottom {
+                    return None;
+                }
+                OutputRect::new(
+                    u32::try_from(left).ok()?,
+                    u32::try_from(top).ok()?,
+                    u32::try_from(right).ok()?,
+                    u32::try_from(bottom).ok()?,
+                )
+            })
+            .reduce(OutputRect::around)
     }
 
     /// Every pixel of `damage` that is in the frame and not held.
@@ -336,8 +379,9 @@ impl ModelSession {
 /// [`ModelSession`] that takes from the store on every ring of its wake (and
 /// once a second), so read-backs ([`SharedFrame::read_back`]) are answered
 /// as the render thread answers them, without a GPU. It ends when stopped or
-/// dropped, as the render thread ends: the store's wake is ended and a
-/// waiting read-back gets [`ReadBackError::NoRenderer`].
+/// dropped, as the render thread ends: the store's wake is ended and the
+/// store let go of (`SharedFrame::let_go`), so a waiting read-back gets
+/// [`ReadBackError::NoRenderer`] and queued pictures are dropped.
 pub(crate) struct ModelServer {
     wake: Arc<Wake>,
     stop: Arc<AtomicBool>,
@@ -375,7 +419,7 @@ impl ModelServer {
                     seen = wake.wait(seen, Duration::from_secs(1));
                 };
                 wake.end();
-                store.end_read_backs();
+                store.let_go();
                 served.map(|()| session)
             })
         };

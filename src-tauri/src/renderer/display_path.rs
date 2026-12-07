@@ -462,6 +462,61 @@ mod tests {
         stores.register("b", &b);
         assert_eq!(stores.in_force.lock().unwrap().1.as_ref().unwrap().len(), 1);
     }
+
+    /// Two registered sessions with decoder surfaces queued, the pictures to
+    /// see released.
+    fn queued_surfaces(
+        stores: &DisplayPathState,
+    ) -> (
+        [Arc<SharedFrame>; 2],
+        Vec<std::sync::Weak<crate::renderer::picture::Picture>>,
+    ) {
+        use crate::renderer::session_picture::testing::{
+            FakeSurface, Step, Writer, i420, nv12, surface_op, surface_rect,
+        };
+        let sessions = [SharedFrame::new(8, 8), SharedFrame::new(8, 8)];
+        let mut queued = Vec::new();
+        for (id, store) in ["a", "b"].iter().zip(&sessions) {
+            assert!(stores.register(id, store));
+            let steps = (1..=3)
+                .map(|seed| {
+                    let op = surface_op(
+                        FakeSurface::new(nv12(&i420(8, 8, seed))),
+                        (0, 0),
+                        &[surface_rect(0, 0, 8, 8)],
+                    );
+                    queued.push(Arc::downgrade(&op.picture));
+                    Step::Picture(op)
+                })
+                .collect();
+            Writer::new(8, 8).section(&[store], steps);
+            assert!(store.has_queued_pictures());
+        }
+        (sessions, queued)
+    }
+
+    /// Task 7.1 review: the fallback to the canvas lets go of the layer's
+    /// stores; their queued decoder surfaces go back to their decoders at
+    /// once, not when the sessions end.
+    #[test]
+    fn the_fallback_releases_queued_surfaces() {
+        let stores = DisplayPathState::new(Path::Native, Reason::Available);
+        let (sessions, queued) = queued_surfaces(&stores);
+        stores.fall_back(Reason::RuntimeFailure("lost device".into()));
+        assert!(queued.iter().all(|picture| picture.upgrade().is_none()));
+        assert!(sessions.iter().all(|store| !store.has_queued_pictures()));
+    }
+
+    /// Task 7.1 review: so does the end of the render thread, by any path
+    /// (a failed pass leaves the sessions after the failing one untaken).
+    #[test]
+    fn the_end_of_the_renderer_releases_queued_surfaces() {
+        let stores = DisplayPathState::new(Path::Native, Reason::Available);
+        let (sessions, queued) = queued_surfaces(&stores);
+        stores.renderer_ended();
+        assert!(queued.iter().all(|picture| picture.upgrade().is_none()));
+        assert!(sessions.iter().all(|store| !store.has_queued_pictures()));
+    }
 }
 
 /// The path in force, shared with the frontend.
@@ -510,14 +565,16 @@ impl DisplayPathState {
     }
 
     /// Records a fallback after startup (the layer could not be built, or
-    /// failed while running); the layer's stores are dropped with it, and
-    /// their read-backs end: the canvas reads nothing back.
+    /// failed while running); the layer lets go of its stores
+    /// ([`SharedFrame::let_go`]): their read-backs end (the canvas reads
+    /// nothing back) and their queued pictures, decoder surfaces among them,
+    /// are dropped.
     pub fn fall_back(&self, reason: Reason) {
         let left = std::mem::replace(&mut *self.in_force.lock().unwrap(), (reason, None)).1;
         // A store registered from now on is refused; one of `left` that
         // files from now on sees the ended wake.
         self.wake.end();
-        end_read_backs(
+        let_go(
             left.into_iter()
                 .flat_map(HashMap::into_values)
                 .filter_map(|store| store.upgrade()),
@@ -552,10 +609,13 @@ impl DisplayPathState {
         Arc::clone(&self.wake)
     }
 
-    /// The render thread ended, by any path: nothing serves the stores'
-    /// read-backs any more (spec rdp-h264-zero-copy, task 3.5). A waiting
-    /// read-back fails at once, and so does every later one, of these
-    /// stores and of stores registered from now on.
+    /// The render thread ended, by any path, a failed pass included:
+    /// nothing takes from the stores any more (spec rdp-h264-zero-copy,
+    /// tasks 3.5 and 7.1). The layer lets go of them
+    /// ([`SharedFrame::let_go`]): a waiting read-back fails at once, and so
+    /// does every later one, of these stores and of stores registered from
+    /// now on; their queued pictures, decoder surfaces among them, are
+    /// dropped, those of sessions a failed pass never reached too.
     ///
     /// Runs while the render thread unwinds, so a poisoned lock is not a
     /// panic here: the stores then are not reached, and their waits end at
@@ -568,7 +628,7 @@ impl DisplayPathState {
             Ok(in_force) => live_stores(&in_force.1),
             Err(_) => Vec::new(),
         };
-        end_read_backs(live.into_iter().map(|(_, store)| store));
+        let_go(live.into_iter().map(|(_, store)| store));
     }
 }
 
@@ -581,12 +641,12 @@ fn live_stores(stores: &Option<Stores>) -> Vec<(String, Arc<SharedFrame>)> {
         .collect()
 }
 
-/// Fails the read-backs filed in `stores`. The wake they share must have
-/// ended before: a store that files later sees that, so no request is
-/// missed.
-fn end_read_backs(stores: impl IntoIterator<Item = Arc<SharedFrame>>) {
+/// Lets go of `stores` ([`SharedFrame::let_go`]). The wake they share must
+/// have ended before: a store that files a read-back later sees that, so no
+/// request is missed.
+fn let_go(stores: impl IntoIterator<Item = Arc<SharedFrame>>) {
     for store in stores {
-        store.end_read_backs();
+        store.let_go();
     }
 }
 

@@ -88,7 +88,7 @@ impl Wake {
     /// canvas took over: nothing serves read-backs from now on. For good.
     ///
     /// Call it before failing the read-backs already filed (the frame
-    /// store's `end_read_backs`): a store asks [`Self::has_ended`] under its
+    /// store's `let_go`): a store asks [`Self::has_ended`] under its
     /// own lock before it files, so every request is either refused or
     /// failed.
     pub fn end(&self) {

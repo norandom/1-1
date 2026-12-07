@@ -1557,8 +1557,29 @@ impl SessionActor {
             None => repaint::Cause::OnGpu,
             Some(_) => repaint::Cause::LeftGpu,
         };
-        repaints.note(unpaid.len(), cause);
+        repaints.note(unpaid.len() + self.take_lost_pixels(), cause);
         self.request_repaint(repaints, stage, size, writer).await
+    }
+
+    /// Spec rdp-h264-zero-copy, task 7.1: pictures the render thread could
+    /// not draw (a decoder's surface neither imported nor downloaded) since
+    /// the last call. Their area keeps older pixels, on the native layer and,
+    /// once paid back, in the image, so the host is asked to draw the
+    /// picture again as for the tap's reports: one report, or none.
+    fn take_lost_pixels(&self) -> usize {
+        let Some(lost) = self
+            .shared_frame
+            .as_ref()
+            .and_then(|store| store.take_lost_pixels())
+        else {
+            return 0;
+        };
+        // At debug level, as the tap's reports: the requests are logged.
+        log::debug!(
+            "Session {}: the render thread did not draw H.264 pixels: {lost:?}",
+            self.id
+        );
+        1
     }
 
     /// Asks the host to draw the whole desktop again through the resume
@@ -2110,6 +2131,9 @@ impl SessionActor {
                                 );
                                 repaints.note(1, repaint::Cause::LeftGpu);
                             }
+                            // Pixels the render thread lost are asked for
+                            // too; the store goes with the switch.
+                            repaints.note(self.take_lost_pixels(), repaint::Cause::LeftGpu);
                             if self.use_canvas(Some(&image)).is_err() { return DisconnectReason::ConnectionLost; }
                             // The details name the path the pictures take now.
                             self.graphics = codec_policy.observation();

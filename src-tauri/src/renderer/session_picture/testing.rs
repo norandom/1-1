@@ -180,12 +180,15 @@ pub(crate) fn op(frame: YuvFrame, origin: (u32, u32), rects: &[SurfaceRect]) -> 
 }
 
 /// What a [`FakeSurface`]'s download does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Download {
     /// Gives the surface's planes.
     Works,
     /// Fails, as a decoder whose device was lost.
     Fails,
+    /// Gives these planes instead, of another size or matrix than the
+    /// surface announced: a download that breaks its contract.
+    Gives(YuvFrame),
 }
 
 /// A decoder's surface without a decoder (task 7.1). It has no handle unless
@@ -244,9 +247,10 @@ impl DecoderSurface for FakeSurface {
 
     fn download(&self) -> Result<YuvFrame, PictureError> {
         self.downloads.fetch_add(1, Ordering::SeqCst);
-        match self.download {
+        match &self.download {
             Download::Works => Ok(self.frame.clone()),
             Download::Fails => Err(PictureError::Download("failure forced by a test".into())),
+            Download::Gives(other) => Ok(other.clone()),
         }
     }
 }

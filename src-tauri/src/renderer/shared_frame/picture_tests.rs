@@ -367,28 +367,108 @@ fn a_decoder_surface_counts_as_the_planes_of_its_visible_size() {
     assert!(sf.has_room_for(&[op_with(5, surface(2, 2))]));
 }
 
-/// The render thread reports every failed import of a session's surfaces;
-/// the store files the first and the session side takes it once. Nothing is
-/// filed again for the store's life (task 7.1).
+/// The render thread records every failed import of a session's surfaces;
+/// the store keeps the first for its life, readable as often as asked (a
+/// later connection's tap asks too), and says "first" once, so the render
+/// thread logs once (task 7.1 review).
 #[test]
-fn a_failed_import_is_filed_once_and_taken_once() {
+fn the_first_failed_import_stays_readable_and_is_logged_once() {
     let sf = SharedFrame::new(4, 2);
-    assert_eq!(sf.take_import_failure(), None, "nothing failed yet");
-    assert!(
-        sf.report_import_failure(ImportError::NoHandle),
-        "taking nothing leaves the report open"
+    assert_eq!(sf.import_failure(), None, "nothing failed yet");
+    assert_eq!(
+        sf.record_import_failure(ImportError::NoHandle),
+        Recorded::First
     );
-    assert!(
-        !sf.report_import_failure(ImportError::NotSupported),
-        "a second failure is not filed"
+    for read in 0..3 {
+        assert_eq!(
+            sf.import_failure(),
+            Some(ImportError::NoHandle),
+            "read {read}: reading keeps it"
+        );
+    }
+    assert_eq!(
+        sf.record_import_failure(ImportError::NotSupported),
+        Recorded::Again,
+        "logged once"
     );
-    assert_eq!(sf.take_import_failure(), Some(ImportError::NoHandle));
-    assert_eq!(sf.take_import_failure(), None, "taken once");
-    assert!(
-        !sf.report_import_failure(ImportError::NotSupported),
-        "nor after the first was taken"
+    assert_eq!(
+        sf.import_failure(),
+        Some(ImportError::NoHandle),
+        "the first stays"
     );
-    assert_eq!(sf.take_import_failure(), None);
+}
+
+/// Lost pixels (task 7.1 review): every lost picture joins one report, the
+/// rectangle around them all and their count, until the session takes it;
+/// bounded whatever the count. "First" once per store, for the log.
+#[test]
+fn lost_pixels_join_one_report_until_the_session_takes_it() {
+    let sf = SharedFrame::new(40, 30);
+    assert_eq!(sf.take_lost_pixels(), None);
+    let rect = |l, t, r, b| OutputRect::new(l, t, r, b).expect("a valid rectangle");
+    assert_eq!(sf.note_lost_pixels(rect(4, 3, 10, 8)), Recorded::First);
+    for _ in 0..1000 {
+        assert_eq!(sf.note_lost_pixels(rect(20, 1, 25, 2)), Recorded::Again);
+    }
+    assert_eq!(
+        sf.take_lost_pixels(),
+        Some(LostPixels {
+            around: rect(4, 1, 25, 8),
+            pictures: 1001,
+        })
+    );
+    assert_eq!(sf.take_lost_pixels(), None, "taken");
+    assert_eq!(sf.note_lost_pixels(rect(0, 0, 1, 1)), Recorded::Again);
+    assert_eq!(
+        sf.take_lost_pixels(),
+        Some(LostPixels {
+            around: rect(0, 0, 1, 1),
+            pictures: 1,
+        })
+    );
+}
+
+/// Once the render side let go of a store (task 7.1 review), its queued
+/// pictures are dropped at once, a decoder surface among them goes back,
+/// later pushes are dropped as they come with the held region kept, the
+/// queue has no room, and a read-back gets "no renderer" at once although
+/// the store's wake still rings.
+#[test]
+fn after_the_let_go_no_picture_stays_in_the_queue() {
+    let sf = SharedFrame::new(4, 2);
+    sf.set_wake(Arc::new(Wake::default()));
+    let queued = op_with(1, surface(2, 2));
+    let released = Arc::downgrade(&queued.picture);
+    let mut guard = sf.begin_write();
+    guard.note_received(Instant::now());
+    guard
+        .push_pictures(vec![queued], held_pixel(small(), 0, 0))
+        .expect("room");
+    guard.note_received(Instant::now());
+    drop(guard);
+    assert!(sf.has_queued_pictures());
+
+    sf.let_go();
+    assert!(released.upgrade().is_none(), "the queued surface went back");
+    assert!(!sf.has_queued_pictures());
+    assert!(!sf.has_room_for(&[op(2)]), "no room once let go");
+
+    let late = op_with(3, surface(2, 2));
+    let late_released = Arc::downgrade(&late.picture);
+    let mut guard = sf.begin_write();
+    guard
+        .push_pictures(vec![late], held_pixel(small(), 1, 1))
+        .expect("not refused: the writer asked before the let go");
+    drop(guard);
+    assert!(late_released.upgrade().is_none(), "dropped as it came");
+    let update = sf.take_update();
+    assert!(update.pictures.is_empty());
+    assert!(holds(&update.held, 1, 1), "the held region is kept");
+    assert_eq!(update.received, None, "nothing waits to be timed");
+    assert_eq!(
+        sf.read_back(&held_pixel(small(), 1, 1), Duration::from_secs(30)),
+        Err(ReadBackError::NoRenderer)
+    );
 }
 
 #[test]
