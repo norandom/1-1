@@ -27,6 +27,7 @@ pub struct LocalLayout {
 
 /// One layout group of an XKB keymap.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux detection"))]
 pub struct XkbGroup {
     pub layout: String,
     pub variant: Option<String>,
@@ -34,6 +35,7 @@ pub struct XkbGroup {
 }
 
 /// XKB symbol files that carry options, not layouts.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux detection"))]
 const OPTION_FILES: &[&str] = &[
     "pc",
     "inet",
@@ -77,6 +79,7 @@ const OPTION_FILES: &[&str] = &[
 ];
 
 /// Parses a compiled keymap's layout groups, in group order.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux detection"))]
 pub fn parse_keymap(text: &str) -> Vec<XkbGroup> {
     let Some(symbols) = text.lines().find_map(|line| {
         line.trim()
@@ -161,6 +164,7 @@ pub fn parse_keymap(text: &str) -> Vec<XkbGroup> {
 }
 
 impl LocalLayout {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux detection"))]
     pub fn from_xkb(group: &XkbGroup) -> Self {
         let resolved = klid::from_xkb(&group.layout, group.variant.as_deref());
         Self {

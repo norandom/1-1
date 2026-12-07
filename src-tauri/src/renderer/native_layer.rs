@@ -44,7 +44,8 @@ impl Geometry {
     }
 }
 
-/// How the layer reaches device pixels for a logical size.
+/// How the layer reaches device pixels for a logical size (Wayland only).
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Scaling {
     /// `wl_surface.set_buffer_scale` with GDK's integer scale.
@@ -54,6 +55,7 @@ pub enum Scaling {
     Fractional(u32),
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Scaling {
     pub fn buffer_size(self, logical: (u32, u32)) -> (u32, u32) {
         let scaled = |value: u32| match self {

@@ -88,8 +88,10 @@ impl Platform {
 /// The kind of display GDK opened (Linux only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Display {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux only"))]
     Wayland,
     /// An X11 session, or XWayland through `GDK_BACKEND=x11`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux only"))]
     X11,
     Other,
 }

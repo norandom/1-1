@@ -64,6 +64,7 @@ pub const LAYOUTS: &[Layout] = &[
 ];
 
 /// XKB layout and variant to KLID; `None` is the layout without a variant.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux detection"))]
 const XKB: &[(&str, Option<&str>, u32)] = &[
     ("us", None, 0x0000_0409),
     ("us", Some("intl"), 0x0002_0409),
@@ -139,6 +140,7 @@ pub fn by_klid(klid: u32) -> Option<Layout> {
 }
 
 /// An XKB layout and variant (as in `de(mac)`) to the Windows layout.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux detection"))]
 pub fn from_xkb(name: &str, variant: Option<&str>) -> Option<(Layout, Match)> {
     let name = name.trim().to_ascii_lowercase();
     let variant = variant
