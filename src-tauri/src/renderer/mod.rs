@@ -1,3 +1,4 @@
+pub mod avc444;
 pub mod display_path;
 pub mod gpu;
 pub mod import;

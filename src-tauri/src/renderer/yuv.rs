@@ -288,7 +288,7 @@ impl ChromaViews<'_> {
 
     /// The views for the shader's U and V bindings; NV12 binds its one view
     /// to both.
-    fn bindings(&self) -> (&wgpu::TextureView, &wgpu::TextureView) {
+    pub(super) fn bindings(&self) -> (&wgpu::TextureView, &wgpu::TextureView) {
         match self {
             Self::Planar { u, v } => (u, v),
             Self::Interleaved(uv) => (uv, uv),
@@ -555,8 +555,8 @@ enum ChromaPlanes {
 }
 
 /// A picture's planes uploaded from main memory, in textures of its visible
-/// size.
-struct UploadedPlanes {
+/// size. The AVC444 converter (`super::avc444`) keeps one per view.
+pub(super) struct UploadedPlanes {
     visible: PictureSize,
     luma: Plane,
     chroma: ChromaPlanes,
@@ -566,7 +566,7 @@ impl UploadedPlanes {
     /// Writes `frame`'s visible planes into textures: into `reuse` when it
     /// was made for the same size and chroma layout, into new ones
     /// otherwise.
-    fn upload(
+    pub(super) fn upload(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame: &YuvFrame,
@@ -631,7 +631,7 @@ impl UploadedPlanes {
         }
     }
 
-    fn views(&self, matrix: YuvMatrix) -> PlaneViews<'_> {
+    pub(super) fn views(&self, matrix: YuvMatrix) -> PlaneViews<'_> {
         PlaneViews {
             luma: &self.luma.view,
             chroma: match &self.chroma {
