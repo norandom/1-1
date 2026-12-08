@@ -128,8 +128,10 @@ impl H264Decoder for SoftwareStandIn {
     }
 }
 
-/// Whether a connection reads the hosts marked in the session manager, as
-/// every connection does, or not: a test of the session's own bound.
+/// Whether the stand-in for the attempt goes by what the connect function
+/// was told: `Read`, as every connection does; `Ignored`, it tries the
+/// hardware decoder whatever the marks say, to hold the session to its own
+/// bound (once per session).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Marks {
     Read,
@@ -260,8 +262,8 @@ impl Hosted {
                     }
                     let (client, server) = tokio::io::duplex(EGFX_DUPLEX_CAPACITY);
                     peers.lock().unwrap().push_back(server);
-                    // What the connect function was told. `Marks::Ignored` stands
-                    // for a connect function that does not read the mark, to
+                    // What the stand-in goes by. `Marks::Ignored` stands for
+                    // a connect function that does not read the mark, to
                     // hold the session to its own bound (once per session).
                     let host = match script.marks {
                         Marks::Read => hardware,

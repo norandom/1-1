@@ -71,7 +71,26 @@ impl PictureOverride {
 
     /// The variable as the process sees it now.
     pub fn from_env() -> Self {
-        Self::parse(std::env::var(PICTURE_ENV).ok().as_deref())
+        Self::parse_os(std::env::var_os(PICTURE_ENV))
+    }
+
+    /// [`Self::parse`] for the variable as the system gives it. A value
+    /// that is not text is unknown too, and so the off switch: there is no
+    /// value that leaves it to the defaults but an empty one.
+    fn parse_os(value: Option<std::ffi::OsString>) -> Self {
+        let Some(value) = value else {
+            return Self::Defaults;
+        };
+        match value.into_string() {
+            Ok(text) => Self::parse(Some(&text)),
+            Err(_) => {
+                log::warn!(
+                    "{PICTURE_ENV} holds a value that is not text; pictures are converted on \
+                     the CPU, as with cpu"
+                );
+                Self::Cpu
+            }
+        }
     }
 }
 
@@ -1136,6 +1155,33 @@ mod tests {
         for (value, expected) in cases {
             assert_eq!(PictureOverride::parse(value), expected, "{value:?}");
         }
+    }
+
+    // A value that is not text cannot say "cpu", so it is the off switch
+    // too, as any unknown value is (the review of the fix round).
+    #[test]
+    fn a_value_that_is_not_text_is_the_off_switch() {
+        assert_eq!(PictureOverride::parse_os(None), PictureOverride::Defaults);
+        assert_eq!(
+            PictureOverride::parse_os(Some(std::ffi::OsString::from("nocopy"))),
+            PictureOverride::NoCopy
+        );
+        assert_eq!(
+            PictureOverride::parse_os(Some(not_text())),
+            PictureOverride::Cpu
+        );
+    }
+
+    /// A value of the variable that is not Unicode: an unpaired surrogate
+    /// on Windows, a byte outside UTF-8 elsewhere.
+    fn not_text() -> std::ffi::OsString {
+        #[cfg(windows)]
+        let value = std::os::windows::ffi::OsStringExt::from_wide(&[0xD800]);
+        #[cfg(unix)]
+        let value = std::os::unix::ffi::OsStringExt::from_vec(vec![0xFF]);
+        #[cfg(not(any(windows, unix)))]
+        let value = std::ffi::OsString::from("off");
+        value
     }
 
     // No picture path without H.264 in force (requirement 4.4: it follows

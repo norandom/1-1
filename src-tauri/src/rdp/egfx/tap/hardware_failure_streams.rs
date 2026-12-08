@@ -125,7 +125,7 @@ fn unparsable() -> GfxPdu {
     })
 }
 
-fn on_every_render_side(stream: fn(Render)) {
+fn on_every_render_side(stream: impl Fn(Render)) {
     stream(Render::Model);
     stream(Render::Gpu);
 }
@@ -381,6 +381,9 @@ fn where_only_no_copy_is_a_default_a_failed_import_leaves_the_gpu() {
 // is lost and no decoder failed.
 #[test]
 fn where_only_no_copy_is_a_default_an_avc444_surface_leaves_the_gpu_with_its_picture() {
+    // A render side that this machine cannot run is skipped without a word;
+    // the test must not pass because both were.
+    let ran = std::sync::atomic::AtomicUsize::new(0);
     on_every_render_side(|render| {
         let Some((mut three, mut server)) =
             opened_avc444(render, SurfaceImports::AsThePlatform, BY_DEFAULT)
@@ -473,5 +476,10 @@ fn where_only_no_copy_is_a_default_an_avc444_surface_leaves_the_gpu_with_its_pic
         // A frame that shows the surface again: its pixels are those of
         // upstream alone.
         three.assert_surfaces_equal(&server.uncompressed(&framed(9, vec![map_surface_pdu()])));
+        ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     });
+    assert!(
+        ran.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "no render side could run here, so nothing was checked"
+    );
 }

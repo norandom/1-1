@@ -580,6 +580,74 @@ mod share_source_tests {
         }
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
+
+    // Task 7.3, the review of the fix round: the answer of the marks is
+    // passed on, from the session's connect function to the connection and
+    // from there to the decoder search, which decides on it. Both lines only
+    // hand an argument on; what reached the search is read where it is
+    // decided (`client::hardware_told`).
+    #[tokio::test]
+    async fn the_answer_of_the_marks_reaches_the_decoders_search() {
+        use crate::rdp::client::hardware_told;
+        use crate::rdp::h264::hardware::{FailedHosts, HostKey, Marked};
+        use crate::rdp::h264::picture::HostDecoder;
+        // Two servers that accept and hang up: each attempt reaches the
+        // graphics decision and then fails at negotiation.
+        let hang_up = |listener: tokio::net::TcpListener| {
+            tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    drop(socket);
+                }
+            });
+        };
+        let marked = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let marked_port = marked.local_addr().unwrap().port();
+        hang_up(marked);
+        let clean = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let clean_port = clean.local_addr().unwrap().port();
+        hang_up(clean);
+        let failed = Arc::new(FailedHosts::default());
+        assert_eq!(
+            failed.mark(HostKey::new("127.0.0.1", marked_port)),
+            Marked::Now
+        );
+        let connect = real_connect_with_shares(
+            Arc::new(|_| Vec::new()),
+            Arc::new(|| panic!("an Automatic host never asks for a decoder")),
+            Arc::new(|| crate::renderer::display_path::Showing {
+                path: crate::renderer::display_path::Path::Canvas,
+                adapter: crate::renderer::display_path::RenderAdapter::NotYet,
+            }),
+            None,
+            Arc::clone(&failed),
+        );
+        let attempt = |id: &'static str, port: u16| {
+            let connect = Arc::clone(&connect);
+            async move {
+                let config: ConnectionConfig = serde_json::from_value(serde_json::json!({
+                    "id": id, "name": "Host", "host": "127.0.0.1", "port": port,
+                    "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"
+                }))
+                .unwrap();
+                assert!(matches!(
+                    connect(config, None, 800, 600).await,
+                    ConnectionOutcome::Failed(_)
+                ));
+            }
+        };
+        attempt("host-10", marked_port).await;
+        attempt("host-11", clean_port).await;
+        assert_eq!(
+            hardware_told("host-10"),
+            [HostDecoder::FailedEarlier],
+            "the search is told that the hardware decoder failed on this host"
+        );
+        assert_eq!(
+            hardware_told("host-11"),
+            [HostDecoder::Usable],
+            "and that it may be tried on a host where it did not"
+        );
+    }
 }
 
 /// Task 5.3 (Req 12.2/12.10): evaluate a mock-session request at the connect

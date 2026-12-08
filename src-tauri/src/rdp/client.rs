@@ -401,6 +401,36 @@ pub async fn attempt_rdp_connection(
     .await
 }
 
+/// What connections were told about their host's hardware decoder, by the
+/// connection's id (tests only). The session's answer travels through two
+/// lines that only pass it on, from the session's connect function to the
+/// decoder search, and the outcome of a connection says nothing of that
+/// search: a test reads here what reached it.
+#[cfg(test)]
+pub(crate) static HARDWARE_TOLD: std::sync::Mutex<Vec<(String, HostDecoder)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The answers the connection `id` was given (tests only).
+#[cfg(test)]
+pub(crate) fn hardware_told(id: &str) -> Vec<HostDecoder> {
+    HARDWARE_TOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(told, _)| told == id)
+        .map(|(_, hardware)| *hardware)
+        .collect()
+}
+
+/// Notes what the connection `config` was told (tests only).
+#[cfg(test)]
+fn note_hardware_told(config: &ConnectionConfig, hardware: HostDecoder) {
+    HARDWARE_TOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((config.id.to_string(), hardware));
+}
+
 /// What the user reads when X.224 negotiation fails. A server that refuses
 /// TLS and NLA is named with the setting that reaches it.
 fn negotiation_failure_text(error: &connector::ConnectorError) -> String {
@@ -556,16 +586,15 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     // path, the platform's hardware decoder is tried first (task 7.2); the
     // session's frame store says whether its pictures failed to import, and
     // `hardware` whether it failed on this host (task 7.3).
+    let conditions = PictureConditions::for_connection(display, store.as_ref(), hardware);
+    #[cfg(test)]
+    note_hardware_told(config, conditions.host);
     let GraphicsInForce {
         codecs,
         decoder,
         h264,
         picture,
-    } = graphics_in_force(
-        config.host_profile.graphics,
-        find_decoder,
-        PictureConditions::for_connection(display, store.as_ref(), hardware),
-    );
+    } = graphics_in_force(config.host_profile.graphics, find_decoder, conditions);
     match &h264 {
         Some(H264Details::Decoder(name)) => {
             log::info!("H.264 decoder for this connection: {name}");
