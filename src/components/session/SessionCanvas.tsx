@@ -523,6 +523,10 @@ export function SessionCanvas({
                 <p className="text-sm text-white mt-3">
                   Reconnecting...{reconnectAttempts > 0 && ` (attempt ${reconnectAttempts}/${maxReconnectAttempts})`}
                 </p>
+                {/* Why: a lost connection, or a hardware H.264 decoder that failed (reconnects once without it). */}
+                {lastError && (
+                  <p className="text-xs text-white/80 mt-1 max-w-md">{lastError}</p>
+                )}
                 {reconnectAttempts > 0 && (
                   <p className="text-xs text-white/60 mt-1">
                     Retrying in {Math.min(1 << reconnectAttempts, 30)}s...

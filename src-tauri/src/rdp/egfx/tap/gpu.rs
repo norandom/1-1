@@ -49,7 +49,9 @@ use crate::rdp::egfx::held::{
     Area, Effect, Eligibility, GpuPicture, HeldRegions, Ineligible, MAX_READ_BACKS, Read,
     SurfaceId, meets, placed_rect,
 };
-use crate::rdp::h264::picture::{GpuExit, PictureChoice, PictureOutput, ReadBackFailure};
+use crate::rdp::h264::picture::{
+    GpuExit, ImportFallback, PictureChoice, PictureOutput, ReadBackFailure,
+};
 use crate::renderer::picture::{
     Avc420Op, Avc444Op, Avc444Release, Avc444Start, OutputPoint, OutputRect, Picture, PictureOp,
     PicturePath, SurfaceRect,
@@ -483,6 +485,9 @@ pub(super) struct GpuMode {
     mode: Mode,
     /// What the decoder hands over (task 7.2).
     decoder_output: DecoderOutput,
+    /// What a hardware decoder's pictures take once the layer could not
+    /// import one (task 7.3).
+    after_import: ImportFallback,
     /// A reason to leave the GPU found while handling a command; the tap
     /// leaves once the command is done.
     exit: Option<GpuExit>,
@@ -542,6 +547,7 @@ impl GpuMode {
                 PictureOutput::Planes => DecoderOutput::Planes,
                 PictureOutput::Surfaces => DecoderOutput::Surfaces,
             },
+            after_import: ImportFallback::GpuConversion,
             exit: None,
             protocol: Protocol::Active,
             unpaid: Vec::new(),
@@ -1878,13 +1884,22 @@ impl GpuMode {
         self.follow_imports();
     }
 
+    /// What a hardware decoder's pictures take once the layer could not
+    /// import one (task 7.3); conversion on the GPU unless set.
+    pub(super) fn after_import_failure(&mut self, fallback: ImportFallback) {
+        self.after_import = fallback;
+    }
+
     /// Reads whether the layer failed to import a surface of the session
     /// (task 7.2): the store keeps the first failure for its life. Called
     /// when the connection starts and at each graphics frame's end. Once it
     /// failed, the decoder is asked for planes before its next access unit
     /// ([`Self::wants_planes`]), which the GPU converts: the path in effect
-    /// changes, with the reason, logged once. Surfaces queued meanwhile are
-    /// drawn from their downloads by the render thread (task 7.1).
+    /// changes, with the reason, logged once. Where conversion on the GPU is
+    /// not the next path (no copy as a platform's default, task 7.3), the
+    /// tap leaves the GPU instead, before its next H.264 update
+    /// ([`GpuExit::ImportFailed`]). Surfaces queued meanwhile are drawn from
+    /// their downloads by the render thread (task 7.1).
     pub(super) fn follow_imports(&mut self) {
         if self.decoder_output != DecoderOutput::Surfaces {
             return;
@@ -1898,13 +1913,19 @@ impl GpuMode {
             return;
         };
         self.decoder_output = DecoderOutput::PlanesWanted;
-        log::warn!(
-            "H.264 pictures: the layer could not import the hardware decoder's pictures \
-             ({error}); the decoder is asked for planes, converted on the GPU from now on"
-        );
-        self.sink
-            .policy
-            .note_picture_path(PictureChoice::import_failed(error));
+        match self.after_import {
+            ImportFallback::GpuConversion => {
+                log::warn!(
+                    "H.264 pictures: the layer could not import the hardware decoder's pictures \
+                     ({error}); the decoder is asked for planes, converted on the GPU from now on"
+                );
+                self.sink
+                    .policy
+                    .note_picture_path(PictureChoice::import_failed(error));
+            }
+            // Leaving logs and shows the reason.
+            ImportFallback::CpuConversion => self.ask_exit(GpuExit::ImportFailed(error)),
+        }
     }
 
     /// Whether the tap asks the decoder for planes before it decodes again:

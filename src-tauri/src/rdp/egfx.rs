@@ -53,6 +53,7 @@ use ironrdp_session::{ActiveStage, ActiveStageOutput, SessionResult};
 
 use crate::rdp::codec_policy::{AvcVariant, CodecErrorPolicy, CodecPolicy};
 use crate::rdp::h264::connection::{DecoderInForce, ReadyDecoder};
+use crate::rdp::h264::hardware::DecoderFailed;
 use crate::rdp::h264::picture::{
     FrameStore, GpuExit, H264Codec, PictureChoice, PictureDecoder, PictureOutput, PlanesDecoder,
     RgbaOnly,
@@ -70,7 +71,7 @@ mod tap;
 pub(crate) use tap::Avc444Views;
 #[cfg(test)]
 pub(crate) use tap::MAX_PICTURE_RECTS;
-use tap::{GfxTap, PictureSink, UpdateCodec};
+use tap::{DecoderKind, GfxTap, PictureSink, UpdateCodec};
 pub use tap::{StorePictures, Unpaid};
 
 /// Per-session EGFX handler (design "EGFX Session Handler": one instance per
@@ -270,10 +271,12 @@ enum DecoderOwner {
     Upstream(Option<Box<dyn H264Decoder>>),
     /// The tap, in front of an upstream client whose decoder only answers
     /// the capability filter. With the session's frame store, it sends
-    /// AVC420 pictures to the GPU (task 3.7).
+    /// AVC420 pictures to the GPU (task 3.7). `kind` says what the
+    /// decoder's failures mean (task 7.3).
     Tap {
         decoder: Option<Box<dyn PictureDecoder>>,
         store: Option<Weak<SharedFrame>>,
+        kind: DecoderKind,
     },
 }
 
@@ -319,8 +322,14 @@ impl GraphicsChannel {
         // task 4.2, AVC444).
         let present = store.as_ref().is_some_and(|store| store.strong_count() > 0);
         let decoder = match decoder {
-            Some(DecoderInForce::Hardware(hardware)) => {
-                return Self::for_hardware(asked, codec, hardware, picture, store, present);
+            Some(DecoderInForce::Hardware {
+                decoder,
+                after_import_failure,
+            }) => {
+                let kind = DecoderKind::Hardware {
+                    after_import_failure,
+                };
+                return Self::for_hardware(asked, codec, decoder, kind, picture, store, present);
             }
             Some(DecoderInForce::Ready(ready)) => Some(ready),
             None => None,
@@ -343,6 +352,7 @@ impl GraphicsChannel {
                     owner: DecoderOwner::Tap {
                         decoder: None,
                         store: None,
+                        kind: DecoderKind::Ready,
                     },
                     picture: in_effect(FrameStore::Absent),
                     #[cfg(test)]
@@ -369,6 +379,7 @@ impl GraphicsChannel {
                             owner: DecoderOwner::Tap {
                                 decoder: Some(Box::new(planes)),
                                 store: store.filter(|_| gpu),
+                                kind: DecoderKind::Ready,
                             },
                             picture: in_effect,
                             #[cfg(test)]
@@ -390,11 +401,13 @@ impl GraphicsChannel {
     /// which the tap serves. With the session's frame store and H.264 in
     /// force (AVC420, or AVC444 since task 4.2), its surfaces go to the
     /// store (no copy); otherwise nothing can take them, and the decoder is
-    /// asked for planes at once.
+    /// asked for planes at once. `kind` says what its failures mean (task
+    /// 7.3).
     fn for_hardware(
         asked: GraphicsProcessor,
         codec: Option<H264Codec>,
         mut decoder: Box<dyn PictureDecoder>,
+        kind: DecoderKind,
         picture: Option<PictureChoice>,
         store: Option<Weak<SharedFrame>>,
         present: bool,
@@ -422,6 +435,7 @@ impl GraphicsChannel {
             owner: DecoderOwner::Tap {
                 decoder: Some(decoder),
                 store: store.filter(|_| on_gpu),
+                kind,
             },
             picture: in_effect,
             #[cfg(test)]
@@ -674,6 +688,15 @@ impl GraphicsDrain {
             .and_then(|mut tap| tap.processor_mut().left_gpu_for())
     }
 
+    /// The first decode failure of the platform's hardware decoder on this
+    /// connection, once (spec rdp-h264-zero-copy, task 7.3): the session
+    /// reconnects without it. `None` without the tap and for other decoders.
+    pub fn take_hardware_failure(&mut self, stage: &mut ActiveStage) -> Option<DecoderFailed> {
+        stage
+            .get_dvc_mut::<GfxTap>()
+            .and_then(|mut tap| tap.processor_mut().take_hardware_failure())
+    }
+
     /// The stage's `widen_to_full_refresh`: after a graphics reset, the
     /// first graphics update of a processed PDU, wherever it comes from,
     /// covers the whole image.
@@ -775,7 +798,11 @@ fn drdynvc_with_display_channels(
             DecoderOwner::Upstream(decoder) => {
                 drdynvc.with_dynamic_channel(graphics_pipeline(policy, decoder))
             }
-            DecoderOwner::Tap { decoder, store } => {
+            DecoderOwner::Tap {
+                decoder,
+                store,
+                kind,
+            } => {
                 debug_assert!(
                     decoder.is_none() || policy.codecs().advertises_avc(AvcVariant::Avc420),
                     "a decoder goes only to a connection that offers H.264"
@@ -786,7 +813,8 @@ fn drdynvc_with_display_channels(
                     |codec| Box::new(DriftGfxHandler::behind_tap(policy, codec)),
                     decoder,
                     sink,
-                );
+                )
+                .with_decoder_kind(kind);
                 #[cfg(test)]
                 let tap = tap.with_pay_backs(pay_backs);
                 drdynvc.with_dynamic_channel(tap)
@@ -1406,13 +1434,19 @@ mod tests {
     // before the tap.
     #[test]
     fn the_tap_owns_a_decoder_with_planes_for_either_h264_codec() {
-        use crate::rdp::h264::picture::{H264Codec, PictureChoice, PictureOverride, PictureReason};
-        use crate::renderer::display_path::Path;
+        use crate::rdp::h264::picture::{
+            H264Codec, HardwareAbsent, PictureChoice, PictureDefaults, PictureOverride,
+            PictureReason, Skipped,
+        };
+        use crate::renderer::display_path::{Path, Platform};
         use crate::renderer::picture::PicturePath;
 
+        // On a platform where no step is a default; the conditions have no
+        // frame store, so the hardware decoder is not tried.
         let asking = |requested| PictureConditions {
             display: Path::Native,
             requested,
+            defaults: PictureDefaults::of(Platform::Linux),
             ..PictureConditions::canvas()
         };
         let store = SharedFrame::new(u32::from(W), u32::from(H));
@@ -1445,7 +1479,10 @@ mod tests {
 
         for (requested, reason) in [
             (PictureOverride::Convert, PictureReason::Requested),
-            (PictureOverride::NoCopy, PictureReason::NoDecoderSurfaces),
+            (
+                PictureOverride::NoCopy,
+                PictureReason::NoHardwareDecoder(HardwareAbsent::NotTried(Skipped::NoFrameStore)),
+            ),
         ] {
             let tap = channel(
                 GraphicsChoice::Avc420,

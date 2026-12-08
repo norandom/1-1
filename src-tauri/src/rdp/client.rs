@@ -11,7 +11,7 @@ use crate::rdp::clipboard::SessionClipboardBackend;
 use crate::rdp::h264::connection::{
     FindDecoder, GraphicsInForce, H264Details, NotOffered, graphics_in_force,
 };
-use crate::rdp::h264::picture::PictureConditions;
+use crate::rdp::h264::picture::{HostDecoder, PictureConditions};
 use crate::rdp::network_metrics::{MeasuredStream, NetworkCounters};
 use crate::rdp::peer_identity::{self, ConnectionTarget};
 use crate::store::connections::ConnectionConfig;
@@ -396,6 +396,7 @@ pub async fn attempt_rdp_connection(
             adapter: crate::renderer::display_path::RenderAdapter::NotYet,
         },
         None,
+        HostDecoder::Usable,
     )
     .await
 }
@@ -504,7 +505,8 @@ async fn finish_legacy_connection(
 /// the platform's hardware decoder is created on that adapter (task 7.2).
 /// `store` is the session's frame store on the native layer, which the
 /// graphics tap sends H.264 pictures to when the path is conversion on the
-/// GPU or no copy (task 3.7).
+/// GPU or no copy (task 3.7). `hardware` says whether the hardware decoder
+/// failed on this host earlier (task 7.3).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn attempt_rdp_connection_with_share(
     config: &ConnectionConfig,
@@ -515,6 +517,7 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     find_decoder: &FindDecoder,
     display: crate::renderer::display_path::Showing,
     store: Option<std::sync::Weak<crate::renderer::shared_frame::SharedFrame>>,
+    hardware: HostDecoder,
 ) -> ConnectionOutcome {
     let password = password.unwrap_or_default();
 
@@ -551,7 +554,8 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     // The H.264 picture path is chosen after the codecs and never changes
     // them (spec rdp-h264-zero-copy, requirement 4.4). Where no copy is the
     // path, the platform's hardware decoder is tried first (task 7.2); the
-    // session's frame store says whether its pictures failed to import.
+    // session's frame store says whether its pictures failed to import, and
+    // `hardware` whether it failed on this host (task 7.3).
     let GraphicsInForce {
         codecs,
         decoder,
@@ -560,7 +564,7 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     } = graphics_in_force(
         config.host_profile.graphics,
         find_decoder,
-        PictureConditions::for_connection(display, store.as_ref()),
+        PictureConditions::for_connection(display, store.as_ref(), hardware),
     );
     match &h264 {
         Some(H264Details::Decoder(name)) => {

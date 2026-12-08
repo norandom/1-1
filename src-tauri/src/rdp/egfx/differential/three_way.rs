@@ -32,7 +32,8 @@ use ironrdp_pdu::geometry::InclusiveRectangle;
 
 use super::{Advertised, CHANNEL_ID, Composited, Fake, Observed, Outcome, Pixels, picture_decoder};
 use crate::rdp::codec_policy::{CodecErrorPolicy, CodecPolicy};
-use crate::rdp::egfx::tap::{GfxTap, PictureSink, Unpaid};
+use crate::rdp::egfx::tap::{DecoderKind, GfxTap, PictureSink, Unpaid};
+use crate::rdp::h264::hardware::DecoderFailed;
 use crate::rdp::h264::picture::{
     GpuExit, PictureChoice, PictureDecoder, PictureOutput, PictureReason,
 };
@@ -828,6 +829,18 @@ impl ThreeWay {
     /// decoded, in order ([`Self::with_surfaces`]; empty otherwise).
     pub(crate) fn handed_over(&self) -> Vec<PictureOutput> {
         lock(&self.handed_over).clone()
+    }
+
+    /// (c)'s tap owning its decoder as `kind` says (task 7.3), as the
+    /// connection gives it: [`DecoderKind::Ready`] unless set.
+    pub(crate) fn of_kind(mut self, kind: DecoderKind) -> Self {
+        self.gpu = self.gpu.with_decoder_kind(kind);
+        self
+    }
+
+    /// The first failure of (c)'s hardware decoder, once (task 7.3).
+    pub(crate) fn take_hardware_failure(&mut self) -> Option<DecoderFailed> {
+        self.gpu.take_hardware_failure()
     }
 
     /// (c)'s frame store, while the session has it.

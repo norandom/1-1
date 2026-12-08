@@ -18,8 +18,8 @@ use crate::rdp::codec_policy::CodecPolicy;
 use crate::rdp::h264::cisco::Status;
 use crate::rdp::h264::hardware::{self, NotAvailable};
 use crate::rdp::h264::picture::{
-    H264Codec, HardwareSearch, PictureChoice, PictureConditions, PictureDecoder, PictureOutput,
-    Skipped, choose_picture_path,
+    H264Codec, HardwareAbsent, HardwareSearch, ImportFallback, PictureChoice, PictureConditions,
+    PictureDecoder, PictureOutput, Skipped, choose_picture_path,
 };
 use crate::renderer::display_path::RenderAdapter;
 use crate::store::connections::GraphicsChoice;
@@ -92,8 +92,13 @@ pub enum DecoderInForce {
     /// rdp-h264-zero-copy: the upstream client or the graphics tap owns it.
     Ready(ReadyDecoder),
     /// The platform's hardware decoder (step 2, task 7.2): only the graphics
-    /// tap can own it.
-    Hardware(Box<dyn PictureDecoder>),
+    /// tap can own it. A decode failure makes the session reconnect without
+    /// it (task 7.3); once the layer could not import its pictures, they
+    /// take `after_import_failure`.
+    Hardware {
+        decoder: Box<dyn PictureDecoder>,
+        after_import_failure: ImportFallback,
+    },
 }
 
 /// The graphics of one connection.
@@ -119,8 +124,10 @@ pub struct GraphicsInForce {
 ///
 /// Where `conditions` make no copy the path, the platform's hardware decoder
 /// is tried first (spec rdp-h264-zero-copy, task 7.2;
-/// [`PictureConditions::hardware_search`]); when it cannot be made, the
-/// search is the one before step 2, and so is its result.
+/// [`PictureConditions::hardware_search`]); when it cannot be made, or the
+/// search does not try it there, the search is the one before step 2, and so
+/// is its result, except that the picture path's reason says why there is
+/// no hardware decoder (task 7.3).
 pub fn graphics_in_force(
     host: GraphicsChoice,
     find_decoder: impl FnOnce() -> Result<ReadyDecoder, NotOffered>,
@@ -140,18 +147,25 @@ pub fn graphics_in_force_with(
         .map(|codec| conditions.hardware_search(codec))
         .unwrap_or(HardwareSearch::Skip(Skipped::NotChosen));
     let found = match search {
-        HardwareSearch::Try(adapter) => hardware(adapter)
-            .inspect_err(|why| log::info!("Hardware H.264 decoder not used: {why}"))
-            .ok(),
-        HardwareSearch::Skip(Skipped::NotChosen) => None,
+        HardwareSearch::Try(adapter) => hardware(adapter).map_err(|why| {
+            log::info!("Hardware H.264 decoder not used: {why}");
+            Some(HardwareAbsent::NotMade(why))
+        }),
+        HardwareSearch::Skip(Skipped::NotChosen) => Err(None),
         HardwareSearch::Skip(why) => {
             log::info!("Hardware H.264 decoder not tried: {why}");
-            None
+            Err(Some(HardwareAbsent::NotTried(why)))
         }
     };
     match found {
-        Some(decoder) => hardware_in_force(host, decoder, conditions),
-        None => software_in_force(host, find_decoder, conditions),
+        Ok(decoder) => hardware_in_force(host, decoder, conditions),
+        Err(absent) => {
+            let mut in_force = software_in_force(host, find_decoder, conditions);
+            if let Some(why) = absent {
+                in_force.picture = in_force.picture.map(|choice| choice.without_hardware(why));
+            }
+            in_force
+        }
     }
 }
 
@@ -165,12 +179,21 @@ fn hardware_in_force(
     conditions: PictureConditions,
 ) -> GraphicsInForce {
     let codecs = CodecPolicy::new(host);
-    let picture = H264Codec::in_force(codecs)
-        .map(|codec| choose_picture_path(&conditions.facts(codec, decoder.output())));
+    let codec = H264Codec::in_force(codecs);
+    let picture =
+        codec.map(|codec| choose_picture_path(&conditions.facts(codec, decoder.output())));
+    // The decoder is made only for a codec in force; without one nothing is
+    // decoded, and nothing is imported.
+    let after_import_failure = codec.map_or(ImportFallback::GpuConversion, |codec| {
+        conditions.after_import_failure(codec)
+    });
     GraphicsInForce {
         codecs,
         h264: Some(H264Details::Decoder(decoder.name().to_owned())),
-        decoder: Some(DecoderInForce::Hardware(decoder)),
+        decoder: Some(DecoderInForce::Hardware {
+            decoder,
+            after_import_failure,
+        }),
         picture,
     }
 }
@@ -296,7 +319,10 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::rdp::h264::cisco::{HOST, RELEASE};
-    use crate::rdp::h264::picture::{FrameStore, Imports, PictureOverride, PictureReason};
+    use crate::rdp::h264::picture::{
+        FrameStore, HostDecoder, Imports, PictureDefaults, PictureOverride, PictureReason,
+    };
+    use crate::renderer::display_path::Platform;
     use crate::renderer::import::ImportError;
     use crate::renderer::picture::{Picture, PicturePath};
 
@@ -395,10 +421,14 @@ pub(crate) mod tests {
         GraphicsChoice::Avc444,
     ];
 
+    /// The native layer, without a frame store or an adapter, with
+    /// `requested`, on a platform where no step is a default (Windows':
+    /// `the_windows_default_is_no_copy_and_falls_back_to_todays_path`).
     fn native(requested: PictureOverride) -> PictureConditions {
         PictureConditions {
             display: crate::renderer::display_path::Path::Native,
             requested,
+            defaults: PictureDefaults::of(Platform::Linux),
             ..PictureConditions::canvas()
         }
     }
@@ -491,7 +521,9 @@ pub(crate) mod tests {
         }
 
         // Every decoder of today hands over planes: `nocopy` goes on to
-        // conversion on the GPU, and the canvas keeps today's path.
+        // conversion on the GPU, and the canvas keeps today's path. Without
+        // a frame store the hardware decoder is not tried, which the reason
+        // says (task 7.3).
         let picture = |conditions| {
             decide_with(GraphicsChoice::Avc420, Library::Loads, conditions)
                 .0
@@ -501,7 +533,9 @@ pub(crate) mod tests {
             picture(native(PictureOverride::NoCopy)),
             Some(PictureChoice {
                 path: PicturePath::GpuConversion,
-                reason: PictureReason::NoDecoderSurfaces,
+                reason: PictureReason::NoHardwareDecoder(HardwareAbsent::NotTried(
+                    Skipped::NoFrameStore
+                )),
             })
         );
         assert_eq!(
@@ -691,7 +725,7 @@ pub(crate) mod tests {
     fn summary(in_force: &GraphicsInForce) -> Summary {
         let decoder = in_force.decoder.as_ref().map(|decoder| match decoder {
             DecoderInForce::Ready(ready) => ("ready", ready.name.clone()),
-            DecoderInForce::Hardware(hardware) => ("hardware", hardware.name().to_owned()),
+            DecoderInForce::Hardware { decoder, .. } => ("hardware", decoder.name().to_owned()),
         });
         (
             in_force.codecs,
@@ -735,14 +769,39 @@ pub(crate) mod tests {
         all
     }
 
+    /// `before`, the search before step 2, with the reason a connection
+    /// whose hardware decoder is absent for `why` gives (task 7.3).
+    fn as_before(before: &GraphicsInForce, why: Option<HardwareAbsent>) -> Summary {
+        let (codecs, decoder, h264, picture) = summary(before);
+        let picture = picture.map(|choice| why.map_or(choice, |why| choice.without_hardware(why)));
+        (codecs, decoder, h264, picture)
+    }
+
+    /// Why a connection under `conditions` with `codec` has no hardware
+    /// decoder, when its hook answers `made` for the adapter it is asked
+    /// for; `None` where no copy is not the path.
+    fn absent(
+        conditions: PictureConditions,
+        codec: Option<H264Codec>,
+        made: impl FnOnce(RenderAdapter) -> NotAvailable,
+    ) -> Option<HardwareAbsent> {
+        match codec.map(|codec| conditions.hardware_search(codec))? {
+            HardwareSearch::Try(adapter) => Some(HardwareAbsent::NotMade(made(adapter))),
+            HardwareSearch::Skip(Skipped::NotChosen) => None,
+            HardwareSearch::Skip(why) => Some(HardwareAbsent::NotTried(why)),
+        }
+    }
+
     // rdp-h264-zero-copy task 7.2 (requirements 3.4, 5.1, 7.2): with the
     // platform's hook, which reports "not available" for these adapters
     // (none, or an unnamed one; on macOS and Linux for every adapter until
     // tasks 9.2 and 10.1), and with any hook that cannot make a decoder, the
     // search gives what the search before step 2 gives, for every host,
     // library and condition: the same codecs, decoder, details and picture
-    // path. The hook is asked exactly where the conditions make no copy the
-    // path, on AVC420. Windows with a named adapter: the next test.
+    // path. Task 7.3: where no copy would have been the path, the reason
+    // says why there is no hardware decoder. The hook is asked exactly where
+    // the conditions make no copy the path. Windows with a named adapter:
+    // the next test.
     #[test]
     fn a_hardware_decoder_that_cannot_be_made_leaves_the_search_as_before() {
         let mut tried = 0;
@@ -750,6 +809,7 @@ pub(crate) mod tests {
             for library in LIBRARIES {
                 for conditions in every_condition() {
                     let case = format!("{host:?} {library:?} {conditions:?}");
+                    let codec = H264Codec::in_force(CodecPolicy::new(host));
                     let loaded = RefCell::new(Vec::new());
                     let before = software_in_force(host, cisco(library, &loaded), conditions);
                     let with_platform =
@@ -764,9 +824,25 @@ pub(crate) mod tests {
                         cisco(library, &loaded),
                         conditions,
                     );
-                    assert_eq!(summary(&with_platform), summary(&before), "{case}");
-                    assert_eq!(summary(&unavailable), summary(&before), "{case}");
-                    let expected: Vec<RenderAdapter> = H264Codec::in_force(CodecPolicy::new(host))
+                    let platform_says = |adapter| {
+                        hardware::platform_decoder(adapter)
+                            .err()
+                            .expect("no decoder for these adapters")
+                    };
+                    assert_eq!(
+                        summary(&with_platform),
+                        as_before(&before, absent(conditions, codec, platform_says)),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        summary(&unavailable),
+                        as_before(
+                            &before,
+                            absent(conditions, codec, |_| NotAvailable::NotBuilt)
+                        ),
+                        "{case}"
+                    );
+                    let expected: Vec<RenderAdapter> = codec
                         .map(|codec| conditions.hardware_search(codec))
                         .and_then(|search| match search {
                             HardwareSearch::Try(adapter) => Some(adapter),
@@ -786,17 +862,20 @@ pub(crate) mod tests {
         );
     }
 
-    // Task 8.2 (requirements 3.1, 3.4, 4.1): with the Windows hook real and
-    // the adapters of this machine named by their LUIDs, (a) where no copy is
-    // not the path (the defaults, `cpu`, `convert`) the hook is not asked and
-    // no hardware decoder exists afterwards, and the search is the one before
-    // step 2; (b) with `nocopy` on the software adapter the hook is asked,
-    // says "not available", and the search is again the one before; (c) with
-    // `nocopy` on the native layer with AVC420 and a hardware adapter, the
-    // search takes the system's decoder, H.264 is offered with it, Cisco's
-    // library is not touched, and the path is no copy. (c) skips with a
-    // printed reason only where no adapter has a hardware decoder (CI), by the
-    // rule of `media_foundation::testing::hardware_decoder_or_skip`.
+    // Task 8.2 (requirements 3.1, 3.4, 4.1), with the Windows default (task
+    // 7.3): with the Windows hook real and the adapters of this machine named
+    // by their LUIDs, (a) where no copy is not the path (`cpu`, `convert`)
+    // the hook is not asked and no hardware decoder exists afterwards, and
+    // the search is the one before step 2; (b) with `nocopy`, and unset (the
+    // Windows default), on the software adapter (a virtual machine, a
+    // session over RDP itself) the hook is asked, says "not available", and
+    // the search is again the one before, converting on the CPU by default
+    // with the reason; (c) with `nocopy`, and unset, on the native layer with
+    // AVC420 and a hardware adapter, the search takes the system's decoder,
+    // H.264 is offered with it, Cisco's library is not touched, and the path
+    // is no copy. (c) skips with a printed reason only where no adapter has a
+    // hardware decoder (CI), by the rule of
+    // `media_foundation::testing::hardware_decoder_or_skip`.
     #[cfg(windows)]
     #[test]
     fn on_windows_only_nocopy_makes_the_system_decoder() {
@@ -809,6 +888,7 @@ pub(crate) mod tests {
             display: Path::Native,
             adapter: RenderAdapter::Luid(luid),
             store: FrameStore::Present,
+            defaults: PictureDefaults::of(Platform::Windows),
             ..PictureConditions::canvas()
         };
         let every_adapter = hardware
@@ -816,11 +896,7 @@ pub(crate) mod tests {
             .map(|adapter| adapter.luid)
             .chain([software.luid]);
         for luid in every_adapter {
-            for requested in [
-                PictureOverride::Defaults,
-                PictureOverride::Cpu,
-                PictureOverride::Convert,
-            ] {
+            for requested in [PictureOverride::Cpu, PictureOverride::Convert] {
                 for host in HOSTS {
                     let conditions = PictureConditions {
                         requested,
@@ -847,23 +923,45 @@ pub(crate) mod tests {
             }
         }
 
-        let nocopy = PictureConditions {
-            requested: PictureOverride::NoCopy,
-            ..named(software.luid)
-        };
-        let loaded = RefCell::new(Vec::new());
-        let in_force = graphics_in_force(
-            GraphicsChoice::Avc420,
-            cisco(Library::Loads, &loaded),
-            nocopy,
-        );
-        let before = software_in_force(
-            GraphicsChoice::Avc420,
-            cisco(Library::Loads, &loaded),
-            nocopy,
-        );
-        assert_eq!(summary(&in_force), summary(&before), "{}", software.name);
-        assert_eq!(live_decoders(), 0);
+        for (requested, path) in [
+            (PictureOverride::NoCopy, PicturePath::GpuConversion),
+            (PictureOverride::Defaults, PicturePath::CpuConversion),
+        ] {
+            let conditions = PictureConditions {
+                requested,
+                ..named(software.luid)
+            };
+            let loaded = RefCell::new(Vec::new());
+            let in_force = graphics_in_force(
+                GraphicsChoice::Avc420,
+                cisco(Library::Loads, &loaded),
+                conditions,
+            );
+            let case = format!("{} {requested:?}", software.name);
+            let (codecs, decoder, h264, picture) = summary(&in_force);
+            let (before_codecs, before_decoder, before_h264, _) = summary(&software_in_force(
+                GraphicsChoice::Avc420,
+                cisco(Library::Loads, &loaded),
+                conditions,
+            ));
+            assert_eq!(
+                (codecs, decoder, h264),
+                (before_codecs, before_decoder, before_h264),
+                "{case}"
+            );
+            let picture = picture.expect("H.264 in force");
+            assert_eq!(picture.path, path, "{case}");
+            let PictureReason::NoHardwareDecoder(HardwareAbsent::NotMade(why)) = picture.reason
+            else {
+                panic!("{case}: no reason why there is no hardware decoder: {picture}");
+            };
+            assert_eq!(
+                picture.reason.to_string(),
+                format!("no hardware decoder: {why}"),
+                "{case}"
+            );
+            assert_eq!(live_decoders(), 0, "{case}");
+        }
 
         // The adapter whose system decoder can be made; the shared rule of the
         // hardware tests decides when there is none (skip) and when that is a
@@ -874,41 +972,61 @@ pub(crate) mod tests {
         };
         drop(probe);
         assert_eq!(live_decoders(), 0);
-        let loaded = RefCell::new(Vec::new());
-        let conditions = PictureConditions {
-            requested: PictureOverride::NoCopy,
-            ..named(adapter.luid)
-        };
-        let in_force = graphics_in_force(
-            GraphicsChoice::Avc420,
-            cisco(Library::Loads, &loaded),
-            conditions,
-        );
-        let Some(DecoderInForce::Hardware(decoder)) = &in_force.decoder else {
-            panic!(
-                "{} makes the system decoder, but the search took {:?}",
-                adapter.name,
-                summary(&in_force).1
-            );
-        };
-        let name = decoder.name().to_owned();
-        assert!(name.contains("(hardware, "), "{name}");
-        assert_eq!(live_decoders(), 1);
-        assert!(loaded.borrow().is_empty(), "Cisco's untouched");
-        assert_eq!(
-            summary(&in_force),
+        for (requested, reason) in [
+            (PictureOverride::NoCopy, PictureReason::Requested),
             (
-                CodecPolicy::new(GraphicsChoice::Avc420),
-                Some(("hardware", name.clone())),
-                Some(H264Details::Decoder(name)),
-                Some(PictureChoice {
-                    path: PicturePath::NoCopy,
-                    reason: PictureReason::Requested,
-                }),
-            )
-        );
-        drop(in_force);
-        assert_eq!(live_decoders(), 0);
+                PictureOverride::Defaults,
+                PictureReason::PlatformDefault(H264Codec::Avc420),
+            ),
+        ] {
+            let loaded = RefCell::new(Vec::new());
+            let conditions = PictureConditions {
+                requested,
+                ..named(adapter.luid)
+            };
+            let in_force = graphics_in_force(
+                GraphicsChoice::Avc420,
+                cisco(Library::Loads, &loaded),
+                conditions,
+            );
+            let Some(DecoderInForce::Hardware {
+                decoder,
+                after_import_failure,
+            }) = &in_force.decoder
+            else {
+                panic!(
+                    "{} makes the system decoder, but the search took {:?}",
+                    adapter.name,
+                    summary(&in_force).1
+                );
+            };
+            let name = decoder.name().to_owned();
+            assert!(name.contains("(hardware, "), "{name}");
+            assert_eq!(live_decoders(), 1);
+            assert!(loaded.borrow().is_empty(), "Cisco's untouched");
+            assert_eq!(
+                *after_import_failure,
+                match requested {
+                    PictureOverride::NoCopy => ImportFallback::GpuConversion,
+                    _ => ImportFallback::CpuConversion,
+                },
+                "{requested:?}"
+            );
+            assert_eq!(
+                summary(&in_force),
+                (
+                    CodecPolicy::new(GraphicsChoice::Avc420),
+                    Some(("hardware", name.clone())),
+                    Some(H264Details::Decoder(name)),
+                    Some(PictureChoice {
+                        path: PicturePath::NoCopy,
+                        reason,
+                    }),
+                )
+            );
+            drop(in_force);
+            assert_eq!(live_decoders(), 0);
+        }
     }
 
     /// Conditions under which the search tries the hardware decoder: the
@@ -975,6 +1093,194 @@ pub(crate) mod tests {
         }
     }
 
+    // The Windows default (maintainer, 8 December 2026), on every platform
+    // the test runs on: unset, a host set to H.264 on the native layer gets
+    // the hardware decoder first, for AVC420 and AVC444, and its path is no
+    // copy, by default. Where the decoder cannot be made (none on the
+    // adapter, as on the software adapter of a virtual machine; none free;
+    // no Media Foundation), is not tried (no device yet, no frame store, or
+    // it failed on the host), the session is today's default exactly: the
+    // same codecs, decoder and details, conversion on the CPU (never on the
+    // GPU, which is no default), with a reason that says why there is no
+    // hardware decoder. The canvas and `cpu` never ask for it.
+    #[test]
+    fn the_windows_default_is_no_copy_and_falls_back_to_todays_path() {
+        let windows = PictureConditions {
+            display: crate::renderer::display_path::Path::Native,
+            requested: PictureOverride::Defaults,
+            defaults: PictureDefaults::of(Platform::Windows),
+            adapter: RenderAdapter::Unnamed,
+            store: FrameStore::Present,
+            ..PictureConditions::canvas()
+        };
+        let today = |conditions: PictureConditions| PictureConditions {
+            defaults: PictureDefaults::of(Platform::Linux),
+            ..conditions
+        };
+        #[cfg(windows)]
+        let unavailable = {
+            use crate::rdp::h264::media_foundation::Unavailable;
+            vec![
+                NotAvailable::NotBuilt,
+                NotAvailable::MediaFoundation(Unavailable::NoneFree),
+                NotAvailable::MediaFoundation(Unavailable::NoAdapter),
+                NotAvailable::MediaFoundation(Unavailable::NoH264Profile),
+            ]
+        };
+        #[cfg(not(windows))]
+        let unavailable = vec![NotAvailable::NotBuilt];
+        for host in [GraphicsChoice::Avc420, GraphicsChoice::Avc444] {
+            let codec = H264Codec::in_force(CodecPolicy::new(host)).expect("H.264");
+            for library in LIBRARIES {
+                let case = format!("{host:?} {library:?}");
+                // Made: no copy, by default, whatever Cisco's library does.
+                let loaded = RefCell::new(Vec::new());
+                let made = graphics_in_force_with(
+                    host,
+                    |_| {
+                        Ok(Box::new(FakeHardware {
+                            output: PictureOutput::Surfaces,
+                        }) as Box<dyn PictureDecoder>)
+                    },
+                    cisco(library, &loaded),
+                    windows,
+                );
+                assert!(loaded.borrow().is_empty(), "Cisco's untouched: {case}");
+                assert_eq!(
+                    summary(&made),
+                    (
+                        CodecPolicy::new(host),
+                        Some(("hardware", "Fake hardware decoder".to_owned())),
+                        Some(H264Details::Decoder("Fake hardware decoder".into())),
+                        Some(PictureChoice {
+                            path: PicturePath::NoCopy,
+                            reason: PictureReason::PlatformDefault(codec),
+                        }),
+                    ),
+                    "{case}"
+                );
+                let Some(DecoderInForce::Hardware {
+                    after_import_failure,
+                    ..
+                }) = made.decoder
+                else {
+                    panic!("{case}: the hardware decoder in force");
+                };
+                assert_eq!(
+                    after_import_failure,
+                    ImportFallback::CpuConversion,
+                    "{case}: a failed import leads to today's path"
+                );
+
+                // Not made, or not tried: today's default, saying why.
+                let mut cases: Vec<(PictureConditions, Option<NotAvailable>, HardwareAbsent)> =
+                    unavailable
+                        .iter()
+                        .map(|why| (windows, Some(*why), HardwareAbsent::NotMade(*why)))
+                        .collect();
+                cases.extend([
+                    (
+                        PictureConditions {
+                            adapter: RenderAdapter::NotYet,
+                            ..windows
+                        },
+                        None,
+                        HardwareAbsent::NotTried(Skipped::NoAdapter),
+                    ),
+                    (
+                        PictureConditions {
+                            store: FrameStore::Absent,
+                            ..windows
+                        },
+                        None,
+                        HardwareAbsent::NotTried(Skipped::NoFrameStore),
+                    ),
+                    (
+                        PictureConditions {
+                            host: HostDecoder::FailedEarlier,
+                            ..windows
+                        },
+                        None,
+                        HardwareAbsent::NotTried(Skipped::FailedOnHost),
+                    ),
+                ]);
+                for (conditions, answer, why) in cases {
+                    let case = format!("{case} {conditions:?} {answer:?}");
+                    let asked = RefCell::new(0);
+                    let in_force = graphics_in_force_with(
+                        host,
+                        |_| {
+                            *asked.borrow_mut() += 1;
+                            Err(answer.expect("asked only where it is tried"))
+                        },
+                        cisco(library, &RefCell::new(Vec::new())),
+                        conditions,
+                    );
+                    assert_eq!(*asked.borrow(), usize::from(answer.is_some()), "{case}");
+                    let today = software_in_force(
+                        host,
+                        cisco(library, &RefCell::new(Vec::new())),
+                        today(conditions),
+                    );
+                    let (codecs, decoder, h264, picture) = summary(&in_force);
+                    let (today_codecs, today_decoder, today_h264, today_picture) = summary(&today);
+                    assert_eq!(
+                        (codecs, decoder, h264),
+                        (today_codecs, today_decoder, today_h264),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        picture.map(|choice| choice.path),
+                        today_picture.map(|choice| choice.path),
+                        "{case}"
+                    );
+                    if let Some(picture) = picture {
+                        assert_eq!(
+                            picture,
+                            PictureChoice {
+                                path: PicturePath::CpuConversion,
+                                reason: PictureReason::NoHardwareDecoder(why),
+                            },
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // The canvas and `cpu`: never asked, today's path for today's reason.
+        for (conditions, reason) in [
+            (
+                PictureConditions {
+                    display: crate::renderer::display_path::Path::Canvas,
+                    ..windows
+                },
+                PictureReason::Canvas,
+            ),
+            (
+                PictureConditions {
+                    requested: PictureOverride::Cpu,
+                    ..windows
+                },
+                PictureReason::Requested,
+            ),
+        ] {
+            let in_force = graphics_in_force_with(
+                GraphicsChoice::Avc444,
+                |_| panic!("not asked for {conditions:?}"),
+                cisco(Library::Loads, &RefCell::new(Vec::new())),
+                conditions,
+            );
+            assert_eq!(
+                in_force.picture,
+                Some(PictureChoice {
+                    path: PicturePath::CpuConversion,
+                    reason,
+                })
+            );
+        }
+    }
+
     // Task 4.2: a host set to AVC444 gets the hardware decoder exactly where
     // one set to AVC420 does (no copy the path, a frame store, an adapter),
     // and the connection offers AVC444, the user's choice, as it does with
@@ -1026,9 +1332,11 @@ pub(crate) mod tests {
                             "{case}"
                         );
                     }
-                    HardwareSearch::Skip(_) => {
+                    HardwareSearch::Skip(why) => {
                         assert_eq!(*asked.borrow(), 0, "{case}");
-                        assert_eq!(summary(&in_force), summary(&before), "{case}");
+                        let why =
+                            (why != Skipped::NotChosen).then_some(HardwareAbsent::NotTried(why));
+                        assert_eq!(summary(&in_force), as_before(&before, why), "{case}");
                     }
                 }
             }
@@ -1043,8 +1351,9 @@ pub(crate) mod tests {
     // of the session, a connection (a reconnect on the same session) does
     // not try the hardware decoder: it decodes with today's decoder and
     // converts on the GPU, and the details say why. Before the layer has an
-    // adapter, or without a frame store, the hardware decoder is not tried
-    // either, and the choice is today's.
+    // adapter, or without a frame store, or (task 7.3) once it failed on the
+    // host, the hardware decoder is not tried either, the choice is today's,
+    // and the details say why.
     #[test]
     fn after_a_failed_import_the_search_starts_on_planes_with_the_reason() {
         fn hook(
@@ -1071,14 +1380,21 @@ pub(crate) mod tests {
                     adapter: RenderAdapter::NotYet,
                     ..asking_for_no_copy()
                 },
-                PictureReason::NoDecoderSurfaces,
+                PictureReason::NoHardwareDecoder(HardwareAbsent::NotTried(Skipped::NoAdapter)),
             ),
             (
                 PictureConditions {
                     store: FrameStore::Absent,
                     ..asking_for_no_copy()
                 },
-                PictureReason::NoDecoderSurfaces,
+                PictureReason::NoHardwareDecoder(HardwareAbsent::NotTried(Skipped::NoFrameStore)),
+            ),
+            (
+                PictureConditions {
+                    host: HostDecoder::FailedEarlier,
+                    ..asking_for_no_copy()
+                },
+                PictureReason::NoHardwareDecoder(HardwareAbsent::NotTried(Skipped::FailedOnHost)),
             ),
         ];
         for (conditions, reason) in cases {

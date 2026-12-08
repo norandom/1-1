@@ -51,7 +51,8 @@ use ironrdp_pdu::{PduError, PduErrorKind, PduResult, decode_err, encode_err};
 use ironrdp_session::SessionResult;
 use ironrdp_session::image::DecodedImage;
 
-use crate::rdp::h264::picture::{GpuExit, PictureDecoder, PictureOutput};
+use crate::rdp::h264::hardware::DecoderFailed;
+use crate::rdp::h264::picture::{GpuExit, ImportFallback, PictureDecoder, PictureOutput};
 use crate::renderer::picture::{Picture, SurfaceId, SurfaceRect};
 use crate::renderer::shared_frame::QueueFull;
 
@@ -319,6 +320,35 @@ pub(crate) enum PayBacks {
     Refused,
 }
 
+/// Which decoder the tap owns, which says what its failures mean (spec
+/// rdp-h264-zero-copy, task 7.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecoderKind {
+    /// A decoder of `rdp-terminal-graphics` (Cisco's, VA-API with
+    /// read-back), or none: an update it fails on is dropped and counted, as
+    /// upstream drops it.
+    Ready,
+    /// The platform's hardware decoder (step 2): an update it fails on is
+    /// dropped the same way, and the first failure is kept for the session,
+    /// which reconnects without the decoder ([`GfxTap::take_hardware_failure`]).
+    /// Once the layer could not import its pictures, they take
+    /// `after_import_failure`.
+    Hardware {
+        after_import_failure: ImportFallback,
+    },
+}
+
+/// Where the tap is with a failure of the platform's hardware decoder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HardwareFailure {
+    /// None so far, or the decoder is not the platform's hardware decoder.
+    None,
+    /// The first one, until the session takes it.
+    Kept(DecoderFailed),
+    /// The session took it; later ones are only dropped and counted.
+    Taken,
+}
+
 /// What the tap does with one H.264 update.
 enum Handling {
     /// Upstream gets the PDU as it came: it ignores it during a protocol
@@ -499,6 +529,10 @@ pub struct GfxTap {
     message: Vec<u8>,
     /// H.264 updates the tap dropped because they did not decode.
     dropped: u64,
+    /// Which decoder the tap owns.
+    decoder_kind: DecoderKind,
+    /// The first failure of a hardware decoder (task 7.3).
+    hardware_failure: HardwareFailure,
     /// Whether leaving the GPU fails, for tests of that failure.
     #[cfg(test)]
     pay_backs: PayBacks,
@@ -570,12 +604,45 @@ impl GfxTap {
             decompressor: zgfx::Decompressor::new(),
             message: Vec::new(),
             dropped: 0,
+            decoder_kind: DecoderKind::Ready,
+            hardware_failure: HardwareFailure::None,
             #[cfg(test)]
             pay_backs: PayBacks::Written,
             gpu: sink.map(|sink| gpu::GpuMode::new(sink, pictures)),
             channel_id: None,
             logged_layout: 0,
             logged_first: Vec::new(),
+        }
+    }
+
+    /// The tap, its decoder of `kind` (task 7.3); [`DecoderKind::Ready`]
+    /// unless said otherwise.
+    pub fn with_decoder_kind(mut self, kind: DecoderKind) -> Self {
+        self.decoder_kind = kind;
+        if let (
+            DecoderKind::Hardware {
+                after_import_failure,
+            },
+            Some(gpu),
+        ) = (kind, &mut self.gpu)
+        {
+            gpu.after_import_failure(after_import_failure);
+        }
+        self
+    }
+
+    /// The first decode failure of the platform's hardware decoder since the
+    /// connection started (task 7.3), once: the stream cannot go on with
+    /// another decoder, so the session reconnects without it. `None` for
+    /// any other decoder, which fails as upstream's does.
+    pub fn take_hardware_failure(&mut self) -> Option<DecoderFailed> {
+        match std::mem::replace(&mut self.hardware_failure, HardwareFailure::Taken) {
+            HardwareFailure::Kept(failed) => Some(failed),
+            HardwareFailure::None => {
+                self.hardware_failure = HardwareFailure::None;
+                None
+            }
+            HardwareFailure::Taken => None,
         }
     }
 
@@ -1009,6 +1076,10 @@ impl GfxTap {
         pdu: &WireToSurface1Pdu,
         replies: &mut Vec<DvcMessage>,
     ) -> PduResult<Handling> {
+        // A reason to leave found when the run before was followed (an
+        // import that failed, read at a frame's end, task 7.3) is acted on
+        // before this update is decoded, so it is decoded for the CPU.
+        self.leave_if_asked(replies)?;
         self.ask_for_planes();
         let resetting = self.upstream.resetting();
         let client = &self.upstream.client;
@@ -1251,8 +1322,31 @@ impl GfxTap {
     }
 
     /// Counts an update the tap could not decode, and logs it as upstream
-    /// logs its own drops: the first, then every 64th.
+    /// logs its own drops: the first, then every 64th. A failure of the
+    /// platform's hardware decoder itself, the first one, is kept for the
+    /// session (task 7.3): its `decode`, for either view of an AVC444
+    /// update, or its picture that did not become planes (a download, or
+    /// planes upstream does not take). A bitmap stream that does not parse,
+    /// a picture smaller than its destination and an AVC444 picture over
+    /// budget are the host's or the compositor's, whatever the decoder: they
+    /// are only dropped.
     fn drop_update(&mut self, pdu: &WireToSurface1Pdu, why: &cpu::Dropped) {
+        if let (DecoderKind::Hardware { .. }, HardwareFailure::None, cpu::Dropped::Decoder(error)) =
+            (self.decoder_kind, &self.hardware_failure, why)
+        {
+            let name = lock(&self.decoder).as_ref().map_or_else(
+                || "the hardware H.264 decoder".to_owned(),
+                |decoder| decoder.name().to_owned(),
+            );
+            let failed = DecoderFailed::new(&name, error);
+            log::warn!(
+                "H.264 pictures: {failed} (codec {:?}, surface {}); the session reconnects \
+                 without the hardware decoder",
+                pdu.codec_id,
+                pdu.surface_id
+            );
+            self.hardware_failure = HardwareFailure::Kept(failed);
+        }
         self.dropped = self.dropped.saturating_add(1);
         let total = self.dropped_updates();
         if total == 1 || total.is_multiple_of(64) {
@@ -1584,6 +1678,8 @@ mod avc444_tests;
 mod gpu_declines_streams;
 #[cfg(test)]
 mod gpu_streams;
+#[cfg(test)]
+mod hardware_failure_streams;
 #[cfg(test)]
 mod surface_streams;
 

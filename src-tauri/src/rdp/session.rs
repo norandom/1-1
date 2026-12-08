@@ -20,6 +20,7 @@ use crate::rdp::frame_delivery::{FrameDelivery, FrameReceipt};
 use crate::rdp::frame_transport::{
     encode_full_frame_packet, encode_full_frame_packet_from_parts, encode_image_update_packet,
 };
+use crate::rdp::h264::hardware::{DecoderFailed, FailedHosts, HostKey, Marked};
 use crate::rdp::idle_preview::{
     DisplayAction, IdlePreview, IdlePreviewState, Repaint, encode_action,
 };
@@ -240,18 +241,22 @@ pub(crate) fn write_store_section(
 /// `display` reports for the H.264 picture path, and the session's frame
 /// store on the native layer, `store`, which the graphics tap sends H.264
 /// pictures to (spec rdp-h264-zero-copy, task 3.7). The store is held
-/// weakly: the session drops it when the canvas takes over.
+/// weakly: the session drops it when the canvas takes over. Each attempt
+/// reads in `failed` whether the hardware decoder failed on the host
+/// before (task 7.3).
 pub(crate) fn real_connect_with_shares(
     shares: ShareSource,
     h264: crate::rdp::h264::connection::DecoderSource,
     display: DisplaySource,
     store: Option<std::sync::Weak<SharedFrame>>,
+    failed: Arc<FailedHosts>,
 ) -> ConnectFn {
     Arc::new(move |config, password, width, height| {
         let share = shares(&config.id);
         let h264 = Arc::clone(&h264);
         let display = display();
         let store = store.clone();
+        let hardware = failed.decoder_on(&HostKey::new(&config.host, config.port));
         Box::pin(async move {
             crate::rdp::client::attempt_rdp_connection_with_share(
                 &config,
@@ -262,6 +267,7 @@ pub(crate) fn real_connect_with_shares(
                 &*h264,
                 display,
                 store,
+                hardware,
             )
             .await
         })
@@ -347,6 +353,7 @@ mod share_source_tests {
                 }
             }),
             None,
+            Arc::default(),
         );
         for _ in 0..2 {
             let outcome = connect(config.clone(), None, 800, 600).await;
@@ -397,6 +404,7 @@ mod share_source_tests {
                 adapter: crate::renderer::display_path::RenderAdapter::NotYet,
             }),
             None,
+            Arc::default(),
         );
         for _ in 0..2 {
             let outcome = connect(config.clone(), None, 800, 600).await;
@@ -569,6 +577,19 @@ struct SessionActor {
     share_perf: SharePerf,
     /// Encoded file replies not written yet; sent a slice per loop turn.
     share_backlog: VecDeque<u8>,
+    /// The hosts on which the hardware H.264 decoder failed, the process's
+    /// (spec rdp-h264-zero-copy, task 7.3).
+    failed_hosts: Arc<FailedHosts>,
+    /// Whether this session reconnected for a failed hardware decoder.
+    hardware_reconnect: HardwareReconnect,
+}
+
+/// The one automatic reconnect a session makes when the hardware H.264
+/// decoder fails (spec rdp-h264-zero-copy, task 7.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HardwareReconnect {
+    Available,
+    Used,
 }
 
 impl SessionActor {
@@ -585,6 +606,7 @@ impl SessionActor {
         auto_reconnect: bool,
         shared_frame: Option<Arc<SharedFrame>>,
         connect: ConnectFn,
+        failed_hosts: Arc<FailedHosts>,
     ) -> Self {
         let (width, height) = normalize_remote_resolution(
             config.display_width.unwrap_or(1920),
@@ -628,6 +650,49 @@ impl SessionActor {
             share_status: Default::default(),
             share_perf: SharePerf::default(),
             share_backlog: VecDeque::new(),
+            failed_hosts,
+            hardware_reconnect: HardwareReconnect::Available,
+        }
+    }
+
+    /// The hardware H.264 decoder of this connection failed (`failed`, spec
+    /// rdp-h264-zero-copy, task 7.3): the stream cannot go on with another
+    /// decoder, since that lacks the pictures the stream refers to. The host
+    /// is marked, so that no connection to it tries the hardware decoder
+    /// until the app restarts, and the session reconnects once, by itself,
+    /// with the decoders of `rdp-terminal-graphics`; the picture stays as it
+    /// was last shown until then. A failure after that one reconnect causes
+    /// no other: the update is dropped, as for any decoder, and `None` says
+    /// the session goes on.
+    fn hardware_decoder_failed(&mut self, failed: &DecoderFailed) -> Option<DisconnectReason> {
+        let host = HostKey::new(&self.config.host, self.config.port);
+        if self.failed_hosts.mark(host.clone()) == Marked::Now {
+            log::warn!(
+                "Session {}: {failed}; the hardware H.264 decoder is off for {host} until the \
+                 app restarts",
+                self.id
+            );
+        }
+        match self.hardware_reconnect {
+            HardwareReconnect::Available => {
+                self.hardware_reconnect = HardwareReconnect::Used;
+                log::warn!(
+                    "Session {}: reconnecting once without the hardware H.264 decoder",
+                    self.id
+                );
+                self.last_error = Some(format!(
+                    "The hardware H.264 decoder failed ({failed}); reconnecting without it"
+                ));
+                Some(DisconnectReason::HardwareDecoderFailed)
+            }
+            HardwareReconnect::Used => {
+                log::warn!(
+                    "Session {}: {failed}; the session reconnected for this once already and \
+                     goes on, the update dropped",
+                    self.id
+                );
+                None
+            }
         }
     }
 
@@ -1302,7 +1367,7 @@ impl SessionActor {
                     .run_real_session_loop(connection_result, transport, codec_policy)
                     .await;
 
-                if disconnect_reason == DisconnectReason::ConnectionLost && self.auto_reconnect {
+                if self.reconnects_after(&disconnect_reason) {
                     self.run_reconnect_loop().await;
                 }
             }
@@ -1316,7 +1381,7 @@ impl SessionActor {
 
                 // Handle auto-reconnect if the loop ended due to a connection-like issue
                 // (not a user-initiated disconnect)
-                if disconnect_reason == DisconnectReason::ConnectionLost && self.auto_reconnect {
+                if self.reconnects_after(&disconnect_reason) {
                     self.run_reconnect_loop().await;
                 }
             }
@@ -1826,6 +1891,16 @@ impl SessionActor {
                             return DisconnectReason::ConnectionLost;
                         }
                     };
+                    // Spec rdp-h264-zero-copy, task 7.3: the hardware H.264
+                    // decoder failed on this message. Nothing of it is shown
+                    // (the picture stays as last presented), and the session
+                    // reconnects once without the decoder, before the drop
+                    // counts toward the terminal decode error below.
+                    if let Some(failed) = graphics_drain.take_hardware_failure(&mut active_stage)
+                        && let Some(reason) = self.hardware_decoder_failed(&failed)
+                    {
+                        return reason;
+                    }
                     // Spec rdp-terminal-graphics 4.7: fast-path encodings (RemoteFX
                     // surface bits without the graphics pipeline) in the details.
                     for codec in &desktop.codecs {
@@ -2561,6 +2636,18 @@ impl SessionActor {
         }
     }
 
+    /// Whether a connection that ended for `reason` is dialled again: a lost
+    /// connection when automatic reconnects are on, and a failed hardware
+    /// H.264 decoder always (spec rdp-h264-zero-copy, task 7.3; at most once
+    /// per session, [`Self::hardware_decoder_failed`]).
+    fn reconnects_after(&self, reason: &DisconnectReason) -> bool {
+        match reason {
+            DisconnectReason::ConnectionLost => self.auto_reconnect,
+            DisconnectReason::HardwareDecoderFailed => true,
+            DisconnectReason::UserDisconnect | DisconnectReason::CodecTerminal => false,
+        }
+    }
+
     /// Auto-reconnect loop with exponential backoff.
     async fn run_reconnect_loop(&mut self) {
         let mut attempt = 0u32;
@@ -2674,11 +2761,25 @@ impl SessionActor {
                     match reason {
                         DisconnectReason::UserDisconnect => return,
                         DisconnectReason::ConnectionLost => {
+                            // This loop may run for a failed hardware decoder
+                            // with automatic reconnects off (task 7.3): a
+                            // lost connection then ends the session, as it
+                            // would have before.
+                            if !self.reconnects_after(&reason) {
+                                return;
+                            }
                             // A connection that held is a new start: losses
                             // days apart must not add up to the last attempt.
                             if connected_at.elapsed() >= RECONNECT_COUNT_RESET_AFTER {
                                 attempt = 0;
                             }
+                            continue;
+                        }
+                        // Spec rdp-h264-zero-copy, task 7.3: the decoder
+                        // failed on a connection that worked, which says
+                        // nothing of the network; the count starts anew.
+                        DisconnectReason::HardwareDecoderFailed => {
+                            attempt = 0;
                             continue;
                         }
                         // Task 9.3: a codec/decode terminal inside a
@@ -2703,7 +2804,10 @@ impl SessionActor {
                     let reason = self.run_mock_frame_loop().await;
                     match reason {
                         DisconnectReason::UserDisconnect => return,
-                        DisconnectReason::ConnectionLost => continue,
+                        // No H.264 in the mock loop: the second is not
+                        // reached.
+                        DisconnectReason::ConnectionLost
+                        | DisconnectReason::HardwareDecoderFailed => continue,
                         // Unreachable from the mock loop (no EGFX traffic),
                         // but a terminal stays terminal by construction.
                         DisconnectReason::CodecTerminal => return,
@@ -2888,6 +2992,12 @@ impl SessionActor {
 enum DisconnectReason {
     UserDisconnect,
     ConnectionLost,
+    /// Spec rdp-h264-zero-copy, task 7.3: the hardware H.264 decoder failed
+    /// and the session reconnects once without it, whether or not automatic
+    /// reconnects after a lost connection are on (requirement 5.2: the
+    /// session goes on without an action by the user). A session returns it
+    /// at most once ([`SessionActor::hardware_decoder_failed`]).
+    HardwareDecoderFailed,
     /// Task 9.3 (Req 9.6/9.7): a terminal codec/decode error — the session
     /// configuration is incompatible (unsupported codec, or a stream that
     /// repeatedly fails to decode). Distinct from `ConnectionLost` on
@@ -3391,13 +3501,25 @@ pub(crate) struct CommittedStopTimeout {
 
 pub struct SessionManager {
     state: Arc<Mutex<SessionMap>>,
+    /// The hosts on which the hardware H.264 decoder failed, for every
+    /// session of the process until it ends (spec rdp-h264-zero-copy, task
+    /// 7.3).
+    failed_hosts: Arc<FailedHosts>,
 }
 
 impl SessionManager {
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(SessionMap::default())),
+            failed_hosts: Arc::default(),
         }
+    }
+
+    /// The hosts on which the hardware H.264 decoder failed, for tests that
+    /// script a session's connections.
+    #[cfg(test)]
+    pub(crate) fn failed_hosts(&self) -> Arc<FailedHosts> {
+        Arc::clone(&self.failed_hosts)
     }
 
     /// Execute the final updater action under the same lock as session admission.
@@ -3445,7 +3567,7 @@ impl SessionManager {
             SessionEventSink::app(app_handle),
             auto_reconnect,
             shared_frame,
-            real_connect_with_shares(shares, h264, display, store),
+            real_connect_with_shares(shares, h264, display, store, Arc::clone(&self.failed_hosts)),
         )
         .await
     }
@@ -3593,6 +3715,7 @@ impl SessionManager {
             auto_reconnect,
             shared_frame,
             connect,
+            Arc::clone(&self.failed_hosts),
         );
 
         // Spawn the actor task
@@ -4025,6 +4148,7 @@ mod tests {
             false,
             None,
             connect,
+            Arc::default(),
         );
         let counters = Arc::new(NetworkCounters::default());
         actor.network_counters = Some(counters.clone());
@@ -5680,6 +5804,7 @@ mod tests {
                 false,
                 None,
                 connect,
+                Arc::default(),
             );
             actor.width = width;
             actor.height = height;
@@ -7806,6 +7931,9 @@ mod tests {
         }
         mod tap_differential {
             include!("session/tap_differential.rs");
+        }
+        mod hardware_failure {
+            include!("session/hardware_failure.rs");
         }
         use super::*;
         use crate::rdp::client::ConnectionOutcome;
