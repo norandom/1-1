@@ -49,12 +49,15 @@ pub enum PictureOverride {
 }
 
 impl PictureOverride {
-    /// Parses the variable. Unset or empty leaves it to the defaults. An
-    /// unknown value is [`Self::Cpu`], with a warning: the off switch must
+    /// Parses the variable. Unset or empty leaves it to the defaults. Only
+    /// ASCII whitespace makes a value empty: any other space in it makes it
+    /// unknown, which is [`Self::Cpu`], with a warning. The off switch must
     /// not fail, so that a misspelling cannot turn the hardware path on
     /// where it is a default.
     pub fn parse(value: Option<&str>) -> Self {
-        match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        let value = value
+            .map(|value| value.trim_matches(|character: char| character.is_ascii_whitespace()));
+        match value.map(str::to_ascii_lowercase).as_deref() {
             None | Some("") => Self::Defaults,
             Some("cpu") => Self::Cpu,
             Some("convert") => Self::Convert,
@@ -454,6 +457,9 @@ impl PictureConditions {
     /// host (task 7.3). AVC420 and AVC444 alike (task 4.2): the one decoder
     /// decodes both views of an AVC444 update, as upstream's does.
     pub fn hardware_search(self, codec: H264Codec) -> HardwareSearch {
+        // Where the host's answer is used: a test reads it here.
+        #[cfg(test)]
+        SEARCH_TOLD.with(|told| told.set(Some(self.host)));
         let chosen = choose_picture_path(&self.facts(codec, PictureOutput::Surfaces));
         if chosen.path != PicturePath::NoCopy {
             return HardwareSearch::Skip(Skipped::NotChosen);
@@ -485,6 +491,24 @@ impl PictureConditions {
             PicturePath::GpuConversion | PicturePath::NoCopy => ImportFallback::GpuConversion,
         }
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// What the hardware decoder search was last told about its host on
+    /// this thread (tests only). The session's answer travels through lines
+    /// that only pass it on, from the session's connect function through the
+    /// connection to the search, which decides on it: a test reads here what
+    /// the search got, which nothing before it can show.
+    static SEARCH_TOLD: std::cell::Cell<Option<HostDecoder>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// What the hardware decoder search was last told on this thread (tests
+/// only; see [`PictureConditions::hardware_search`]).
+#[cfg(test)]
+pub(crate) fn search_told() -> Option<HostDecoder> {
+    SEARCH_TOLD.with(std::cell::Cell::get)
 }
 
 /// Whether the platform's hardware decoder may be tried for a connection's
@@ -1151,6 +1175,16 @@ mod tests {
             (Some("software"), PictureOverride::Cpu),
             (Some("gpu"), PictureOverride::Cpu),
             (Some("no-copy"), PictureOverride::Cpu),
+            // ASCII whitespace alone is empty. Any other space in the value
+            // makes it unknown, and so the off switch (the second review of
+            // the fix round).
+            (Some("\t\r\n"), PictureOverride::Defaults),
+            (Some(" \u{a0}"), PictureOverride::Cpu),
+            (Some("\u{202f}"), PictureOverride::Cpu),
+            (Some("\u{3000}"), PictureOverride::Cpu),
+            (Some("\u{a0}nocopy"), PictureOverride::Cpu),
+            (Some("\u{feff}convert"), PictureOverride::Cpu),
+            (Some("сpu"), PictureOverride::Cpu),
         ];
         for (value, expected) in cases {
             assert_eq!(PictureOverride::parse(value), expected, "{value:?}");

@@ -583,14 +583,14 @@ mod share_source_tests {
 
     // Task 7.3, the review of the fix round: the answer of the marks is
     // passed on, from the session's connect function to the connection and
-    // from there to the decoder search, which decides on it. Both lines only
-    // hand an argument on; what reached the search is read where it is
-    // decided (`client::hardware_told`).
+    // from there to the decoder search, which decides on it. The lines before
+    // the search only hand an argument on; what the search got is read in it
+    // (`picture::search_told`).
     #[tokio::test]
     async fn the_answer_of_the_marks_reaches_the_decoders_search() {
-        use crate::rdp::client::hardware_told;
         use crate::rdp::h264::hardware::{FailedHosts, HostKey, Marked};
-        use crate::rdp::h264::picture::HostDecoder;
+        use crate::rdp::h264::picture::{HostDecoder, search_told};
+        use crate::store::connections::GraphicsChoice;
         // Two servers that accept and hang up: each attempt reaches the
         // graphics decision and then fails at negotiation.
         let hang_up = |listener: tokio::net::TcpListener| {
@@ -613,7 +613,9 @@ mod share_source_tests {
         );
         let connect = real_connect_with_shares(
             Arc::new(|_| Vec::new()),
-            Arc::new(|| panic!("an Automatic host never asks for a decoder")),
+            // A host set to H.264 makes the connection search for the
+            // hardware decoder; the software one is missing here.
+            Arc::new(|| Err(crate::rdp::h264::connection::NotOffered::NotInstalled)),
             Arc::new(|| crate::renderer::display_path::Showing {
                 path: crate::renderer::display_path::Path::Canvas,
                 adapter: crate::renderer::display_path::RenderAdapter::NotYet,
@@ -621,30 +623,31 @@ mod share_source_tests {
             None,
             Arc::clone(&failed),
         );
-        let attempt = |id: &'static str, port: u16| {
+        let attempt = |port: u16| {
             let connect = Arc::clone(&connect);
             async move {
-                let config: ConnectionConfig = serde_json::from_value(serde_json::json!({
-                    "id": id, "name": "Host", "host": "127.0.0.1", "port": port,
+                let mut config: ConnectionConfig = serde_json::from_value(serde_json::json!({
+                    "id": "host-10", "name": "Host", "host": "127.0.0.1", "port": port,
                     "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"
                 }))
                 .unwrap();
+                config.host_profile.graphics = GraphicsChoice::Avc444;
                 assert!(matches!(
                     connect(config, None, 800, 600).await,
                     ConnectionOutcome::Failed(_)
                 ));
             }
         };
-        attempt("host-10", marked_port).await;
-        attempt("host-11", clean_port).await;
+        attempt(marked_port).await;
         assert_eq!(
-            hardware_told("host-10"),
-            [HostDecoder::FailedEarlier],
+            search_told(),
+            Some(HostDecoder::FailedEarlier),
             "the search is told that the hardware decoder failed on this host"
         );
+        attempt(clean_port).await;
         assert_eq!(
-            hardware_told("host-11"),
-            [HostDecoder::Usable],
+            search_told(),
+            Some(HostDecoder::Usable),
             "and that it may be tried on a host where it did not"
         );
     }
