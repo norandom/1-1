@@ -50,11 +50,30 @@
 //! a surface whose rectangles clip to nothing, so the conversion always
 //! submits). Should anything submit first, the wait rides on that submit,
 //! and the conversion still comes after it on the same queue, which D3D12
-//! runs in order. A wait for a value never signalled would stop the layer's
-//! queue for good: the decoder enqueues the signal and flushes before it
-//! hands the picture over, so only a D3D11 device lost between that and the
-//! GPU's reaching the signal could leave it unsignalled (not seen, and not
-//! handled).
+//! runs in order.
+//!
+//! A wait for a value never signalled would stop the layer's queue for good,
+//! and with it the layer's exit: wgpu-hal enqueues the wait without a
+//! timeout, and dropping the queue waits for the GPU without one. The
+//! decoder enqueues the signal and flushes before it hands the picture over,
+//! so only its D3D11 device removed between that flush and the GPU's reaching
+//! the signal can leave a value unsignalled. The guard ([`Fence`]): an import
+//! is refused while the fence reads `u64::MAX` (the documented value of a
+//! fence whose device was removed); the highest value a submit waits for is
+//! kept, and where the fence's completed value has not moved for
+//! [`STALL_AFTER`] while short of it (every pass looks, `Importer::release`),
+//! or when the layer's device goes (`Frames`' drop, before the queue's),
+//! the import waits on the CPU up to [`UNBLOCK_WAIT`] more and then sets the
+//! fence to that value from the CPU (`ID3D12Fence::Signal`, allowed on any
+//! fence; a GPU wait ends when the fence reaches its value, whoever set it).
+//! The GPU then reads what the texture holds, perhaps a stale or half-copied
+//! picture, which stays on screen until the host draws that area again: a
+//! wrong picture, never a frozen layer. The fence is then marked as forced
+//! and every later import of its pictures fails
+//! ([`ImportError::FenceStalled`]), so the session's tap asks its decoder
+//! for planes, as after any failed import. Not handled: the queue's earlier
+//! submits that wait for other things (none does), and a wait staged but
+//! never submitted (the conversion always submits).
 //!
 //! The reverse direction, without a fence: the decoder writes into a pool
 //! texture only after the surface that carried it is dropped (the pool lends
@@ -73,19 +92,23 @@
 //! its download instead is read on the decoder's own device, which keeps
 //! the order of its work, and is not held.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, hash_map};
+use std::fmt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{E_POINTER, HANDLE};
+use windows::Win32::Foundation::{E_POINTER, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, ID3D12Device, ID3D12Fence, ID3D12Resource,
+    D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+    ID3D12Device, ID3D12Fence, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
-use windows::core::Interface;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::core::{Interface, PCWSTR};
 
 use super::{ImportError, ImportedPlanes};
 use crate::renderer::display_path::AdapterLuid;
@@ -96,6 +119,16 @@ use crate::renderer::picture::PictureSize;
 /// open at once; past that a texture is opened again when its pictures come
 /// back, which costs time, not a picture.
 const MAX_TEXTURES: usize = 64;
+
+/// How long a fence's completed value may stay short of a value a submit
+/// waits for, without moving, before the import steps in. A picture is
+/// copied in well under 10 ms (the probe of task 8.1); two seconds without
+/// progress means the decoder's device will not signal any more.
+const STALL_AFTER: Duration = Duration::from_secs(2);
+
+/// How long the import waits on the CPU for the decoder's own signal before
+/// it sets the fence itself: at a stall, and when the layer's device goes.
+const UNBLOCK_WAIT: Duration = Duration::from_secs(1);
 
 /// A picture of the Windows decoder: a texture of its pool and the point of
 /// the shared fence after which the decoder's copy into it is complete. Its
@@ -246,6 +279,9 @@ pub(in crate::renderer) fn adapter_luid(adapter: &wgpu::Adapter) -> Option<Adapt
 pub struct Opened {
     textures: RefCell<Kept<SharedTexture, Planes>>,
     fences: RefCell<Kept<SharedFence, Fence>>,
+    /// A texture refused once is refused for each of its pictures until the
+    /// session's tap moves to planes: its reason is logged once.
+    refusals: LogOnce,
 }
 
 impl Default for Opened {
@@ -253,6 +289,21 @@ impl Default for Opened {
         Self {
             textures: RefCell::new(Kept::new(Bound::LeastRecentlyUsedPast(MAX_TEXTURES))),
             fences: RefCell::new(Kept::new(Bound::WhileAlive)),
+            refusals: LogOnce::default(),
+        }
+    }
+}
+
+/// A warning logged the first time, at debug level after that.
+#[derive(Debug, Default)]
+struct LogOnce(Cell<bool>);
+
+impl LogOnce {
+    fn warn(&self, message: fmt::Arguments<'_>) {
+        if self.0.replace(true) {
+            log::debug!("{message}");
+        } else {
+            log::warn!("{message}");
         }
     }
 }
@@ -265,17 +316,155 @@ struct Planes {
     chroma: wgpu::TextureView,
 }
 
-/// A decoder's fence opened on the layer's device, and that device. An
-/// `ID3D12Fence` is a D3D12 object wgpu does not know of, and it holds a
-/// reference to its `ID3D12Device`: released after wgpu had dropped the
-/// device, its release was the one that destroyed the D3D12 device, and the
-/// process ended with an access violation (3 runs of 3 with the fields in
-/// the other order; none in this order). The fields drop in order, so
-/// wgpu's device outlives every fence opened on it.
-#[derive(Debug, Clone)]
+/// A decoder's fence opened on the layer's device, what the layer's submits
+/// wait for on it (the guard of the module's notes), and the layer's device.
+///
+/// The rule for every raw D3D12 object kept outside wgpu: it holds wgpu's
+/// device, and drops it after itself. wgpu-hal loads `d3d12.dll` at run time
+/// and unloads it when its last device and instance are gone (the
+/// `Arc<D3D12Lib>` they hold; wgpu-hal warns of this at its `Instance`); a
+/// COM object released after that calls into an unloaded library. That is
+/// how this fence, released after wgpu's device, ended the process with an
+/// access violation (3 runs of 3 with the fields in the other order; none in
+/// this order).
+#[derive(Debug)]
 struct Fence {
     raw: ID3D12Fence,
+    /// The highest value a submit was made to wait for; 0 before any.
+    waited: u64,
+    /// The completed value last seen, and since when it has not moved.
+    seen: (u64, Instant),
+    /// The fence was set from the CPU after a wait did not end: the
+    /// decoder's copies cannot be waited for any more.
+    forced: bool,
     _device: wgpu::Device,
+}
+
+/// How a wait that did not end came to an end ([`Fence::unblock`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Unblocked {
+    /// The decoder's signal came while the CPU waited for it.
+    Arrived,
+    /// The fence was set from the CPU, with the result of that call.
+    Forced(Result<(), String>),
+}
+
+impl Fence {
+    fn new(raw: ID3D12Fence, device: &wgpu::Device) -> Self {
+        let mut fence = Self {
+            raw,
+            waited: 0,
+            seen: (0, Instant::now()),
+            forced: false,
+            _device: device.clone(),
+        };
+        fence.seen = (fence.completed(), Instant::now());
+        fence
+    }
+
+    /// The value the GPU has reached on the fence.
+    fn completed(&self) -> u64 {
+        // SAFETY: reads the completed value of a live fence; no other effect.
+        unsafe { self.raw.GetCompletedValue() }
+    }
+
+    /// Whether a picture of this fence may be waited for: not once the fence
+    /// was forced, nor while it reads `u64::MAX`, the value D3D12 documents
+    /// for a fence whose device was removed.
+    fn check(&self) -> Result<(), ImportError> {
+        if self.forced {
+            return Err(ImportError::FenceStalled);
+        }
+        if self.completed() == u64::MAX {
+            return Err(ImportError::DecoderRemoved);
+        }
+        Ok(())
+    }
+
+    /// A submit will wait for `value`.
+    fn waiting_for(&mut self, value: u64, now: Instant) {
+        let completed = self.completed();
+        if completed >= self.waited {
+            // Nothing outstanding until now: the clock starts here.
+            self.seen = (completed, now);
+        }
+        self.waited = self.waited.max(value);
+    }
+
+    /// Whether the waits have ended or made progress lately; when they have
+    /// stood still for [`STALL_AFTER`], they are ended ([`Self::unblock`]).
+    fn watch(&mut self, now: Instant) -> Option<Unblocked> {
+        if self.forced {
+            return None;
+        }
+        let completed = self.completed();
+        if completed >= self.waited || completed != self.seen.0 {
+            self.seen = (completed, now);
+            return None;
+        }
+        (now.duration_since(self.seen.1) >= STALL_AFTER).then(|| self.unblock())
+    }
+
+    /// Ends every wait of a submit on this fence: waits on the CPU up to
+    /// [`UNBLOCK_WAIT`] for the decoder to reach the highest value waited
+    /// for, then sets the fence to it from the CPU and marks it as forced.
+    /// Nothing to do when the waits have ended already.
+    fn unblock(&mut self) -> Unblocked {
+        let target = self.waited;
+        if self.completed() >= target {
+            return Unblocked::Arrived;
+        }
+        let event = new_event();
+        let registered = event.as_ref().is_some_and(|event| {
+            // SAFETY: a live fence and a live event handle, which the fence
+            // sets once it reaches `target`. The event stays open until the
+            // fence has reached it (below), so the fence never sets a closed
+            // handle, or one reused for something else.
+            unsafe { self.raw.SetEventOnCompletion(target, raw_handle(event)) }.is_ok()
+        });
+        if let Some(event) = &event
+            && registered
+            && wait_for(event, UNBLOCK_WAIT)
+        {
+            return Unblocked::Arrived;
+        }
+        self.forced = true;
+        // SAFETY: sets the value of a live fence from the CPU, which D3D12
+        // allows on any fence; it releases the submits waiting for at most
+        // `target`, and sets the event registered for `target`. The
+        // decoder's own later signals are not waited for any more (`forced`).
+        let forced = unsafe { self.raw.Signal(target) };
+        if forced.is_err()
+            && registered
+            && let Some(event) = event
+        {
+            // The fence may still set the event some time: it stays open.
+            std::mem::forget(event);
+        }
+        Unblocked::Forced(forced.map_err(|error| error.message().to_string()))
+    }
+}
+
+/// A new auto-reset event, unsignalled and unnamed; `None` when none is
+/// made.
+fn new_event() -> Option<OwnedHandle> {
+    // SAFETY: no preconditions; the handle returned is new.
+    let event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.ok()?;
+    // SAFETY: a valid handle just made and owned by nothing else, which the
+    // `OwnedHandle` closes.
+    (!event.is_invalid()).then(|| unsafe { OwnedHandle::from_raw_handle(event.0) })
+}
+
+fn raw_handle(handle: &OwnedHandle) -> HANDLE {
+    HANDLE(handle.as_raw_handle())
+}
+
+/// Whether `event` is set within `limit`.
+fn wait_for(event: &OwnedHandle, limit: Duration) -> bool {
+    let millis = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
+    // SAFETY: waits at most `millis` for a live event handle.
+    let waited = unsafe { WaitForSingleObject(raw_handle(event), millis) };
+    waited == WAIT_OBJECT_0
 }
 
 impl Opened {
@@ -287,14 +476,16 @@ impl Opened {
     ///
     /// # Errors
     ///
+    /// [`ImportError::NoNv12`] for a device made without NV12 textures;
     /// [`ImportError::NotDx12`] for a device or queue on another backend;
     /// [`ImportError::NotOpened`] when the texture or the fence does not
     /// open on the device (another adapter's, a handle of another kind);
     /// [`ImportError::WrongTexture`] when the handle opens as another
-    /// texture than announced; [`ImportError::NoNv12`] for a device made
-    /// without NV12 textures; [`ImportError::Refused`] when wgpu refuses the
-    /// texture or its views; [`ImportError::TooSmall`] when the texture is
-    /// smaller than the picture.
+    /// texture than announced; [`ImportError::Refused`] when wgpu refuses
+    /// the texture or its views; [`ImportError::TooSmall`] when the texture
+    /// is smaller than the picture; [`ImportError::DecoderRemoved`] and
+    /// [`ImportError::FenceStalled`] when the decoder's fence cannot be
+    /// waited for ([`Fence::check`]).
     pub(super) fn import(
         &self,
         device: &wgpu::Device,
@@ -302,18 +493,27 @@ impl Opened {
         shared: &SharedNv12,
         visible: PictureSize,
     ) -> Result<ImportedPlanes, ImportError> {
+        if !device
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_NV12)
+        {
+            return Err(ImportError::NoNv12);
+        }
         let texture = &shared.texture;
         let planes = self
             .textures
             .borrow_mut()
-            .get_or_open(texture.id, texture, || open_texture(device, texture))?;
+            .get_or_open(texture.id, texture, || {
+                open_texture(device, texture, &self.refusals)
+            })?
+            .clone();
         let planes = ImportedPlanes::new(planes.luma, planes.chroma, visible)?;
         let fence = &shared.ready.fence;
-        let opened_fence = self
-            .fences
-            .borrow_mut()
-            .get_or_open(fence.id, fence, || open_fence(device, fence))?;
-        wait_before_next_submit(queue, &opened_fence, shared.ready.value)?;
+        let mut fences = self.fences.borrow_mut();
+        let opened_fence = fences.get_or_open(fence.id, fence, || open_fence(device, fence))?;
+        opened_fence.check()?;
+        wait_before_next_submit(queue, &opened_fence.raw, shared.ready.value)?;
+        opened_fence.waiting_for(shared.ready.value, Instant::now());
         Ok(planes)
     }
 
@@ -321,6 +521,30 @@ impl Opened {
     pub(super) fn forget_gone(&self) {
         self.textures.borrow_mut().forget_gone();
         self.fences.borrow_mut().forget_gone();
+    }
+
+    /// Ends the waits of submits that have stood still for [`STALL_AFTER`]
+    /// on a decoder's fence (the guard of the module's notes); every pass
+    /// calls it. Logged once per fence, as it marks the fence as forced.
+    pub(super) fn watch(&self) {
+        let now = Instant::now();
+        for fence in self.fences.borrow_mut().values_mut() {
+            if let Some(unblocked) = fence.watch(now) {
+                log_unblocked(&unblocked, fence.waited);
+            }
+        }
+    }
+
+    /// Ends every wait of a submit on a decoder's fence, waiting up to
+    /// [`UNBLOCK_WAIT`] for each first: the layer's device goes, and
+    /// dropping its queue waits for the GPU without a bound.
+    pub(super) fn unblock_all(&self) {
+        for fence in self.fences.borrow_mut().values_mut() {
+            if fence.completed() < fence.waited {
+                let unblocked = fence.unblock();
+                log_unblocked(&unblocked, fence.waited);
+            }
+        }
     }
 
     /// How many textures and fences are open.
@@ -361,7 +585,7 @@ struct Entry<S, T> {
     used: u64,
 }
 
-impl<S, T: Clone> Kept<S, T> {
+impl<S, T> Kept<S, T> {
     fn new(bound: Bound) -> Self {
         Self {
             entries: HashMap::new(),
@@ -371,21 +595,34 @@ impl<S, T: Clone> Kept<S, T> {
     }
 
     /// What was opened for `shared`, whose id is `id`; opened by `open` the
-    /// first time, and kept unless that failed. Before a new entry, those
-    /// whose object is gone are forgotten, and at the bound the one used
-    /// longest ago too.
+    /// first time, and kept unless that failed. Before a new entry is opened,
+    /// those whose object is gone are forgotten, and at the bound the one
+    /// used longest ago too.
     fn get_or_open<E>(
         &mut self,
         id: SharedId,
         shared: &Arc<S>,
         open: impl FnOnce() -> Result<T, E>,
-    ) -> Result<T, E> {
+    ) -> Result<&mut T, E> {
         self.clock += 1;
-        if let Some(entry) = self.entries.get_mut(&id) {
-            entry.used = self.clock;
-            return Ok(entry.opened.clone());
+        if !self.entries.contains_key(&id) {
+            self.make_room();
         }
-        let opened = open()?;
+        let entry = match self.entries.entry(id) {
+            hash_map::Entry::Occupied(found) => found.into_mut(),
+            hash_map::Entry::Vacant(vacant) => vacant.insert(Entry {
+                shared: Arc::downgrade(shared),
+                opened: open()?,
+                used: 0,
+            }),
+        };
+        entry.used = self.clock;
+        Ok(&mut entry.opened)
+    }
+
+    /// Forgets the entries whose object is gone, and at the bound the one
+    /// used longest ago.
+    fn make_room(&mut self) {
         self.forget_gone();
         if let Bound::LeastRecentlyUsedPast(max) = self.bound
             && self.entries.len() >= max
@@ -397,21 +634,17 @@ impl<S, T: Clone> Kept<S, T> {
         {
             self.entries.remove(&oldest);
         }
-        self.entries.insert(
-            id,
-            Entry {
-                shared: Arc::downgrade(shared),
-                opened: opened.clone(),
-                used: self.clock,
-            },
-        );
-        Ok(opened)
     }
 
     /// Forgets the entries whose object is gone.
     fn forget_gone(&mut self) {
         self.entries
             .retain(|_, entry| entry.shared.strong_count() > 0);
+    }
+
+    /// What was opened, to look after.
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.entries.values_mut().map(|entry| &mut entry.opened)
     }
 
     #[cfg(test)]
@@ -446,8 +679,12 @@ fn open_shared<T: Interface>(device: &ID3D12Device, handle: &OwnedHandle) -> Res
 }
 
 /// The decoder's pool texture `texture` opened on `device`, checked and
-/// wrapped as its plane views.
-fn open_texture(device: &wgpu::Device, texture: &SharedTexture) -> Result<Planes, ImportError> {
+/// wrapped as its plane views; a refusal is logged through `refusals`.
+fn open_texture(
+    device: &wgpu::Device,
+    texture: &SharedTexture,
+    refusals: &LogOnce,
+) -> Result<Planes, ImportError> {
     let raw = raw_device(device)?;
     let resource: ID3D12Resource =
         open_shared(&raw, &texture.handle).map_err(|code| ImportError::NotOpened {
@@ -458,10 +695,10 @@ fn open_texture(device: &wgpu::Device, texture: &SharedTexture) -> Result<Planes
     // returns.
     let description = unsafe { resource.GetDesc() };
     if !is_shared_nv12(&description, texture.size) {
-        log::warn!(
+        refusals.warn(format_args!(
             "Native layer: a decoder's texture opened as dimension {}, {}x{}, {} layers, {} \
              mips, {} samples, format {}, flags {:#x}; expected a {}x{} NV12 texture with \
-             simultaneous access",
+             simultaneous access that shaders may read",
             description.Dimension.0,
             description.Width,
             description.Height,
@@ -472,23 +709,18 @@ fn open_texture(device: &wgpu::Device, texture: &SharedTexture) -> Result<Planes
             description.Flags.0,
             texture.size.width,
             texture.size.height,
-        );
+        ));
         return Err(ImportError::WrongTexture { size: texture.size });
     }
-    if !device
-        .features()
-        .contains(wgpu::Features::TEXTURE_FORMAT_NV12)
-    {
-        return Err(ImportError::NoNv12);
-    }
-    wrap(device, resource, texture.size)
+    wrap(device, resource, texture.size, refusals)
 }
 
 /// Whether `description` is a texture the import may wrap as the decoder's
 /// NV12 picture of `size`: 2D, NV12, exactly `size`, one layer, one mip, one
-/// sample, and shareable between queues and devices (simultaneous access,
-/// which makes `UNINITIALIZED`, `COMMON` on DX12, its state between command
-/// lists).
+/// sample, shaders allowed to read it (no `DENY_SHADER_RESOURCE`, which
+/// wgpu's `TEXTURE_BINDING` needs), and shareable between queues and devices
+/// (simultaneous access, which makes `UNINITIALIZED`, `COMMON` on DX12, its
+/// state between command lists).
 fn is_shared_nv12(description: &D3D12_RESOURCE_DESC, size: PictureSize) -> bool {
     description.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && description.Format == DXGI_FORMAT_NV12
@@ -500,14 +732,19 @@ fn is_shared_nv12(description: &D3D12_RESOURCE_DESC, size: PictureSize) -> bool 
         && description
             .Flags
             .contains(D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)
+        && !description
+            .Flags
+            .contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
 }
 
 /// `resource`, the decoder's NV12 texture of `size` opened on `device` and
-/// checked ([`is_shared_nv12`]), as a wgpu texture and its plane views.
+/// checked ([`is_shared_nv12`]), as a wgpu texture and its plane views; a
+/// refusal is logged through `refusals`.
 fn wrap(
     device: &wgpu::Device,
     resource: ID3D12Resource,
     size: PictureSize,
+    refusals: &LogOnce,
 ) -> Result<Planes, ImportError> {
     let extent = wgpu::Extent3d {
         width: size.width,
@@ -529,7 +766,8 @@ fn wrap(
     };
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     // SAFETY: the texture was opened on this device's own `ID3D12Device`
-    // (`raw_device`) and matches the descriptor below (`is_shared_nv12`). Its
+    // (`raw_device`) and matches the descriptor below, `TEXTURE_BINDING`
+    // included: shaders may read it (`is_shared_nv12`). Its
     // contents are defined: the decoder copied a picture into the whole
     // texture before the fence point every sampling submit waits for, so
     // `cleared: true` exposes no undefined memory. `UNINITIALIZED` claims no
@@ -573,7 +811,9 @@ fn wrap(
     );
     // Errors are captured as they happen; the future is ready at once.
     if let Some(error) = pollster::block_on(scope.pop()) {
-        log::warn!("Native layer: wgpu refused a decoder's texture: {error}");
+        refusals.warn(format_args!(
+            "Native layer: wgpu refused a decoder's texture: {error}"
+        ));
         return Err(ImportError::Refused);
     }
     Ok(Planes { luma, chroma })
@@ -586,10 +826,7 @@ fn open_fence(device: &wgpu::Device, fence: &SharedFence) -> Result<Fence, Impor
         what: "fence",
         code,
     })?;
-    Ok(Fence {
-        raw: opened,
-        _device: device.clone(),
-    })
+    Ok(Fence::new(opened, device))
 }
 
 /// Makes the next submit on `queue` wait on the GPU until `fence` reaches
@@ -597,15 +834,34 @@ fn open_fence(device: &wgpu::Device, fence: &SharedFence) -> Result<Fence, Impor
 /// hal queue keeps its own reference to the fence until that submit.
 fn wait_before_next_submit(
     queue: &wgpu::Queue,
-    fence: &Fence,
+    fence: &ID3D12Fence,
     value: u64,
 ) -> Result<(), ImportError> {
     // SAFETY: the guard is used only to stage a wait for the queue's next
     // submit, a safe call of the hal queue; nothing is created, changed or
     // destroyed through it, and it is dropped before this returns.
     let hal = unsafe { queue.as_hal::<wgpu::hal::api::Dx12>() }.ok_or(ImportError::NotDx12)?;
-    hal.add_wait_fence(fence.raw.clone(), value);
+    hal.add_wait_fence(fence.clone(), value);
     Ok(())
+}
+
+/// Logs how the waits of submits for `value` on a decoder's fence ended
+/// after they stood still; a fence is forced at most once.
+fn log_unblocked(unblocked: &Unblocked, value: u64) {
+    match unblocked {
+        Unblocked::Arrived => {
+            log::info!("Native layer: a decoder's fence reached {value} late; the GPU goes on")
+        }
+        Unblocked::Forced(Ok(())) => log::warn!(
+            "Native layer: a decoder's fence did not reach {value}; it was set from the CPU so \
+             the GPU goes on (the picture may show stale pixels until the host draws it again, \
+             and this decoder's pictures are not imported any more)"
+        ),
+        Unblocked::Forced(Err(why)) => log::error!(
+            "Native layer: a decoder's fence did not reach {value}, and setting it from the CPU \
+             failed ({why}): the layer's GPU work may wait for ever"
+        ),
+    }
 }
 
 /// A handle for tests whose texture and fence handles are NT handles of a
@@ -626,6 +882,22 @@ pub(crate) fn test_handle() -> crate::renderer::picture::SurfaceHandle {
         FencePoint::new(fence, 7),
     ))
 }
+
+/// A handle of `shared`'s texture whose picture waits for `later` more than
+/// `shared`'s value of the same fence: a value the decoder has not
+/// signalled, as a decoder whose device was removed leaves it.
+#[cfg(test)]
+pub(crate) fn delayed(shared: &SharedNv12, later: u64) -> crate::renderer::picture::SurfaceHandle {
+    crate::renderer::picture::SurfaceHandle::SharedNv12(SharedNv12::new(
+        Arc::clone(&shared.texture),
+        FencePoint::new(Arc::clone(&shared.ready.fence), shared.ready.value + later),
+    ))
+}
+
+/// The time the import waits before it ends a GPU wait that stands still,
+/// and then on the CPU, for tests.
+#[cfg(test)]
+pub(crate) const UNBLOCKED_AFTER: (Duration, Duration) = (STALL_AFTER, UNBLOCK_WAIT);
 
 /// An NT handle owned by the test: the test executable opened as a file.
 #[cfg(test)]

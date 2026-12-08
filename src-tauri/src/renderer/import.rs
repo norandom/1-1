@@ -99,6 +99,17 @@ pub enum ImportError {
     #[cfg(windows)]
     #[error("wgpu refused the decoder's texture (the log has its reason)")]
     Refused,
+    /// Windows: the decoder's fence reads `u64::MAX`, the value of a fence
+    /// whose device was removed.
+    #[cfg(windows)]
+    #[error("the decoder's GPU device was removed")]
+    DecoderRemoved,
+    /// Windows: a copy of the decoder never completed, and the layer set its
+    /// fence itself so its GPU work could go on (`dx12::Fence`); the
+    /// decoder's pictures are not waited for any more.
+    #[cfg(windows)]
+    #[error("the decoder's copy of a picture never completed")]
+    FenceStalled,
 }
 
 /// A surface's planes as views on the layer's device, checked against the
@@ -237,6 +248,20 @@ impl Opened {
         self.dx12.forget_gone();
     }
 
+    /// Ends the GPU's waits for a decoder that stopped signalling (Windows,
+    /// `dx12::Opened::watch`); nothing elsewhere yet.
+    fn watch(&self) {
+        #[cfg(windows)]
+        self.dx12.watch();
+    }
+
+    /// Ends every GPU wait for a decoder before the device goes (Windows,
+    /// `dx12::Opened::unblock_all`); nothing elsewhere yet.
+    fn unblock_all(&self) {
+        #[cfg(windows)]
+        self.dx12.unblock_all();
+    }
+
     /// The Windows import's cache, for its tests.
     #[cfg(all(test, windows))]
     pub(crate) fn dx12(&self) -> &dx12::Opened {
@@ -261,12 +286,25 @@ pub(super) type Import = fn(
 /// the decoder logs too.
 const HELD_WARNING: usize = 8;
 
+/// How [`Importer::release`] polls the device without waiting:
+/// [`poll_device`]; a seam for tests, which make it panic as a lost device
+/// does.
+pub(super) type DevicePoll = fn(&wgpu::Device);
+
+/// `Device::poll` without waiting.
+fn poll_device(device: &wgpu::Device) {
+    // A poll that does not wait has no error to give: a timeout is the only
+    // one a native backend returns.
+    let _ = device.poll(wgpu::PollType::Poll);
+}
+
 /// The render thread's imports on one device (task 8.3): the import
 /// ([`Opened::import`], or a stand-in in tests), what it opened on the
 /// device, and the pictures it imported whose reading submit the GPU has not
 /// finished. Made with the layer's device and dropped with it (`Frames`).
 pub(super) struct Importer {
     import: Import,
+    poll: DevicePoll,
     opened: Opened,
     held: Held,
 }
@@ -276,9 +314,16 @@ impl Importer {
     pub fn new(import: Import) -> Self {
         Self {
             import,
+            poll: poll_device,
             opened: Opened::default(),
             held: Held::default(),
         }
+    }
+
+    /// This importer, polling by `poll`.
+    #[cfg(test)]
+    pub fn polling(self, poll: DevicePoll) -> Self {
+        Self { poll, ..self }
     }
 
     /// `surface`'s planes as views on `device` ([`Opened::import`]). The
@@ -313,12 +358,13 @@ impl Importer {
 
     /// Lets go of what the GPU is done with; the render thread calls it at
     /// the start of every pass. Forgets what was opened for decoder objects
-    /// that are gone and, while pictures are held, polls the device without
-    /// waiting, which runs the callbacks of the submits the GPU finished.
-    /// wgpu runs them only in a poll or a submit, and a layer whose sessions
-    /// stopped sending pictures submits nothing: without this the last
-    /// pictures of a session would keep their pool textures, and a pool that
-    /// runs dry hands pictures over as planes.
+    /// that are gone, ends GPU waits for a decoder that stopped signalling
+    /// (`dx12::Opened::watch`) and, while pictures are held, polls the device
+    /// without waiting, which runs the callbacks of the submits the GPU
+    /// finished. wgpu runs them only in a poll or a submit, and a layer whose
+    /// sessions stopped sending pictures submits nothing: without this the
+    /// last pictures of a session would keep their pool textures, and a pool
+    /// that runs dry hands pictures over as planes.
     ///
     /// # Errors
     ///
@@ -329,15 +375,11 @@ impl Importer {
     /// the held pictures.
     pub fn release(&self, device: &wgpu::Device) -> Result<(), String> {
         self.opened.forget_gone();
+        self.opened.watch();
         if self.held() == 0 {
             return Ok(());
         }
-        panic::catch_unwind(AssertUnwindSafe(|| {
-            // A poll that does not wait has no error to give: a timeout is
-            // the only one a native backend returns.
-            let _ = device.poll(wgpu::PollType::Poll);
-        }))
-        .map_err(|panic| {
+        panic::catch_unwind(AssertUnwindSafe(|| (self.poll)(device))).map_err(|panic| {
             let message = panic
                 .downcast_ref::<&str>()
                 .copied()
@@ -345,6 +387,14 @@ impl Importer {
                 .unwrap_or("no message");
             format!("polling the GPU for the decoder pictures it read panicked: {message}")
         })
+    }
+
+    /// Ends every GPU wait for a decoder's signal, waiting up to a second for
+    /// each first (Windows, `dx12::Opened::unblock_all`): the device goes,
+    /// and dropping its queue waits for the GPU without a bound. `Frames`
+    /// calls it when it is dropped, before its queue.
+    pub fn unblock_waits(&self) {
+        self.opened.unblock_all();
     }
 
     /// How many imported pictures wait for the GPU.

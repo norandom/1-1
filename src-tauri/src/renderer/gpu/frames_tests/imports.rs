@@ -44,7 +44,13 @@ fn write_picture(
     unit: &[u8],
     stores: &[&SharedFrame],
 ) -> std::sync::Weak<Picture> {
-    let picture = Arc::new(decoder.decode(unit).expect("a picture"));
+    write(decoder.decode(unit).expect("a picture"), stores)
+}
+
+/// `picture`, which must be a surface, over the whole frame, written to
+/// `stores`; and the picture, to watch.
+fn write(picture: Picture, stores: &[&SharedFrame]) -> std::sync::Weak<Picture> {
+    let picture = Arc::new(picture);
     assert!(matches!(*picture, Picture::Surface(_)), "a surface");
     let watched = Arc::downgrade(&picture);
     let op = PictureOp {
@@ -129,4 +135,46 @@ fn held_pictures_go_back_to_their_pool_when_the_layer_ends() {
     drop(layer);
     assert!(first.upgrade().is_none() && second.upgrade().is_none());
     assert_eq!(decoder.pool_counts().map(|(_, lent)| lent), Some(0), "back");
+}
+
+/// Task 8.3 review: the layer ends while a submit waits for a decoder's
+/// fence value that never comes (its device removed after the flush, made
+/// here by a picture that waits for a value the decoder never signals). The
+/// layer's drop ends the wait, after up to a second's wait on the CPU,
+/// before its queue goes: the end completes, and the picture goes back to
+/// its pool. Bounded: a hang ends the test as a failure (`within`).
+#[test]
+fn the_layer_ends_although_a_fence_value_never_arrives() {
+    use crate::renderer::import::dx12::{UNBLOCKED_AFTER, delayed};
+    use crate::renderer::picture::{SurfaceHandle, checked_download};
+    use crate::renderer::session_picture::testing::{FakeSurface, within};
+
+    within(std::time::Duration::from_secs(40), || {
+        let Some((mut layer, mut decoder)) = decoding_layer() else {
+            return;
+        };
+        let (store, _) = sessions(&layer);
+        let Picture::Surface(decoded) = decoder.decode(access_units(TINY)[0]).expect("a picture")
+        else {
+            panic!("a surface");
+        };
+        let Some(SurfaceHandle::SharedNv12(shared)) = decoded.handle() else {
+            panic!("a shared NV12 handle");
+        };
+        let stalled = FakeSurface::new(checked_download(decoded.as_ref()).expect("downloads"))
+            .with_handle(delayed(shared, 1000));
+        let watched = write(Picture::Surface(Box::new(stalled)), &[&store]);
+        let _ = layer.pass("a");
+        assert_eq!(store.import_failure(), None, "imported");
+        assert_eq!(layer.frames.importer.held(), 1, "waits on the GPU");
+        let started = std::time::Instant::now();
+        drop(layer);
+        let (_, wait) = UNBLOCKED_AFTER;
+        assert!(
+            started.elapsed() >= wait,
+            "the end waited for the decoder first: {:?}",
+            started.elapsed()
+        );
+        assert!(watched.upgrade().is_none(), "back to its pool");
+    });
 }

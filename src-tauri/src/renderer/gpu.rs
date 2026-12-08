@@ -1223,6 +1223,16 @@ impl Frames {
     }
 }
 
+impl Drop for Frames {
+    /// Before the fields go, the queue among them: no submit may still wait
+    /// for a decoder's fence that will not be signalled, since dropping the
+    /// queue waits for the GPU without a bound (task 8.3,
+    /// `Importer::unblock_waits`).
+    fn drop(&mut self) {
+        self.importer.unblock_waits();
+    }
+}
+
 /// The converter, made on the first picture of any session.
 fn converter<'a>(
     slot: &'a mut Option<YuvConverter>,

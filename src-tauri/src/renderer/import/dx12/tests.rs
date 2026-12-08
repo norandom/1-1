@@ -17,7 +17,7 @@ use crate::renderer::import::{Importer, Opened as LayerOpened};
 use crate::renderer::picture::{DecoderSurface, OutputPoint, Picture, checked_download};
 use crate::renderer::session_picture::FORMAT;
 use crate::renderer::session_picture::testing::{
-    FakeSurface, gpu, gpu_on, gpu_with, i420, nv12, read_back, surface_rect,
+    FakeSurface, gpu, gpu_on, gpu_with, i420, nv12, read_back, surface_rect, within,
 };
 use crate::renderer::yuv::YuvConverter;
 
@@ -447,6 +447,210 @@ fn every_imported_picture_of_the_streams_is_its_download() {
     }
 }
 
+/// Only a texture as the decoder makes it is wrapped: each field wrong on
+/// its own is refused. No GPU needed.
+#[test]
+fn only_a_shareable_nv12_texture_of_the_announced_size_is_wrapped() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_NONE,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
+
+    let size = TINY_SIZE;
+    let made = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size.width),
+        Height: size.height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+        ..Default::default()
+    };
+    assert!(is_shared_nv12(&made, size), "as the decoder makes it");
+    for (wrong, description) in [
+        (
+            "width",
+            D3D12_RESOURCE_DESC {
+                Width: made.Width + 2,
+                ..made
+            },
+        ),
+        (
+            "height",
+            D3D12_RESOURCE_DESC {
+                Height: made.Height + 2,
+                ..made
+            },
+        ),
+        (
+            "format",
+            D3D12_RESOURCE_DESC {
+                Format: DXGI_FORMAT_R8_UNORM,
+                ..made
+            },
+        ),
+        (
+            "dimension",
+            D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                ..made
+            },
+        ),
+        (
+            "array size",
+            D3D12_RESOURCE_DESC {
+                DepthOrArraySize: 2,
+                ..made
+            },
+        ),
+        (
+            "mips",
+            D3D12_RESOURCE_DESC {
+                MipLevels: 2,
+                ..made
+            },
+        ),
+        (
+            "samples",
+            D3D12_RESOURCE_DESC {
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 4,
+                    Quality: 0,
+                },
+                ..made
+            },
+        ),
+        (
+            "no simultaneous access",
+            D3D12_RESOURCE_DESC {
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..made
+            },
+        ),
+        (
+            "shaders denied",
+            D3D12_RESOURCE_DESC {
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+                    | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+                ..made
+            },
+        ),
+    ] {
+        assert!(!is_shared_nv12(&description, size), "wrong {wrong}");
+    }
+}
+
+/// Task 8.3 review: a picture whose fence value never arrives (its decoder's
+/// device removed after the flush, made here by waiting for a value the
+/// decoder never signals) does not stop the layer. The submit that samples
+/// it waits on the GPU; the passes that follow see the fence stand still,
+/// and after the stall time and a second's wait on the CPU set it from the
+/// CPU: the GPU goes on, the picture goes back to its pool, a later picture
+/// of that decoder is not imported any more (so the session moves to
+/// planes), and the device is dropped without a hang. Bounded: a hang ends
+/// the test as a failure (`within`).
+#[test]
+fn a_picture_whose_fence_value_never_arrives_does_not_hold_the_layer() {
+    within(Duration::from_secs(40), || {
+        let Some((adapter, mut decoder)) = hardware_decoder_or_skip() else {
+            return;
+        };
+        let layer = Layer::on(adapter.luid);
+        let units = access_units(TINY);
+        let first = surface(decoder.decode(units[0]).expect("a picture"));
+        let second = surface(decoder.decode(units[1]).expect("a picture"));
+        let stalled = FakeSurface::new(checked_download(first.as_ref()).expect("downloads"))
+            .with_handle(delayed(shared(first.as_ref()), 1000));
+        let stalled = Arc::new(Picture::Surface(Box::new(stalled)));
+        let Picture::Surface(stalled_surface) = &*stalled else {
+            unreachable!("made a surface just above");
+        };
+        let target = layer.target(TINY_SIZE);
+        let planes = layer
+            .importer
+            .import(&layer.device, &layer.queue, stalled_surface.as_ref())
+            .expect("imported: the fence has not stalled yet");
+        layer.converter.convert_views(
+            &layer.device,
+            &layer.queue,
+            &planes.views(stalled_surface.matrix()),
+            &[whole(TINY_SIZE)],
+            OutputPoint { x: 0, y: 0 },
+            &target,
+        );
+        layer
+            .importer
+            .hold_until_read(&layer.queue, Arc::clone(&stalled));
+        let watched = Arc::downgrade(&stalled);
+        drop((planes, stalled));
+
+        let started = Instant::now();
+        while layer.importer.held() > 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(15),
+                "the picture is still held"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+            layer
+                .importer
+                .release(&layer.device)
+                .expect("the device is there");
+        }
+        let (stall, wait) = UNBLOCKED_AFTER;
+        assert!(
+            started.elapsed() >= stall + wait,
+            "let go of after the stall time and the wait, not before: {:?}",
+            started.elapsed()
+        );
+        assert!(watched.upgrade().is_none(), "back to its pool");
+        assert_eq!(
+            layer
+                .importer
+                .import(&layer.device, &layer.queue, second.as_ref())
+                .err(),
+            Some(ImportError::FenceStalled),
+            "the decoder's pictures are not waited for any more"
+        );
+        drop(layer);
+    });
+}
+
+/// Task 8.3 review: an import is refused while the decoder's fence reads
+/// `u64::MAX`, the value D3D12 documents for a fence whose device was
+/// removed (set here from the CPU), so no submit waits for it.
+#[test]
+fn a_fence_at_its_end_value_is_not_waited_for() {
+    let Some((adapter, mut decoder)) = hardware_decoder_or_skip() else {
+        return;
+    };
+    let layer = Layer::on(adapter.luid);
+    let units = access_units(TINY);
+    let first = surface(decoder.decode(units[0]).expect("a picture"));
+    let (imported, _) = layer.imported(first.as_ref());
+    assert!(!imported.is_empty(), "the fence was fine");
+    let second = surface(decoder.decode(units[1]).expect("a picture"));
+    let fence: ID3D12Fence = open_shared(
+        &raw_device(&layer.device).expect("a DX12 device"),
+        &shared(second.as_ref()).ready.fence.handle,
+    )
+    .expect("the decoder's fence opens");
+    // SAFETY: sets a live fence from the CPU, as a removed device leaves it;
+    // every value is reached then, so nothing waits on it.
+    unsafe { fence.Signal(u64::MAX) }.expect("the fence is set");
+    assert_eq!(
+        layer
+            .importer
+            .import(&layer.device, &layer.queue, second.as_ref())
+            .err(),
+        Some(ImportError::DecoderRemoved)
+    );
+}
+
 /// Stand-ins for a decoder's objects, for the cache's rules alone.
 fn object() -> (SharedId, Arc<u32>) {
     (SharedId::next(), Arc::new(0))
@@ -459,20 +663,25 @@ fn kept_textures_past_the_bound_lose_the_one_used_longest_ago() {
     let mut kept: Kept<u32, &str> = Kept::new(Bound::LeastRecentlyUsedPast(2));
     let (a, b, c) = (object(), object(), object());
     let open = |name| move || Ok::<_, ()>(name);
-    assert_eq!(kept.get_or_open(a.0, &a.1, open("a")), Ok("a"));
-    assert_eq!(kept.get_or_open(b.0, &b.1, open("b")), Ok("b"));
+    assert_eq!(kept.get_or_open(a.0, &a.1, open("a")).copied(), Ok("a"));
+    assert_eq!(kept.get_or_open(b.0, &b.1, open("b")).copied(), Ok("b"));
     assert_eq!(
-        kept.get_or_open(a.0, &a.1, || -> Result<&str, ()> { panic!("a is kept") }),
+        kept.get_or_open(a.0, &a.1, || -> Result<&str, ()> { panic!("a is kept") })
+            .copied(),
         Ok("a")
     );
-    assert_eq!(kept.get_or_open(c.0, &c.1, open("c")), Ok("c"));
+    assert_eq!(kept.get_or_open(c.0, &c.1, open("c")).copied(), Ok("c"));
     assert_eq!(kept.len(), 2);
     assert_eq!(
-        kept.get_or_open(a.0, &a.1, || -> Result<&str, ()> { panic!("a is kept") }),
+        kept.get_or_open(a.0, &a.1, || -> Result<&str, ()> { panic!("a is kept") })
+            .copied(),
         Ok("a"),
         "b went, used longest ago"
     );
-    assert_eq!(kept.get_or_open(b.0, &b.1, open("b again")), Ok("b again"));
+    assert_eq!(
+        kept.get_or_open(b.0, &b.1, open("b again")).copied(),
+        Ok("b again")
+    );
 
     let mut kept: Kept<u32, &str> = Kept::new(Bound::LeastRecentlyUsedPast(2));
     let (d, e) = (object(), object());
@@ -481,7 +690,8 @@ fn kept_textures_past_the_bound_lose_the_one_used_longest_ago() {
     drop(d);
     kept.get_or_open(e.0, &e.1, open("e")).expect("opens");
     assert_eq!(
-        kept.get_or_open(a.0, &a.1, || -> Result<&str, ()> { panic!("a is kept") }),
+        kept.get_or_open(a.0, &a.1, || -> Result<&str, ()> { panic!("a is kept") })
+            .copied(),
         Ok("a"),
         "the gone one went, not the older one"
     );
@@ -500,7 +710,8 @@ fn kept_fences_go_only_with_their_object() {
     assert_eq!(kept.len(), 100, "all alive, all kept");
     let failed = object();
     assert_eq!(
-        kept.get_or_open(failed.0, &failed.1, || Err::<u32, _>("refused")),
+        kept.get_or_open(failed.0, &failed.1, || Err::<u32, _>("refused"))
+            .copied(),
         Err("refused")
     );
     assert_eq!(kept.len(), 100, "nothing kept for a failed open");

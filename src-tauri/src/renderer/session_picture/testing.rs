@@ -133,6 +133,37 @@ pub(crate) fn gpu_with(
     panic!("no device on the DX12 adapter with LUID {luid:?}: {refusals:?}")
 }
 
+/// Runs `scenario` on a thread of its own and waits for it at most `limit`.
+/// A scenario that does not end in time (a GPU wait that never ends, say)
+/// ends the test process at once, as a failure: a hang would stop the test
+/// run, and an ordinary exit could wait for the hung GPU work.
+///
+/// # Panics
+///
+/// As `scenario` panics.
+#[cfg(windows)]
+pub(crate) fn within(limit: std::time::Duration, scenario: impl FnOnce() + Send + 'static) {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+
+    let (done, ended) = channel();
+    let thread = std::thread::spawn(move || {
+        scenario();
+        let _ = done.send(());
+    });
+    match ended.recv_timeout(limit) {
+        Ok(()) => thread.join().expect("the scenario ended"),
+        Err(RecvTimeoutError::Disconnected) => {
+            if let Err(panic) = thread.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            eprintln!("FAILED: the scenario did not end within {limit:?}: it hangs");
+            std::process::abort();
+        }
+    }
+}
+
 /// How often [`gpu_on`] lists the adapters and asks for the device.
 #[cfg(windows)]
 const GPU_ON_ATTEMPTS: usize = 10;

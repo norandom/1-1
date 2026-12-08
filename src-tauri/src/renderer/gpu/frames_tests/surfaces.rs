@@ -336,6 +336,44 @@ fn held_surfaces_go_back_when_the_device_goes() {
     a.assert_released("the device went");
 }
 
+/// A poll that panics, as wgpu's does on a lost device.
+fn lost_device_poll(_device: &wgpu::Device) {
+    panic!("Parent device is lost");
+}
+
+/// Task 8.3 review: the device found lost while held surfaces are released
+/// (the poll panics, `Importer::release`) fails the pass with that reason,
+/// which ends the layer; the held surface goes back to its decoder when the
+/// layer is dropped.
+#[test]
+fn a_device_lost_while_held_surfaces_are_released_ends_the_layer() {
+    let Some(mut layer) = layer() else { return };
+    layer.frames.importer = Importer::new(import_by_upload).polling(lost_device_poll);
+    let mut a = SurfaceSession::new(&layer);
+    a.section(
+        output_rect(0, 0, A.0, A.1),
+        5,
+        &[(nv12(&i420(17, 13, 4)), (5, 3), surface_rect(0, 0, 17, 13))],
+    );
+    let _ = layer.pass("a");
+    assert_eq!(layer.frames.importer.held(), 1, "held after its pass");
+    let failure = layer
+        .frames
+        .pass(&layer.stores, Some("a"), &mut layer.clock)
+        .err()
+        .expect("the poll fails the pass");
+    assert!(
+        matches!(&failure, PassFailure::Release(why) if why.contains("Parent device is lost")),
+        "{failure:?}"
+    );
+    assert!(
+        failure.to_string().starts_with("the GPU device failed: "),
+        "{failure}"
+    );
+    drop(layer);
+    a.assert_released("the layer ended");
+}
+
 /// Task 7.1 review: a surface that is neither imported nor downloaded, or
 /// whose download breaks its contract (another size), is not drawn: its
 /// area keeps the pixels it had, which a read-back gives, the store reports
