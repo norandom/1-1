@@ -39,7 +39,8 @@ pub enum PictureOverride {
     /// Unset: the platform's defaults decide.
     Defaults,
     /// `cpu`: today's path, whatever the defaults say: no hardware decoder
-    /// is made and the graphics tap is not installed. The off switch.
+    /// is made and the graphics tap is not installed. The off switch, which
+    /// an unknown value of the variable gives too.
     Cpu,
     /// `convert`: step 1 without step 2.
     Convert,
@@ -48,7 +49,10 @@ pub enum PictureOverride {
 }
 
 impl PictureOverride {
-    /// Parses the variable; an unknown value is ignored with a warning.
+    /// Parses the variable. Unset or empty leaves it to the defaults. An
+    /// unknown value is [`Self::Cpu`], with a warning: the off switch must
+    /// not fail, so that a misspelling cannot turn the hardware path on
+    /// where it is a default.
     pub fn parse(value: Option<&str>) -> Self {
         match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             None | Some("") => Self::Defaults,
@@ -57,9 +61,10 @@ impl PictureOverride {
             Some("nocopy") => Self::NoCopy,
             Some(other) => {
                 log::warn!(
-                    "{PICTURE_ENV}={other} is not cpu, convert or nocopy; the defaults decide"
+                    "{PICTURE_ENV}={other} is not cpu, convert or nocopy; pictures are \
+                     converted on the CPU, as with cpu"
                 );
-                Self::Defaults
+                Self::Cpu
             }
         }
     }
@@ -1107,8 +1112,12 @@ mod tests {
         }
     }
 
+    // Unset leaves it to the defaults. An unknown value is the off switch:
+    // where no copy is a default (Windows), a misspelled `off` or `0` must
+    // not turn the hardware path on (review of the Windows default,
+    // 8 December 2026).
     #[test]
-    fn the_variable_takes_three_values_and_otherwise_leaves_it_to_the_defaults() {
+    fn the_variable_takes_three_values_and_an_unknown_one_is_the_off_switch() {
         let cases = [
             (None, PictureOverride::Defaults),
             (Some(""), PictureOverride::Defaults),
@@ -1118,8 +1127,11 @@ mod tests {
             (Some("convert"), PictureOverride::Convert),
             (Some("nocopy"), PictureOverride::NoCopy),
             (Some("NoCopy"), PictureOverride::NoCopy),
-            (Some("gpu"), PictureOverride::Defaults),
-            (Some("no-copy"), PictureOverride::Defaults),
+            (Some("off"), PictureOverride::Cpu),
+            (Some("0"), PictureOverride::Cpu),
+            (Some("software"), PictureOverride::Cpu),
+            (Some("gpu"), PictureOverride::Cpu),
+            (Some("no-copy"), PictureOverride::Cpu),
         ];
         for (value, expected) in cases {
             assert_eq!(PictureOverride::parse(value), expected, "{value:?}");

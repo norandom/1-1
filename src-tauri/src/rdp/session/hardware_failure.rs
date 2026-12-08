@@ -5,19 +5,21 @@
 // conditions name Windows' defaults, so this runs the same on every system).
 // The hardware decoder here is a stand-in that fails on its nth access unit,
 // as the system's decoder fails (a `DecoderError` from `decode`); the
-// software decoder is a stand-in too. The test is the host of every
-// connection the session makes: it opens the graphics channel, sends frames,
-// and reads what the session shows on the native layer (the render side is
-// the CPU model, which imports the stand-in's surfaces as a working import
-// does).
+// software decoder is a stand-in too, or missing (`Script::software`). The
+// session connects through the production connect function
+// (`connect_through`), so whether the hardware decoder may be used on its
+// host is read from the session manager's marks as in production; the test
+// stands in for the attempt alone. The test is the host of every connection
+// the session makes: it opens the graphics channel, sends frames, and reads
+// what the session shows on the native layer (the render side is the CPU
+// model, which imports the stand-in's surfaces as a working import does).
 
 use super::*;
 use crate::rdp::egfx::GraphicsChannel;
 use crate::rdp::h264::connection::{ReadyDecoder, graphics_in_force_with};
 use crate::rdp::h264::hardware::HostKey;
 use crate::rdp::h264::picture::{
-    FrameStore, HostDecoder, Imports, PictureConditions, PictureDecoder, PictureDefaults,
-    PictureOutput, PictureOverride,
+    HostDecoder, PictureConditions, PictureDecoder, PictureDefaults, PictureOutput, PictureOverride,
 };
 use crate::renderer::display_path::{Path, Platform, RenderAdapter};
 use crate::renderer::picture::{Picture, PicturePath};
@@ -161,11 +163,21 @@ enum Hardware {
     System(crate::renderer::display_path::AdapterLuid),
 }
 
+/// Whether the test's machine has the other decoder, the one of
+/// `rdp-terminal-graphics` (Cisco's), which a connection falls back to when
+/// the hardware decoder is not used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Software {
+    Ready,
+    NotInstalled,
+}
+
 /// What every connection of a hosted session gets.
 #[derive(Debug, Clone, Copy)]
 struct Script {
     graphics: GraphicsChoice,
     hardware: Hardware,
+    software: Software,
     marks: Marks,
     reach: Reach,
 }
@@ -212,101 +224,129 @@ impl Hosted {
         let hardware_made = Arc::new(AtomicUsize::new(0));
         let peers = Arc::new(StdMutex::new(VecDeque::new()));
         let connect: ConnectFn = {
-            let (store, made, hardware_made, peers) = (
-                Arc::clone(&store),
+            let (made, hardware_made, peers) = (
                 Arc::clone(&made),
                 Arc::clone(&hardware_made),
                 Arc::clone(&peers),
             );
-            let failed = manager.failed_hosts();
             let attempts = AtomicUsize::new(0);
-            Arc::new(move |config, _, _, _| {
-                let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                if script.reach == Reach::FirstOnly && attempt > 1 {
-                    return Box::pin(async {
-                        ConnectionOutcome::Failed("TCP connection failed: no route to host".into())
-                    });
-                }
-                let (client, server) = tokio::io::duplex(EGFX_DUPLEX_CAPACITY);
-                peers.lock().unwrap().push_back(server);
-                let host = match script.marks {
-                    Marks::Read => failed.decoder_on(&HostKey::new(&config.host, config.port)),
-                    Marks::Ignored => HostDecoder::Usable,
-                };
-                let adapter = match script.hardware {
-                    Hardware::StandIn { .. } => RenderAdapter::Unnamed,
-                    #[cfg(windows)]
-                    Hardware::System(luid) => RenderAdapter::Luid(luid),
-                };
-                // What `attempt_rdp_connection_with_share` decides, with the
-                // Windows default on whatever system the test runs.
-                let conditions = PictureConditions {
-                    display: Path::Native,
-                    requested: PictureOverride::Defaults,
-                    defaults: PictureDefaults::of(Platform::Windows),
-                    adapter,
-                    store: FrameStore::Present,
-                    imports: Imports::of(Some(&store)),
-                    host,
-                };
-                let graphics = graphics_in_force_with(
-                    script.graphics,
-                    |adapter| {
-                        hardware_made.fetch_add(1, Ordering::SeqCst);
-                        match script.hardware {
-                            Hardware::StandIn { fail_on } => {
-                                assert_eq!(adapter, RenderAdapter::Unnamed);
-                                Ok(Box::new(HardwareStandIn {
-                                    output: PictureOutput::Surfaces,
-                                    decoded: 0,
-                                    fail_on,
-                                })
-                                    as Box<dyn PictureDecoder>)
-                            }
-                            #[cfg(windows)]
-                            Hardware::System(_) => {
-                                crate::rdp::h264::hardware::platform_decoder(adapter)
-                            }
-                        }
-                    },
-                    || {
-                        Ok(ReadyDecoder {
-                            name: "Test software decoder".into(),
-                            decoder: Box::new(SoftwareStandIn::default()),
-                        })
-                    },
-                    conditions,
-                );
-                let channel = GraphicsChannel::for_connection(
-                    graphics.codecs,
-                    graphics.decoder,
-                    graphics.picture,
-                    Some(Arc::downgrade(&store)),
-                );
-                let policy = Arc::new(
-                    CodecErrorPolicy::for_codecs(graphics.codecs)
-                        .with_h264(graphics.h264.as_ref())
-                        .with_picture(channel.picture_in_effect()),
-                );
-                made.lock().unwrap().push(Made {
-                    policy: Arc::clone(&policy),
-                });
-                Box::pin(async move {
-                    let mut result = crate::rdp::baseline::synthetic_connection_result(W, H);
-                    result.suppress_output_support = true;
-                    crate::rdp::egfx::attach_to_stage_channels_with(
-                        &mut result.static_channels,
-                        DRDYNVC_CHANNEL_ID,
-                        &policy,
-                        channel,
-                    );
-                    ConnectionOutcome::RealSessionLocal {
-                        connection_result: Box::new(result),
-                        framed: Box::new(ironrdp_tokio::TokioFramed::new(client)),
-                        codec_policy: policy,
+            let adapter = match script.hardware {
+                Hardware::StandIn { .. } => RenderAdapter::Unnamed,
+                #[cfg(windows)]
+                Hardware::System(luid) => RenderAdapter::Luid(luid),
+            };
+            // The session's connect function as the manager makes it, so
+            // every connection goes through what it looks up for an attempt:
+            // the host's mark, the display path and the session's frame
+            // store. Only the part that opens the connection is the test's:
+            // the test is the host, and brings the decoders.
+            let attempt: super::AttemptFn = Arc::new(
+                move |_: &ConnectionConfig,
+                      _: Option<&str>,
+                      _: u32,
+                      _: u32,
+                      _: Vec<crate::store::share_grants::ShareGrant>,
+                      _: &crate::rdp::h264::connection::DecoderSource,
+                      display: crate::renderer::display_path::Showing,
+                      store: Option<std::sync::Weak<SharedFrame>>,
+                      hardware: HostDecoder| {
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if script.reach == Reach::FirstOnly && attempt > 1 {
+                        return Box::pin(async {
+                            ConnectionOutcome::Failed(
+                                "TCP connection failed: no route to host".into(),
+                            )
+                        });
                     }
-                })
-            })
+                    let (client, server) = tokio::io::duplex(EGFX_DUPLEX_CAPACITY);
+                    peers.lock().unwrap().push_back(server);
+                    // What the connect function was told. `Marks::Ignored` stands
+                    // for a connect function that does not read the mark, to
+                    // hold the session to its own bound (once per session).
+                    let host = match script.marks {
+                        Marks::Read => hardware,
+                        Marks::Ignored => HostDecoder::Usable,
+                    };
+                    // What `attempt_rdp_connection_with_share` decides, with the
+                    // Windows default on whatever system the test runs, whatever
+                    // `ONE_ONE_H264_PICTURE` says in the test's environment.
+                    let mut conditions =
+                        PictureConditions::for_connection(display, store.as_ref(), host);
+                    conditions.requested = PictureOverride::Defaults;
+                    conditions.defaults = PictureDefaults::of(Platform::Windows);
+                    let graphics = graphics_in_force_with(
+                        script.graphics,
+                        |adapter| {
+                            hardware_made.fetch_add(1, Ordering::SeqCst);
+                            match script.hardware {
+                                Hardware::StandIn { fail_on } => {
+                                    assert_eq!(adapter, RenderAdapter::Unnamed);
+                                    Ok(Box::new(HardwareStandIn {
+                                        output: PictureOutput::Surfaces,
+                                        decoded: 0,
+                                        fail_on,
+                                    })
+                                        as Box<dyn PictureDecoder>)
+                                }
+                                #[cfg(windows)]
+                                Hardware::System(_) => {
+                                    crate::rdp::h264::hardware::platform_decoder(adapter)
+                                }
+                            }
+                        },
+                        || match script.software {
+                            Software::Ready => Ok(ReadyDecoder {
+                                name: "Test software decoder".into(),
+                                decoder: Box::new(SoftwareStandIn::default()),
+                            }),
+                            Software::NotInstalled => {
+                                Err(crate::rdp::h264::connection::NotOffered::NotInstalled)
+                            }
+                        },
+                        conditions,
+                    );
+                    let channel = GraphicsChannel::for_connection(
+                        graphics.codecs,
+                        graphics.decoder,
+                        graphics.picture,
+                        store,
+                    );
+                    let policy = Arc::new(
+                        CodecErrorPolicy::for_codecs(graphics.codecs)
+                            .with_h264(graphics.h264.as_ref())
+                            .with_picture(channel.picture_in_effect()),
+                    );
+                    made.lock().unwrap().push(Made {
+                        policy: Arc::clone(&policy),
+                    });
+                    Box::pin(async move {
+                        let mut result = crate::rdp::baseline::synthetic_connection_result(W, H);
+                        result.suppress_output_support = true;
+                        crate::rdp::egfx::attach_to_stage_channels_with(
+                            &mut result.static_channels,
+                            DRDYNVC_CHANNEL_ID,
+                            &policy,
+                            channel,
+                        );
+                        ConnectionOutcome::RealSessionLocal {
+                            connection_result: Box::new(result),
+                            framed: Box::new(ironrdp_tokio::TokioFramed::new(client)),
+                            codec_policy: policy,
+                        }
+                    })
+                },
+            );
+            super::connect_through(
+                Arc::new(|_| Vec::new()),
+                Arc::new(|| panic!("the test brings its own decoders")),
+                Arc::new(move || crate::renderer::display_path::Showing {
+                    path: Path::Native,
+                    adapter,
+                }),
+                Some(Arc::downgrade(&store)),
+                manager.failed_hosts(),
+                attempt,
+            )
         };
         let (channel, _packets) = packet_capturing_channel(manager);
         let (events, events_rx) = RecordedEvents::new();
@@ -629,6 +669,7 @@ async fn a_failing_hardware_decoder_reconnects_once_to_the_software_decoder() {
         Script {
             graphics,
             hardware: Hardware::StandIn { fail_on: Some(3) },
+            software: Software::Ready,
             marks: Marks::Read,
             reach: Reach::Always,
         },
@@ -742,6 +783,79 @@ async fn a_failing_hardware_decoder_reconnects_once_to_the_software_decoder() {
     assert_eq!(entered(&session.statuses(), "reconnecting"), 1);
 }
 
+// Task 7.3 (review of the Windows default, 8 December 2026; requirement
+// 5.4): without Cisco's library the hardware decoder is what lets a host set
+// to H.264 be offered H.264 at all. After its failure the reconnect is told
+// so, offers no H.264 (Automatic, as for any host without a decoder), and
+// the details say why neither decoder is there: the failure that turned the
+// hardware one off is not lost with the path.
+#[tokio::test(start_paused = true)]
+async fn without_the_software_decoder_the_reconnect_still_says_why_the_hardware_one_is_off() {
+    let manager = SessionManager::new();
+    let graphics = GraphicsChoice::Avc420;
+    let mut session = Hosted::start(
+        &manager,
+        config("no-cisco", HOST, 3389, graphics),
+        Script {
+            graphics,
+            hardware: Hardware::StandIn { fail_on: Some(3) },
+            software: Software::NotInstalled,
+            marks: Marks::Read,
+            reach: Reach::Always,
+        },
+    )
+    .await;
+    let first = session.policy(1).observation();
+    assert_eq!(first.decoder.as_deref(), Some("Test hardware decoder"));
+    assert_eq!(first.picture_path, Some(PicturePath::NoCopy));
+
+    session.open(graphics).await;
+    session.frame(1, vec![avc420(&unit(1))]).await;
+    session.frame(2, vec![avc420(&unit(2))]).await;
+    session.frames_counted(1, 2).await;
+    session.frame(3, vec![avc420(&unit(3))]).await;
+    session.reconnecting().await;
+    assert_eq!(
+        manager.failed_hosts().decoder_on(&HostKey::new(HOST, 3389)),
+        HostDecoder::FailedEarlier
+    );
+    assert_eq!(
+        session.info()["lastError"],
+        format!(
+            "The hardware H.264 decoder failed (Test hardware decoder failed: {NO_PICTURE}); \
+             reconnecting without it"
+        )
+    );
+
+    // The reconnect: H.264 is not offered, and the details give both reasons.
+    session.connected(2).await;
+    assert_eq!(
+        session.hardware_made.load(Ordering::SeqCst),
+        1,
+        "not tried again"
+    );
+    let second = session.policy(2).observation();
+    assert_eq!(second.choice, Some(GraphicsChoice::Automatic));
+    assert_eq!(second.decoder, None);
+    assert_eq!(second.picture_path, None, "no path without H.264");
+    let said = format!(
+        "{}; {FAILED_EARLIER}",
+        crate::rdp::h264::connection::NOT_INSTALLED
+    );
+    assert_eq!(second.h264_not_offered.as_deref(), Some(said.as_str()));
+
+    // What the frontend is told, once the session published its details.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let details = manager
+        .get_session_info(&session.id)
+        .await
+        .expect("the session")
+        .graphics;
+    assert_eq!(details.h264_not_offered.as_deref(), Some(said.as_str()));
+    assert_eq!(details.choice, Some(GraphicsChoice::Automatic));
+    assert_eq!(session.info()["lastError"], serde_json::Value::Null);
+}
+
 // Task 7.3: with automatic reconnects on, a session that reconnected after a
 // lost connection, and whose hardware decoder fails afterwards, reconnects
 // once more, by itself, to the software decoder.
@@ -755,6 +869,7 @@ async fn after_a_lost_connection_a_failing_hardware_decoder_still_reconnects_onc
         Script {
             graphics,
             hardware: Hardware::StandIn { fail_on: Some(2) },
+            software: Software::Ready,
             marks: Marks::Read,
             reach: Reach::Always,
         },
@@ -797,6 +912,7 @@ async fn a_session_reconnects_for_a_failed_hardware_decoder_only_once() {
         Script {
             graphics,
             hardware: Hardware::StandIn { fail_on: Some(2) },
+            software: Software::Ready,
             marks: Marks::Ignored,
             reach: Reach::Always,
         },
@@ -853,6 +969,7 @@ async fn the_first_access_unit_and_an_auxiliary_view_fail_alike() {
                 hardware: Hardware::StandIn {
                     fail_on: Some(fail_on),
                 },
+                software: Software::Ready,
                 marks: Marks::Read,
                 reach: Reach::Always,
             },
@@ -894,6 +1011,7 @@ async fn one_sessions_failure_turns_the_hardware_decoder_off_for_new_connections
     let script = |fail_on| Script {
         graphics,
         hardware: Hardware::StandIn { fail_on },
+        software: Software::Ready,
         marks: Marks::Read,
         reach: Reach::Always,
     };
@@ -982,6 +1100,7 @@ async fn a_reconnect_that_cannot_reach_the_host_ends_as_reconnects_do() {
         Script {
             graphics,
             hardware: Hardware::StandIn { fail_on: Some(1) },
+            software: Software::Ready,
             marks: Marks::Read,
             reach: Reach::FirstOnly,
         },
@@ -1029,6 +1148,7 @@ async fn the_systems_decoder_failing_on_an_access_unit_reconnects_once() {
         Script {
             graphics,
             hardware: Hardware::System(adapter.luid),
+            software: Software::Ready,
             marks: Marks::Read,
             reach: Reach::Always,
         },

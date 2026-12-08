@@ -251,20 +251,94 @@ pub(crate) fn real_connect_with_shares(
     store: Option<std::sync::Weak<SharedFrame>>,
     failed: Arc<FailedHosts>,
 ) -> ConnectFn {
+    connect_through(
+        shares,
+        h264,
+        display,
+        store,
+        failed,
+        Arc::new(attempt_connection),
+    )
+}
+
+/// Opens the connection from what the session's connect function looked up
+/// for one attempt ([`connect_through`]): the host as configured, the
+/// password, the size asked of it, its shared folders, where a decoder for
+/// H.264 is found, the display path, the session's frame store, and whether
+/// the host's hardware decoder may be used. The production one is
+/// [`attempt_connection`]; a test passes a stand-in that only records, so
+/// that the lookups themselves can be checked.
+pub(crate) type AttemptFn = Arc<
+    dyn for<'a> Fn(
+            &'a ConnectionConfig,
+            Option<&'a str>,
+            u32,
+            u32,
+            Vec<crate::store::share_grants::ShareGrant>,
+            &'a crate::rdp::h264::connection::DecoderSource,
+            crate::renderer::display_path::Showing,
+            Option<std::sync::Weak<SharedFrame>>,
+            crate::rdp::h264::picture::HostDecoder,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = ConnectionOutcome> + Send + 'a>,
+        > + Send
+        + Sync,
+>;
+
+/// The production [`AttemptFn`].
+#[allow(clippy::too_many_arguments)]
+fn attempt_connection<'a>(
+    config: &'a ConnectionConfig,
+    password: Option<&'a str>,
+    width: u32,
+    height: u32,
+    share: Vec<crate::store::share_grants::ShareGrant>,
+    h264: &'a crate::rdp::h264::connection::DecoderSource,
+    display: crate::renderer::display_path::Showing,
+    store: Option<std::sync::Weak<SharedFrame>>,
+    hardware: crate::rdp::h264::picture::HostDecoder,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ConnectionOutcome> + Send + 'a>> {
+    Box::pin(crate::rdp::client::attempt_rdp_connection_with_share(
+        config,
+        password,
+        width,
+        height,
+        share,
+        h264.as_ref(),
+        display,
+        store,
+        hardware,
+    ))
+}
+
+/// [`real_connect_with_shares`] with `attempt` opening the connection. Each
+/// attempt reads the grant, the display path and the frame store again, and
+/// asks `failed` whether this host's hardware decoder may be used: by the
+/// host's name as entered and the port, as the config has them. The answer
+/// is `attempt`'s last argument.
+pub(crate) fn connect_through(
+    shares: ShareSource,
+    h264: crate::rdp::h264::connection::DecoderSource,
+    display: DisplaySource,
+    store: Option<std::sync::Weak<SharedFrame>>,
+    failed: Arc<FailedHosts>,
+    attempt: AttemptFn,
+) -> ConnectFn {
     Arc::new(move |config, password, width, height| {
         let share = shares(&config.id);
         let h264 = Arc::clone(&h264);
         let display = display();
         let store = store.clone();
         let hardware = failed.decoder_on(&HostKey::new(&config.host, config.port));
+        let attempt = Arc::clone(&attempt);
         Box::pin(async move {
-            crate::rdp::client::attempt_rdp_connection_with_share(
+            attempt(
                 &config,
                 password.as_deref(),
                 width,
                 height,
                 share,
-                &*h264,
+                &h264,
                 display,
                 store,
                 hardware,
@@ -368,6 +442,94 @@ mod share_source_tests {
             displays.load(std::sync::atomic::Ordering::SeqCst),
             2,
             "the display path is read on every attempt"
+        );
+    }
+
+    // Task 7.3 (review of the Windows default, 8 December 2026): every
+    // attempt of the session's connect function asks the manager's marks
+    // whether this host's hardware decoder may be used, by the host and the
+    // port of the attempt's config, and hands the answer to the connection.
+    // The sessions of `hardware_failure` connect through this function too.
+    #[tokio::test]
+    async fn every_attempt_asks_whether_the_hardware_decoder_may_be_used() {
+        use crate::rdp::h264::hardware::{FailedHosts, HostKey, Marked};
+        use crate::rdp::h264::picture::HostDecoder;
+        let failed = Arc::new(FailedHosts::default());
+        assert_eq!(
+            failed.mark(HostKey::new("Desk.Example", 3389)),
+            Marked::Now,
+            "the hardware decoder failed on this host in an earlier session"
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let connect = connect_through(
+            Arc::new(|_| Vec::new()),
+            Arc::new(|| panic!("the stand-in does not look for a decoder")),
+            Arc::new(|| crate::renderer::display_path::Showing {
+                path: crate::renderer::display_path::Path::Canvas,
+                adapter: crate::renderer::display_path::RenderAdapter::NotYet,
+            }),
+            None,
+            Arc::clone(&failed),
+            Arc::new(
+                move |config: &ConnectionConfig,
+                      _: Option<&str>,
+                      _: u32,
+                      _: u32,
+                      _: Vec<crate::store::share_grants::ShareGrant>,
+                      _: &crate::rdp::h264::connection::DecoderSource,
+                      _: crate::renderer::display_path::Showing,
+                      _: Option<std::sync::Weak<SharedFrame>>,
+                      hardware: HostDecoder| {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push((HostKey::new(&config.host, config.port), hardware));
+                    Box::pin(async {
+                        ConnectionOutcome::Failed("the stand-in does not connect".into())
+                    })
+                },
+            ),
+        );
+        let attempt = |host: &str, port: u16| {
+            let (host, connect) = (host.to_owned(), Arc::clone(&connect));
+            async move {
+                let config: ConnectionConfig = serde_json::from_value(serde_json::json!({
+                    "id": "host-9", "name": "Host", "host": host, "port": port,
+                    "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"
+                }))
+                .unwrap();
+                assert!(matches!(
+                    connect(config, None, 800, 600).await,
+                    ConnectionOutcome::Failed(_)
+                ));
+            }
+        };
+        // The marked host; its name matches whatever case it was entered in.
+        attempt("Desk.Example", 3389).await;
+        // The same name on another port is another host.
+        attempt("Desk.Example", 3390).await;
+        attempt("Other.Example", 3389).await;
+        // Marked while the app runs: the next attempt is told.
+        assert_eq!(
+            failed.mark(HostKey::new("Other.Example", 3389)),
+            Marked::Now
+        );
+        attempt("Other.Example", 3389).await;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (
+                    HostKey::new("Desk.Example", 3389),
+                    HostDecoder::FailedEarlier
+                ),
+                (HostKey::new("Desk.Example", 3390), HostDecoder::Usable),
+                (HostKey::new("Other.Example", 3389), HostDecoder::Usable),
+                (
+                    HostKey::new("Other.Example", 3389),
+                    HostDecoder::FailedEarlier
+                ),
+            ]
         );
     }
 

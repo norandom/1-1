@@ -54,10 +54,13 @@ fn opened(
 }
 
 /// [`opened`] for a host set to AVC444, AVC444 confirmed.
-fn opened_avc444(render: Render, kind: DecoderKind) -> Option<(ThreeWay, ServerStream)> {
+fn opened_avc444(
+    render: Render,
+    imports: SurfaceImports,
+    kind: DecoderKind,
+) -> Option<(ThreeWay, ServerStream)> {
     let mut three =
-        ThreeWay::avc444_with_surfaces(Fake::planes(W, H), render, SurfaceImports::Working)?
-            .of_kind(kind);
+        ThreeWay::avc444_with_surfaces(Fake::planes(W, H), render, imports)?.of_kind(kind);
     let mut server = ServerStream::new();
     three.start();
     three.send(&server.uncompressed(&[confirm(&with_avc444())]));
@@ -254,7 +257,8 @@ fn another_decoders_failure_is_only_dropped() {
 #[test]
 fn an_avc444_update_whose_auxiliary_view_fails_is_kept() {
     on_every_render_side(|render| {
-        let Some((mut three, mut server)) = opened_avc444(render, ASKED) else {
+        let Some((mut three, mut server)) = opened_avc444(render, SurfaceImports::Working, ASKED)
+        else {
             return;
         };
         let all = [rect(0, 0, W, H)];
@@ -365,5 +369,109 @@ fn where_only_no_copy_is_a_default_a_failed_import_leaves_the_gpu() {
         assert_eq!((no_copy, gpu), (2, 0), "never conversion on the GPU");
         assert_eq!(three.take_hardware_failure(), None, "no decoder failed");
         assert!(three.unpaid().is_empty(), "nothing lost");
+    });
+}
+
+// The same for AVC444, which the review of the Windows default found
+// untested (8 December 2026): the GPU holds the surface's 4:4:4 picture.
+// The tap leaves the GPU on the next message and hands that picture back to
+// the CPU as it leaves; both views of every later update come as planes and
+// are converted on the CPU into it. The session shows upstream alone's image
+// after every frame, also after frames that show the surface again; nothing
+// is lost and no decoder failed.
+#[test]
+fn where_only_no_copy_is_a_default_an_avc444_surface_leaves_the_gpu_with_its_picture() {
+    on_every_render_side(|render| {
+        let Some((mut three, mut server)) =
+            opened_avc444(render, SurfaceImports::AsThePlatform, BY_DEFAULT)
+        else {
+            return;
+        };
+        let all = [rect(0, 0, W, H)];
+        let part = [rect(4, 4, 60, 60)];
+        let step = send_frame(
+            &mut three,
+            &mut server,
+            1,
+            vec![avc444(
+                Codec1Type::Avc444,
+                both(&all, &unit(1), &all, &unit(2)),
+            )],
+        );
+        assert_eq!(on_cpu(&step.gpu), 0, "both views went to the GPU");
+        assert_eq!(three.handed_over(), [Surfaces, Surfaces]);
+        assert_eq!(
+            three.avc444_held(1),
+            (true, false),
+            "the GPU holds the 4:4:4 picture"
+        );
+        // The layer could not import the views: each is drawn from its
+        // download. At the frame's end the tap reads the failure.
+        let step = send_frame(
+            &mut three,
+            &mut server,
+            2,
+            vec![avc444(
+                Codec1Type::Avc444v2,
+                both(&part, &unit(3), &part, &unit(4)),
+            )],
+        );
+        assert_eq!(on_cpu(&step.gpu), 0);
+        assert_eq!(
+            three.store().expect("the store").import_failure(),
+            Some(ImportError::NoHandle)
+        );
+        assert_eq!(three.handed_over(), [Surfaces; 4]);
+        // The next message makes the tap leave the GPU, and that hands the
+        // picture back to the CPU there and then: a frame that shows the
+        // surface again gives the session the surface's own pixels.
+        three.assert_surfaces_equal(&server.uncompressed(&framed(3, vec![map_surface_pdu()])));
+        assert_eq!(
+            three.avc444_held(1),
+            (false, true),
+            "the picture went back to the CPU as the tap left"
+        );
+        // From then on both views of every update are decoded to planes and
+        // converted on the CPU, into the picture that came back.
+        for frame_id in 4..=5u32 {
+            let n = u8::try_from(2 * frame_id - 5).expect("a few frames");
+            let step = send_frame(
+                &mut three,
+                &mut server,
+                frame_id,
+                vec![avc444(
+                    Codec1Type::Avc444,
+                    both(&part, &unit(n), &part, &unit(n + 1)),
+                )],
+            );
+            assert_eq!(on_cpu(&step.gpu), 1, "frame {frame_id} on the CPU");
+        }
+        let mut handed_over = vec![Surfaces; 4];
+        handed_over.extend([Planes; 4]);
+        assert_eq!(three.handed_over(), handed_over);
+        let observation = three.policy().observation();
+        assert_eq!(observation.picture_path, Some(PicturePath::CpuConversion));
+        assert_eq!(
+            observation.picture_path_reason.as_deref(),
+            Some(
+                "left the GPU: the layer could not import the decoder's pictures (the \
+                 decoder's picture has no handle the layer can open)"
+            )
+        );
+        // Frames the tap converted on the CPU are counted by the session's
+        // own handler, which this harness does not have: above they show as
+        // the bitmap updates upstream reported.
+        let [no_copy, gpu, _] = frames(&three);
+        assert_eq!((no_copy, gpu), (2, 0), "never conversion on the GPU");
+        assert_eq!(
+            three.avc444_held(1),
+            (false, true),
+            "the CPU holds the picture it was handed back"
+        );
+        assert_eq!(three.take_hardware_failure(), None, "no decoder failed");
+        assert!(three.unpaid().is_empty(), "nothing lost");
+        // A frame that shows the surface again: its pixels are those of
+        // upstream alone.
+        three.assert_surfaces_equal(&server.uncompressed(&framed(9, vec![map_surface_pdu()])));
     });
 }

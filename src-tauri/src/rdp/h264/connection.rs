@@ -44,6 +44,13 @@ pub enum NotOffered {
     Mismatch,
     /// The verified library did not load or the decoder did not start.
     LoadFailed(String),
+    /// Neither decoder is there (task 7.3): the hardware one for `hardware`,
+    /// the other one for `software`. Said as one reason, the hardware one
+    /// last, so a failure that led here is not lost (requirement 5.4).
+    Neither {
+        software: Box<Self>,
+        hardware: HardwareAbsent,
+    },
 }
 
 /// Without a decoder: on Linux, GStreamer's VA plugin is the other way to
@@ -64,6 +71,18 @@ impl fmt::Display for NotOffered {
                  download it again in Settings",
             ),
             Self::LoadFailed(reason) => write!(f, "decoder failed to load: {reason}"),
+            Self::Neither { software, hardware } => write!(f, "{software}; {hardware}"),
+        }
+    }
+}
+
+impl NotOffered {
+    /// This reason with the hardware decoder's added: neither decoder is
+    /// there (task 7.3).
+    pub fn without_hardware(self, hardware: HardwareAbsent) -> Self {
+        Self::Neither {
+            software: Box::new(self),
+            hardware,
         }
     }
 }
@@ -127,7 +146,8 @@ pub struct GraphicsInForce {
 /// [`PictureConditions::hardware_search`]); when it cannot be made, or the
 /// search does not try it there, the search is the one before step 2, and so
 /// is its result, except that the picture path's reason says why there is
-/// no hardware decoder (task 7.3).
+/// no hardware decoder (task 7.3), and that the details of a connection with
+/// no decoder at all say why neither is there.
 pub fn graphics_in_force(
     host: GraphicsChoice,
     find_decoder: impl FnOnce() -> Result<ReadyDecoder, NotOffered>,
@@ -163,6 +183,12 @@ pub fn graphics_in_force_with(
             let mut in_force = software_in_force(host, find_decoder, conditions);
             if let Some(why) = absent {
                 in_force.picture = in_force.picture.map(|choice| choice.without_hardware(why));
+                in_force.h264 = in_force.h264.map(|details| match details {
+                    H264Details::NotOffered(reason) => {
+                        H264Details::NotOffered(reason.without_hardware(why))
+                    }
+                    details => details,
+                });
             }
             in_force
         }
@@ -433,6 +459,18 @@ pub(crate) mod tests {
         }
     }
 
+    /// The details without a reason the native layer adds for a hardware
+    /// decoder that is not there (task 7.3): what is the same on either
+    /// display path.
+    fn advertised_alike(details: Option<H264Details>) -> Option<H264Details> {
+        details.map(|details| match details {
+            H264Details::NotOffered(NotOffered::Neither { software, .. }) => {
+                H264Details::NotOffered(*software)
+            }
+            details => details,
+        })
+    }
+
     // rdp-h264-zero-copy requirement 4.4: whatever `ONE_ONE_H264_PICTURE`
     // says, and on either display path, a connection advertises the same
     // capabilities and hands over the same decoder.
@@ -474,7 +512,16 @@ pub(crate) mod tests {
                             baseline.decoder.is_some(),
                             "{case}"
                         );
-                        assert_eq!(in_force.h264, baseline.h264, "{case}");
+                        // The details name the same decoder, or give the same
+                        // reason for having none. Where no copy would have
+                        // been the path they add why there is no hardware
+                        // decoder (task 7.3), which is the picture path's
+                        // business, not the advertised one.
+                        assert_eq!(
+                            advertised_alike(in_force.h264.clone()),
+                            advertised_alike(baseline.h264.clone()),
+                            "{case}"
+                        );
                     }
                 }
             }
@@ -770,11 +817,26 @@ pub(crate) mod tests {
     }
 
     /// `before`, the search before step 2, with the reason a connection
-    /// whose hardware decoder is absent for `why` gives (task 7.3).
+    /// whose hardware decoder is absent for `why` gives (task 7.3): the
+    /// picture path's reason and, with no decoder at all, the details.
     fn as_before(before: &GraphicsInForce, why: Option<HardwareAbsent>) -> Summary {
         let (codecs, decoder, h264, picture) = summary(before);
         let picture = picture.map(|choice| why.map_or(choice, |why| choice.without_hardware(why)));
-        (codecs, decoder, h264, picture)
+        (codecs, decoder, with_hardware(h264, why), picture)
+    }
+
+    /// The details of a connection whose hardware decoder is absent for
+    /// `why`: with no decoder at all, they say why neither is there.
+    fn with_hardware(
+        details: Option<H264Details>,
+        why: Option<HardwareAbsent>,
+    ) -> Option<H264Details> {
+        details.map(|details| match (details, why) {
+            (H264Details::NotOffered(reason), Some(why)) => {
+                H264Details::NotOffered(reason.without_hardware(why))
+            }
+            (details, _) => details,
+        })
     }
 
     /// Why a connection under `conditions` with `codec` has no hardware
@@ -799,9 +861,10 @@ pub(crate) mod tests {
     // search gives what the search before step 2 gives, for every host,
     // library and condition: the same codecs, decoder, details and picture
     // path. Task 7.3: where no copy would have been the path, the reason
-    // says why there is no hardware decoder. The hook is asked exactly where
-    // the conditions make no copy the path. Windows with a named adapter:
-    // the next test.
+    // says why there is no hardware decoder, and with no other decoder
+    // either the details say why neither is there. The hook is asked exactly
+    // where the conditions make no copy the path. Windows with a named
+    // adapter: the next test.
     #[test]
     fn a_hardware_decoder_that_cannot_be_made_leaves_the_search_as_before() {
         let mut tried = 0;
@@ -859,6 +922,95 @@ pub(crate) mod tests {
         assert_eq!(
             NotAvailable::NotBuilt.to_string(),
             "no hardware decoder is built for this platform yet"
+        );
+    }
+
+    // Task 7.3 (review of the Windows default, 8 December 2026; requirement
+    // 5.4): where the hardware decoder is not used and the other one is
+    // missing too, H.264 is not offered, and the details say why neither is
+    // there, the hardware decoder's reason last. So the failure that turned
+    // the hardware decoder off for the host is not lost after the reconnect
+    // that follows it. With the other decoder there, the details are as
+    // before: it names the decoder, and the picture path's reason says why
+    // there is no hardware decoder.
+    #[test]
+    fn without_either_decoder_the_details_say_why_both_are_missing() {
+        let neither = |software: NotOffered, hardware: HardwareAbsent| {
+            Some(H264Details::NotOffered(NotOffered::Neither {
+                software: Box::new(software),
+                hardware,
+            }))
+        };
+        let cases = [
+            // The host's hardware decoder failed earlier in this run of the app.
+            (
+                HostDecoder::FailedEarlier,
+                None,
+                HardwareAbsent::NotTried(Skipped::FailedOnHost),
+            ),
+            // It could not be made.
+            (
+                HostDecoder::Usable,
+                Some(NotAvailable::NotBuilt),
+                HardwareAbsent::NotMade(NotAvailable::NotBuilt),
+            ),
+        ];
+        for host in [GraphicsChoice::Avc420, GraphicsChoice::Avc444] {
+            for (host_decoder, not_made, absent) in cases {
+                let mut conditions = asking_for_no_copy();
+                conditions.host = host_decoder;
+                let in_force = graphics_in_force_with(
+                    host,
+                    |adapter| match not_made {
+                        Some(why) => Err(why),
+                        None => panic!("not tried on a host where it failed: {adapter:?}"),
+                    },
+                    || Err(NotOffered::NotInstalled),
+                    conditions,
+                );
+                assert_eq!(in_force.codecs, CodecPolicy::new(GraphicsChoice::Automatic));
+                assert!(in_force.decoder.is_none(), "{host:?}");
+                assert!(in_force.picture.is_none(), "{host:?}");
+                assert_eq!(
+                    in_force.h264,
+                    neither(NotOffered::NotInstalled, absent),
+                    "{host:?}"
+                );
+
+                // The other decoder there: as before.
+                let loaded = RefCell::new(Vec::new());
+                let mut conditions = asking_for_no_copy();
+                conditions.host = host_decoder;
+                let in_force = graphics_in_force_with(
+                    host,
+                    |adapter| match not_made {
+                        Some(why) => Err(why),
+                        None => panic!("not tried on a host where it failed: {adapter:?}"),
+                    },
+                    cisco(Library::Loads, &loaded),
+                    conditions,
+                );
+                assert_eq!(in_force.codecs, CodecPolicy::new(host));
+                assert_eq!(
+                    in_force.h264,
+                    Some(H264Details::Decoder("Cisco OpenH264 2.7.0".to_owned())),
+                    "{host:?}"
+                );
+                assert_eq!(
+                    in_force.picture.map(|choice| choice.reason),
+                    Some(PictureReason::NoHardwareDecoder(absent)),
+                    "{host:?}"
+                );
+            }
+        }
+        // One sentence, the software decoder's reason first.
+        assert_eq!(
+            NotOffered::Neither {
+                software: Box::new(NotOffered::NotInstalled),
+                hardware: HardwareAbsent::NotTried(Skipped::FailedOnHost),
+            }
+            .to_string(),
+            format!("{NOT_INSTALLED}; {}", Skipped::FailedOnHost),
         );
     }
 
@@ -1226,7 +1378,11 @@ pub(crate) mod tests {
                     let (today_codecs, today_decoder, today_h264, today_picture) = summary(&today);
                     assert_eq!(
                         (codecs, decoder, h264),
-                        (today_codecs, today_decoder, today_h264),
+                        (
+                            today_codecs,
+                            today_decoder,
+                            with_hardware(today_h264, Some(why))
+                        ),
                         "{case}"
                     );
                     assert_eq!(
