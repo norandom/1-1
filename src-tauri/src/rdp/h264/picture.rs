@@ -397,23 +397,21 @@ impl PictureConditions {
     /// path for a decoder of surfaces, and only there: the canvas,
     /// `ONE_ONE_H264_PICTURE`, the platform's defaults and an import that
     /// failed in the session's store decide that, as for every path
-    /// ([`choose_picture_path`]). Even then it does not for AVC444, which the
-    /// GPU does not take yet (task 4.2), without a frame store to send
-    /// surfaces to, or before the layer has made its device on an adapter.
+    /// ([`choose_picture_path`]). Even then it does not without a frame
+    /// store to send surfaces to, or before the layer has made its device on
+    /// an adapter. AVC420 and AVC444 alike (task 4.2): the one decoder
+    /// decodes both views of an AVC444 update, as upstream's does.
     pub fn hardware_search(self, codec: H264Codec) -> HardwareSearch {
         let chosen = choose_picture_path(&self.facts(codec, PictureOutput::Surfaces));
         if chosen.path != PicturePath::NoCopy {
             return HardwareSearch::Skip(Skipped::NotChosen);
         }
-        match (codec, self.store, self.adapter) {
-            (H264Codec::Avc444, _, _) => HardwareSearch::Skip(Skipped::Avc444),
-            (H264Codec::Avc420, FrameStore::Absent, _) => {
-                HardwareSearch::Skip(Skipped::NoFrameStore)
-            }
-            (H264Codec::Avc420, FrameStore::Present, RenderAdapter::NotYet) => {
+        match (self.store, self.adapter) {
+            (FrameStore::Absent, _) => HardwareSearch::Skip(Skipped::NoFrameStore),
+            (FrameStore::Present, RenderAdapter::NotYet) => {
                 HardwareSearch::Skip(Skipped::NoAdapter)
             }
-            (H264Codec::Avc420, FrameStore::Present, adapter) => HardwareSearch::Try(adapter),
+            (FrameStore::Present, adapter) => HardwareSearch::Try(adapter),
         }
     }
 }
@@ -436,8 +434,6 @@ pub enum Skipped {
     /// `ONE_ONE_H264_PICTURE` or the defaults ask for another, or an import
     /// failed in the session's frame store.
     NotChosen,
-    /// AVC444 is in force, which the GPU does not take yet (task 4.2).
-    Avc444,
     /// The session has no frame store on the native layer.
     NoFrameStore,
     /// The native layer has not made its device yet, so no adapter is known.
@@ -448,7 +444,6 @@ impl fmt::Display for Skipped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NotChosen => "no copy is not the path for this connection",
-            Self::Avc444 => "AVC444 is not converted on the GPU yet",
             Self::NoFrameStore => "the session has no frame store on the native layer",
             Self::NoAdapter => "the native layer has no GPU device yet",
         })
@@ -472,9 +467,6 @@ pub enum PictureReason {
     /// (requirement 3.5): the pictures are planes, converted on the GPU
     /// (task 7.2). Kept by the session's frame store for the session's life.
     ImportFailed(ImportError),
-    /// The pictures of this codec are not converted on the GPU yet (AVC444
-    /// until task 4.2): the tap converts them on the CPU.
-    NotBuiltFor(H264Codec),
     /// The decoder returns RGBA, from which no path but today's can start.
     RgbaOnly,
     /// The session has no frame store on the native layer to send pictures
@@ -497,7 +489,6 @@ impl fmt::Display for PictureReason {
                     "the layer could not import the decoder's pictures ({error})"
                 )
             }
-            Self::NotBuiltFor(codec) => write!(f, "{codec} is not converted on the GPU yet"),
             Self::RgbaOnly => f.write_str("the decoder returns RGBA only"),
             Self::NoFrameStore => f.write_str("the session has no frame store on the native layer"),
             Self::LeftGpu(exit) => write!(f, "left the GPU: {exit}"),
@@ -564,6 +555,9 @@ pub enum GpuExit {
     FrameStoreGone,
     /// The session moves to the canvas: it leaves the GPU first (task 3.8).
     Canvas,
+    /// The AVC444 surfaces' 4:4:4 pictures would take more GPU memory than
+    /// their budget (task 4.2, `tap::gpu::MAX_AVC444_BYTES`).
+    Avc444Budget,
 }
 
 impl fmt::Display for GpuExit {
@@ -574,6 +568,9 @@ impl fmt::Display for GpuExit {
             Self::PicturesRefused => f.write_str("the frame store refused pictures"),
             Self::FrameStoreGone => f.write_str("the session's frame store is gone"),
             Self::Canvas => f.write_str("the canvas shows the session"),
+            Self::Avc444Budget => {
+                f.write_str("the AVC444 surfaces' pictures exceed their GPU memory budget")
+            }
         }
     }
 }
@@ -591,43 +588,25 @@ impl PictureChoice {
     /// session's details (requirement 6.1); the graphics channel is set up
     /// for the path chosen (`egfx::GraphicsProcessor::for_picture`).
     ///
-    /// Conversion on the GPU is built for AVC420 (task 3.7), and no copy for
-    /// AVC420 from a decoder of surfaces (task 7.2): the tap sends the
-    /// pictures to the session's frame store, so both need one. AVC444
-    /// pictures are converted on the CPU until task 4.2. No copy chosen for
-    /// a decoder of planes falls to conversion on the GPU, the next path of
-    /// requirement 4.1. A connection that leaves the GPU later reports
-    /// [`Self::left_gpu`], one whose surfaces did not import
-    /// [`Self::import_failed`].
-    pub fn in_effect(self, codec: H264Codec, store: FrameStore, output: PictureOutput) -> Self {
-        let cpu = |reason| Self {
-            path: PicturePath::CpuConversion,
-            reason,
-        };
-        match (self.path, codec, store, output) {
-            (PicturePath::CpuConversion, _, _, _) => self,
-            (PicturePath::GpuConversion | PicturePath::NoCopy, H264Codec::Avc444, _, _) => {
-                cpu(PictureReason::NotBuiltFor(H264Codec::Avc444))
-            }
-            (
-                PicturePath::GpuConversion | PicturePath::NoCopy,
-                H264Codec::Avc420,
-                FrameStore::Absent,
-                _,
-            ) => cpu(PictureReason::NoFrameStore),
-            (PicturePath::GpuConversion, H264Codec::Avc420, FrameStore::Present, _)
-            | (
-                PicturePath::NoCopy,
-                H264Codec::Avc420,
-                FrameStore::Present,
-                PictureOutput::Surfaces,
-            ) => self,
-            (
-                PicturePath::NoCopy,
-                H264Codec::Avc420,
-                FrameStore::Present,
-                PictureOutput::Planes,
-            ) => Self {
+    /// Conversion on the GPU is built for AVC420 (task 3.7) and AVC444 (task
+    /// 4.2), and no copy for both from a decoder of surfaces (task 7.2): the
+    /// tap sends the pictures to the session's frame store, so both need
+    /// one. No copy chosen for a decoder of planes falls to conversion on
+    /// the GPU, the next path of requirement 4.1. A connection that leaves
+    /// the GPU later reports [`Self::left_gpu`], one whose surfaces did not
+    /// import [`Self::import_failed`]. The codec does not change the path:
+    /// its defaults were applied when the path was chosen
+    /// ([`choose_picture_path`]).
+    pub fn in_effect(self, store: FrameStore, output: PictureOutput) -> Self {
+        match (self.path, store, output) {
+            (PicturePath::CpuConversion, _, _) => self,
+            (PicturePath::GpuConversion | PicturePath::NoCopy, FrameStore::Absent, _) => Self {
+                path: PicturePath::CpuConversion,
+                reason: PictureReason::NoFrameStore,
+            },
+            (PicturePath::GpuConversion, FrameStore::Present, _)
+            | (PicturePath::NoCopy, FrameStore::Present, PictureOutput::Surfaces) => self,
+            (PicturePath::NoCopy, FrameStore::Present, PictureOutput::Planes) => Self {
                 path: PicturePath::GpuConversion,
                 reason: PictureReason::NoDecoderSurfaces,
             },
@@ -1036,14 +1015,14 @@ mod tests {
         }
     }
 
-    // Requirement 6.1 (tasks 3.7 and 7.2): conversion on the GPU is in
-    // effect for AVC420 on a session with a frame store, and no copy where
-    // the decoder hands over surfaces; AVC444 is converted on the CPU until
-    // task 4.2, a session without a store converts on the CPU, no copy from
-    // a decoder of planes falls to conversion on the GPU, and today's path
-    // stays as chosen. Each says why.
+    // Requirement 6.1 (tasks 3.7, 4.2 and 7.2): conversion on the GPU is in
+    // effect on a session with a frame store, and no copy where the decoder
+    // hands over surfaces, for AVC420 and AVC444 alike; a session without a
+    // store converts on the CPU, no copy from a decoder of planes falls to
+    // conversion on the GPU, and today's path stays as chosen. Each says
+    // why.
     #[test]
-    fn in_effect_avc420_with_a_frame_store_is_converted_on_the_gpu() {
+    fn in_effect_with_a_frame_store_is_converted_on_the_gpu() {
         use FrameStore::{Absent, Present};
         use PictureOutput::{Planes, Surfaces};
         let reasons = [
@@ -1051,46 +1030,32 @@ mod tests {
             PictureReason::Requested,
             PictureReason::NoDecoderSurfaces,
             PictureReason::PlatformDefault(H264Codec::Avc420),
+            PictureReason::PlatformDefault(H264Codec::Avc444),
         ];
         for reason in reasons {
             let cpu = choice(PicturePath::CpuConversion, reason);
             let gpu = choice(PicturePath::GpuConversion, reason);
             let no_copy = choice(PicturePath::NoCopy, reason);
-            for codec in [H264Codec::Avc420, H264Codec::Avc444] {
-                for store in [Present, Absent] {
-                    for output in OUTPUTS {
-                        assert_eq!(cpu.in_effect(codec, store, output), cpu, "{cpu}");
-                    }
+            for store in [Present, Absent] {
+                for output in OUTPUTS {
+                    assert_eq!(cpu.in_effect(store, output), cpu, "{cpu}");
                 }
             }
             for output in OUTPUTS {
-                assert_eq!(gpu.in_effect(H264Codec::Avc420, Present, output), gpu);
+                assert_eq!(gpu.in_effect(Present, output), gpu);
             }
+            assert_eq!(no_copy.in_effect(Present, Surfaces), no_copy);
             assert_eq!(
-                no_copy.in_effect(H264Codec::Avc420, Present, Surfaces),
-                no_copy
-            );
-            assert_eq!(
-                no_copy.in_effect(H264Codec::Avc420, Present, Planes),
+                no_copy.in_effect(Present, Planes),
                 choice(PicturePath::GpuConversion, PictureReason::NoDecoderSurfaces)
             );
             for chosen in [gpu, no_copy] {
                 for output in OUTPUTS {
                     assert_eq!(
-                        chosen.in_effect(H264Codec::Avc420, Absent, output),
+                        chosen.in_effect(Absent, output),
                         choice(PicturePath::CpuConversion, PictureReason::NoFrameStore),
                         "{chosen}"
                     );
-                    for store in [Present, Absent] {
-                        assert_eq!(
-                            chosen.in_effect(H264Codec::Avc444, store, output),
-                            choice(
-                                PicturePath::CpuConversion,
-                                PictureReason::NotBuiltFor(H264Codec::Avc444)
-                            ),
-                            "{chosen}"
-                        );
-                    }
                 }
             }
         }
@@ -1098,23 +1063,19 @@ mod tests {
         let no_copy = choice(PicturePath::NoCopy, PictureReason::Requested);
         let lines = [
             (
-                requested.in_effect(H264Codec::Avc420, Present, Planes),
+                requested.in_effect(Present, Planes),
                 "conversion on the GPU (chosen with ONE_ONE_H264_PICTURE)",
             ),
             (
-                no_copy.in_effect(H264Codec::Avc420, Present, Surfaces),
+                no_copy.in_effect(Present, Surfaces),
                 "no copy (chosen with ONE_ONE_H264_PICTURE)",
             ),
             (
-                no_copy.in_effect(H264Codec::Avc420, Present, Planes),
+                no_copy.in_effect(Present, Planes),
                 "conversion on the GPU (the decoder hands over planes in main memory)",
             ),
             (
-                requested.in_effect(H264Codec::Avc444, Present, Planes),
-                "conversion on the CPU (AVC444 is not converted on the GPU yet)",
-            ),
-            (
-                requested.in_effect(H264Codec::Avc420, Absent, Planes),
+                requested.in_effect(Absent, Planes),
                 "conversion on the CPU (the session has no frame store on the native layer)",
             ),
         ];
@@ -1123,9 +1084,61 @@ mod tests {
         }
     }
 
+    // Task 4.2: without `ONE_ONE_H264_PICTURE`, AVC444 stays on the CPU on
+    // every platform, on the native layer too, whatever the decoder hands
+    // over, for the reason that is true: the platform's default for AVC444,
+    // which changes only with a measurement (tasks 4.3, 8.4). The override
+    // gives the GPU paths for AVC444 as for AVC420.
+    #[test]
+    fn avc444_stays_on_the_cpu_by_default_and_takes_the_gpu_when_asked() {
+        for platform in [
+            Platform::Windows,
+            Platform::MacOs,
+            Platform::Linux,
+            Platform::Other,
+        ] {
+            for output in OUTPUTS {
+                let facts = |requested| PictureFacts {
+                    display: Path::Native,
+                    codec: H264Codec::Avc444,
+                    output,
+                    defaults: PictureDefaults::of(platform),
+                    requested,
+                    imports: Imports::NoneFailed,
+                };
+                let default = choose_picture_path(&facts(PictureOverride::Defaults));
+                assert_eq!(
+                    default,
+                    choice(
+                        PicturePath::CpuConversion,
+                        PictureReason::PlatformDefault(H264Codec::Avc444)
+                    ),
+                    "{platform:?}, {output:?}"
+                );
+                assert_eq!(
+                    default.to_string(),
+                    "conversion on the CPU (the default for AVC444 on this platform)"
+                );
+                assert_eq!(
+                    choose_picture_path(&facts(PictureOverride::Convert)).path,
+                    PicturePath::GpuConversion
+                );
+                let no_copy = choose_picture_path(&facts(PictureOverride::NoCopy)).path;
+                assert_eq!(
+                    no_copy,
+                    match output {
+                        PictureOutput::Surfaces => PicturePath::NoCopy,
+                        PictureOutput::Planes => PicturePath::GpuConversion,
+                    }
+                );
+            }
+        }
+    }
+
     // Task 7.2 (requirements 3.4, 4.1): the decoder search tries the
     // hardware decoder exactly where no copy would be the path for a decoder
-    // of surfaces, on AVC420, with a frame store and a known adapter.
+    // of surfaces, with a frame store and a known adapter; AVC420 and, since
+    // task 4.2, AVC444 alike.
     #[test]
     fn the_hardware_decoder_is_tried_only_where_no_copy_would_be_the_path() {
         use FrameStore::{Absent, Present};
@@ -1150,25 +1163,15 @@ mod tests {
                                     )
                                     .path
                                         == PicturePath::NoCopy;
-                                    let expected = match (no_copy, codec, store, adapter) {
-                                        (false, _, _, _) => {
-                                            HardwareSearch::Skip(Skipped::NotChosen)
-                                        }
-                                        (true, H264Codec::Avc444, _, _) => {
-                                            HardwareSearch::Skip(Skipped::Avc444)
-                                        }
-                                        (true, H264Codec::Avc420, Absent, _) => {
+                                    let expected = match (no_copy, store, adapter) {
+                                        (false, _, _) => HardwareSearch::Skip(Skipped::NotChosen),
+                                        (true, Absent, _) => {
                                             HardwareSearch::Skip(Skipped::NoFrameStore)
                                         }
-                                        (
-                                            true,
-                                            H264Codec::Avc420,
-                                            Present,
-                                            RenderAdapter::NotYet,
-                                        ) => HardwareSearch::Skip(Skipped::NoAdapter),
-                                        (true, H264Codec::Avc420, Present, adapter) => {
-                                            HardwareSearch::Try(adapter)
+                                        (true, Present, RenderAdapter::NotYet) => {
+                                            HardwareSearch::Skip(Skipped::NoAdapter)
                                         }
+                                        (true, Present, adapter) => HardwareSearch::Try(adapter),
                                     };
                                     assert_eq!(
                                         conditions.hardware_search(codec),
@@ -1198,9 +1201,21 @@ mod tests {
             adapter: RenderAdapter::Unnamed,
             ..PictureConditions::canvas()
         };
+        for codec in CODECS {
+            assert_eq!(
+                native.hardware_search(codec),
+                HardwareSearch::Skip(Skipped::NotChosen),
+                "{codec:?}"
+            );
+        }
+        // Asked for no copy, AVC444 tries it as AVC420 does (task 4.2).
+        let asked = PictureConditions {
+            requested: PictureOverride::NoCopy,
+            ..native
+        };
         assert_eq!(
-            native.hardware_search(H264Codec::Avc420),
-            HardwareSearch::Skip(Skipped::NotChosen)
+            asked.hardware_search(H264Codec::Avc444),
+            HardwareSearch::Try(RenderAdapter::Unnamed)
         );
     }
 

@@ -111,3 +111,103 @@ fn the_reverse_filter_and_the_transform_at_their_limits_equal_upstream() {
         }
     }
 }
+
+// Review of 4.1, finding 2: the visible size of a view must be the size
+// upstream's frame gets in the CPU mode, since it decides what a view writes
+// in the last macroblock row. A 1080-high surface's auxiliary view (AVC444
+// layout) of 1080 rows leaves the odd chroma rows its rows 1080 to 1087
+// carry (V of rows 1073 to 1079) as they were; one of the coded 1088 rows
+// writes them. Both equal upstream on the GPU, and the two pictures differ
+// there: a decoder whose surfaces announced the coded size where the CPU
+// mode gets the cropped one (or the reverse) would part the GPU's picture
+// from upstream's, which the hardware decoder's tests on a 1080-high
+// stream compare exactly.
+#[test]
+fn the_auxiliary_views_visible_height_decides_the_last_macroblock_row() {
+    let Some(gpu) = gpu() else { return };
+    let mut converter = gpu.converter();
+    let surface = (32, 1080);
+    let mut states = Vec::new();
+    for height in [1080, 1088] {
+        // The same samples both times; only the visible height differs.
+        let mut rng = Rng(0x4441_1080);
+        let main = TestView {
+            frame: picture(
+                &mut rng,
+                (32, 1088),
+                (32, 1088),
+                ChromaKind::Planar,
+                Values::Noise,
+            ),
+            coded: (32, 1088),
+            rects: vec![whole(surface)],
+            source: Source::Memory,
+        };
+        let auxiliary = TestView {
+            frame: picture(
+                &mut rng,
+                (32, height),
+                (32, 1088),
+                ChromaKind::Nv12,
+                Values::Noise,
+            ),
+            coded: (32, 1088),
+            rects: vec![whole(surface)],
+            source: Source::Gpu,
+        };
+        let update = TestUpdate {
+            main: Some(main),
+            auxiliary: Some((Avc444Layout::V1, auxiliary)),
+        };
+        let mut sides = Surface::plain(&gpu, surface);
+        sides.apply(
+            &gpu,
+            &mut converter,
+            &update,
+            &format!("auxiliary view of {height} rows"),
+        );
+        states.push(texels(&sides.reference));
+    }
+    let (stride, _) = padded(surface.0, surface.1);
+    let differing_rows: Vec<usize> = (0..1088)
+        .filter(|row| {
+            let line = row * stride * 4..(row + 1) * stride * 4;
+            states[0][line.clone()] != states[1][line]
+        })
+        .collect();
+    // Within the surface's block area (rows below 1080), V of the odd rows
+    // the missing auxiliary rows carry.
+    assert_eq!(differing_rows, [1073, 1075, 1077, 1079]);
+}
+
+// One update with hundreds of rectangles, overlapping, repeated and empty,
+// in both views and both layouts: the state and the target equal upstream.
+#[test]
+fn an_update_with_hundreds_of_overlapping_and_repeated_rectangles_equals_upstream() {
+    let Some(gpu) = gpu() else { return };
+    let mut converter = gpu.converter();
+    let surface = (45, 37);
+    let mut rng = Rng(0x4441_0300);
+    for layout in LAYOUTS {
+        let mut rects: Vec<SurfaceRect> =
+            (0..300).map(|_| rng.rect(surface.0, surface.1)).collect();
+        let repeated: Vec<SurfaceRect> = rects.iter().step_by(7).copied().collect();
+        rects.extend(repeated);
+        let mut sides = Surface::plain(&gpu, surface);
+        for kind in Kind::all() {
+            let update = TestUpdate {
+                main: Some(view(&mut rng, coded_size(surface), kind, &rects)),
+                auxiliary: Some((
+                    layout,
+                    view(&mut rng, coded_size(surface), kind, &rects[50..]),
+                )),
+            };
+            sides.apply(
+                &gpu,
+                &mut converter,
+                &update,
+                &format!("{layout:?}, {kind:?}"),
+            );
+        }
+    }
+}

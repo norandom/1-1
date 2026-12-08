@@ -86,7 +86,7 @@
 //! that overwrites it is even recorded: the order is made on the CPU, and no
 //! D3D12-to-D3D11 signal (`add_signal_fence` and `ID3D11DeviceContext4::Wait`)
 //! is needed. Its cost is a texture lent a little longer, until the next
-//! poll or submit sees the GPU done; the pool's 20 textures cover that. The
+//! poll or submit sees the GPU done; the pool's 24 textures cover that. The
 //! other direction is the fence above: the render side samples a picture
 //! only on the GPU after the decoder's copy into it. A surface drawn from
 //! its download instead is read on the decoder's own device, which keeps

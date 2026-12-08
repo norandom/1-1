@@ -545,7 +545,9 @@ mod tests {
                         (0, 0),
                         &[surface_rect(0, 0, 8, 8)],
                     );
-                    queued.push(Arc::downgrade(&op.picture));
+                    queued.push(Arc::downgrade(
+                        &crate::renderer::session_picture::testing::avc420(&op).picture,
+                    ));
                     Step::Picture(op)
                 })
                 .collect();

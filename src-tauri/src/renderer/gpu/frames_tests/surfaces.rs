@@ -14,7 +14,7 @@ use super::*;
 use crate::renderer::import::{ImportError, Importer};
 use crate::renderer::picture::{OutputRect, Picture, PictureOp, SurfaceRect};
 use crate::renderer::session_picture::testing::{
-    Download, FakeSurface, assert_read_back, import_by_upload, pattern_pixel, surface_op,
+    Download, FakeSurface, assert_read_back, avc420, import_by_upload, pattern_pixel, surface_op,
 };
 use crate::renderer::shared_frame::{LostPixels, Recorded};
 use crate::renderer::yuv::YuvFrame;
@@ -89,7 +89,8 @@ impl SurfaceSession {
     ) -> PictureOp {
         self.downloads.push(surface.downloads());
         let picture = surface_op(surface, origin, &[rect]);
-        self.surfaces.push(Arc::downgrade(&picture.picture));
+        self.surfaces
+            .push(Arc::downgrade(&avc420(&picture).picture));
         picture
     }
 
@@ -495,8 +496,18 @@ fn surfaces_behind_a_failing_session_are_released_when_the_renderer_ends() {
     let Some(mut layer) = layer() else { return };
     let failing = SharedFrame::new(8, 8);
     layer.stores.register("failing", &failing);
-    let mut avc444 = op(i420(4, 4, 1), (0, 0), &[surface_rect(0, 0, 4, 4)]);
-    avc444.view = PictureView::Avc444Main;
+    // An AVC444 update that keeps a 4:4:4 picture the GPU does not hold.
+    let avc444 = crate::renderer::session_picture::testing::avc444_op(
+        1,
+        (4, 4),
+        (0, 0),
+        crate::renderer::picture::Avc444Start::Kept,
+        Some(crate::renderer::session_picture::testing::avc444_view(
+            crate::renderer::picture::Picture::Planes(i420(4, 4, 1)),
+            &[surface_rect(0, 0, 4, 4)],
+        )),
+        None,
+    );
     Writer::new(8, 8).section(&[&failing], vec![Step::Picture(avc444)]);
     let mut stores = Vec::new();
     let mut queued = Vec::new();
@@ -508,7 +519,7 @@ fn surfaces_behind_a_failing_session_are_released_when_the_renderer_ends() {
             (0, 0),
             &[surface_rect(0, 0, 8, 8)],
         );
-        queued.push(Arc::downgrade(&surface.picture));
+        queued.push(Arc::downgrade(&avc420(&surface).picture));
         Writer::new(8, 8).section(&[&store], vec![Step::Picture(surface)]);
         stores.push(store);
     }
@@ -516,7 +527,7 @@ fn surfaces_behind_a_failing_session_are_released_when_the_renderer_ends() {
         .frames
         .pass(&layer.stores, Some("failing"), &mut layer.clock)
         .err()
-        .expect("an AVC444 view fails the pass");
+        .expect("the AVC444 update fails the pass");
     assert!(failure.to_string().contains("session failing"), "{failure}");
     // What `RendererEnd` does when the render thread returns the failure.
     layer.stores.renderer_ended();

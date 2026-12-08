@@ -39,6 +39,7 @@ use std::collections::HashMap;
 use ironrdp_egfx::pdu::{Codec1Type, GfxPdu, MapSurfaceToScaledOutputPdu, Point};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 
+pub use crate::renderer::picture::SurfaceId;
 use crate::renderer::picture::{OutputPoint, OutputRect, SurfaceRect};
 use crate::renderer::region::Region;
 
@@ -47,10 +48,6 @@ use crate::renderer::region::Region;
 ///
 /// Provisional: 32 per connection until the measurement of task 3.9 sets it.
 pub const MAX_READ_BACKS: u32 = 32;
-
-/// A graphics surface as the host numbers it (`surfaceId`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SurfaceId(pub u16);
 
 /// A bitmap cache slot as the host numbers it (`cacheSlot`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -352,6 +349,13 @@ impl HeldRegions {
         } else {
             Vec::new()
         }
+    }
+
+    /// Counts a read-back that paid back no held region: an AVC444 surface's
+    /// 4:4:4 picture brought back from the GPU (spec rdp-h264-zero-copy,
+    /// task 4.2), which blocks the session's thread as long.
+    pub fn count_read_back(&mut self) {
+        self.read_backs = self.read_backs.saturating_add(1);
     }
 
     /// Records that the held pixels of `surface` are now in upstream's

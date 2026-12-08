@@ -582,15 +582,30 @@ fn a_state_needs_a_texture_of_the_padded_size() {
     };
     assert_eq!(
         refused(0, 5),
-        StateSizeError {
+        StateSizeError::Empty {
             width: 0,
-            height: 5,
-            max
+            height: 5
         }
     );
-    assert_eq!(refused(7, 0).height, 0);
+    assert_eq!(
+        refused(7, 0),
+        StateSizeError::Empty {
+            width: 7,
+            height: 0
+        }
+    );
+    assert!(refused(0, 5).to_string().contains("no pixel"));
+    // The largest the GPU takes is a multiple of 16; one pixel more pads to
+    // the next macroblock.
     if let Ok(beyond) = u16::try_from(max + 1) {
-        assert_eq!(refused(beyond, 1).width, beyond);
+        assert_eq!(
+            refused(beyond, 1),
+            StateSizeError::TooLarge {
+                width: beyond,
+                height: 1,
+                max
+            }
+        );
     }
     let state = gpu.state((17, 9));
     assert_eq!(state.surface(), (17, 9));

@@ -24,10 +24,15 @@ use crate::renderer::yuv::{YuvFrame, YuvMatrix};
 
 /// The textures a pool makes at most. What can be alive at once: the 16
 /// pictures the session's frame store queues, those of the graphics frame
-/// the tap has not pushed yet, the one being decoded, and those the render
-/// thread holds in its pass. At 3840x2160 the 20 textures take about
-/// 250 MB; a pool makes only what it needs, usually a few.
-pub(super) const MAX_TEXTURES: usize = 20;
+/// the tap has not pushed yet among them (the tap asks room for both
+/// together, counted in pictures, so an AVC444 update with both views counts
+/// two, task 4.2); the two of the AVC444 update being decoded (the main
+/// view's picture waits while the auxiliary view's is decoded); and those
+/// the render thread took and holds until its GPU has read them, a pass or
+/// two of updates. At 3840x2160 the 24 textures take about 300 MB; a pool
+/// makes only what it needs, usually a few. Past it a picture goes as planes
+/// (no wait, no failure), so a short peak costs a copy, not a stall.
+pub(super) const MAX_TEXTURES: usize = 24;
 
 /// After a texture could not be made, the pictures that would have needed a
 /// new one before the pool tries again; they go as planes. A texture that

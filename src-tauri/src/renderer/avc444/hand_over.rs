@@ -15,6 +15,7 @@ use ironrdp_egfx::avc444::{Avc444Layout, Yuv444Frame};
 use ironrdp_egfx::decode::{DecoderError, Yuv420Frame};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 
+use super::HandOverError;
 use crate::renderer::picture::SurfaceRect;
 use crate::renderer::yuv::{Chroma, YuvFrame, YuvMatrix};
 
@@ -32,7 +33,7 @@ const V: usize = 2;
 /// A rectangle over every surface: upstream clips its right and bottom
 /// edges to the picture.
 pub(super) fn whole() -> SurfaceRect {
-    SurfaceRect::new(0, 0, u16::MAX, u16::MAX).expect("0 is at most u16::MAX")
+    SurfaceRect::whole()
 }
 
 /// `frame`'s two views in the AVC444 layout, as planes in main memory of
@@ -83,18 +84,23 @@ fn tight<'v>(
 pub(super) fn frame_from_texels(
     surface: (u16, u16),
     texels: &[u8],
-) -> Result<Yuv444Frame, DecoderError> {
+) -> Result<Yuv444Frame, HandOverError> {
     let (width, height) = surface;
     let stride = usize::from(width).next_multiple_of(MACROBLOCK);
     let rows = usize::from(height).next_multiple_of(MACROBLOCK);
-    if texels.len() != stride * rows * TEXEL_BYTES {
-        return Err(DecoderError::msg(
-            "the 4:4:4 texels are not the padded picture's size",
-        ));
+    let needed = stride * rows * TEXEL_BYTES;
+    if texels.len() != needed {
+        return Err(HandOverError::Length {
+            width,
+            height,
+            got: texels.len(),
+            needed,
+        });
     }
+    let upstream = |error: DecoderError| HandOverError::Upstream(error.to_string());
     let (Ok(view_width), Ok(view_height)) = (u16::try_from(stride), u16::try_from(rows)) else {
-        return Err(DecoderError::msg(
-            "padded AVC444 picture exceeds 65535 pixels",
+        return Err(HandOverError::Upstream(
+            "padded AVC444 picture exceeds 65535 pixels".to_owned(),
         ));
     };
     let sample = |row: usize, col: usize, channel: usize| {
@@ -135,7 +141,8 @@ pub(super) fn frame_from_texels(
         half(U, 0),
         half(V, 0),
         stride / 2,
-    )?;
+    )
+    .map_err(upstream)?;
     let auxiliary = Yuv420Frame::new(
         view_width,
         view_height,
@@ -144,7 +151,8 @@ pub(super) fn frame_from_texels(
         half(U, 1),
         half(V, 1),
         stride / 2,
-    )?;
+    )
+    .map_err(upstream)?;
     let whole = whole();
     let whole = [ExclusiveRectangle {
         left: whole.left(),

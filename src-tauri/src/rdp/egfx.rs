@@ -66,6 +66,8 @@ mod differential;
 mod held;
 mod tap;
 
+#[cfg(test)]
+pub(crate) use tap::Avc444Views;
 use tap::{GfxTap, PictureSink, UpdateCodec};
 pub use tap::{StorePictures, Unpaid};
 
@@ -311,7 +313,8 @@ impl GraphicsChannel {
         store: Option<Weak<SharedFrame>>,
     ) -> Self {
         let codec = H264Codec::in_force(codecs);
-        // Only the tap can send pictures to the store, and only for AVC420.
+        // Only the tap can send pictures to the store (AVC420 and, since
+        // task 4.2, AVC444).
         let present = store.as_ref().is_some_and(|store| store.strong_count() > 0);
         let decoder = match decoder {
             Some(DecoderInForce::Hardware(hardware)) => {
@@ -322,8 +325,8 @@ impl GraphicsChannel {
         };
         let in_effect = |store: FrameStore| {
             picture
-                .zip(codec)
-                .map(|(choice, codec)| choice.in_effect(codec, store, PictureOutput::Planes))
+                .filter(|_| codec.is_some())
+                .map(|choice| choice.in_effect(store, PictureOutput::Planes))
         };
         let upstream = |decoder: Option<ReadyDecoder>, path: Option<PictureChoice>| Self {
             owner: DecoderOwner::Upstream(decoder.map(|ready| ready.decoder)),
@@ -349,12 +352,13 @@ impl GraphicsChannel {
             (GraphicsProcessor::Upstream, _) | (GraphicsProcessor::Tap, None) => {
                 upstream(Some(ready), in_effect(FrameStore::Absent))
             }
-            (GraphicsProcessor::Tap, Some(codec @ (H264Codec::Avc420 | H264Codec::Avc444))) => {
+            (GraphicsProcessor::Tap, Some(H264Codec::Avc420 | H264Codec::Avc444)) => {
                 match PlanesDecoder::new(ready) {
                     Ok(planes) => {
-                        let frame_store = match (codec, present) {
-                            (H264Codec::Avc420, true) => FrameStore::Present,
-                            (H264Codec::Avc420 | H264Codec::Avc444, _) => FrameStore::Absent,
+                        let frame_store = if present {
+                            FrameStore::Present
+                        } else {
+                            FrameStore::Absent
                         };
                         let in_effect = in_effect(frame_store);
                         let gpu = in_effect
@@ -381,9 +385,10 @@ impl GraphicsChannel {
     /// The channel of a connection whose decoder is the platform's hardware
     /// decoder (spec rdp-h264-zero-copy, task 7.2), which only the tap can
     /// own: the decoder search makes one only where no copy is the path,
-    /// which the tap serves. With the session's frame store and AVC420 in
-    /// force, its surfaces go to the store (no copy); otherwise nothing can
-    /// take them, and the decoder is asked for planes at once.
+    /// which the tap serves. With the session's frame store and H.264 in
+    /// force (AVC420, or AVC444 since task 4.2), its surfaces go to the
+    /// store (no copy); otherwise nothing can take them, and the decoder is
+    /// asked for planes at once.
     fn for_hardware(
         asked: GraphicsProcessor,
         codec: Option<H264Codec>,
@@ -398,12 +403,12 @@ impl GraphicsChannel {
             "a hardware decoder is made only where no copy is the path"
         );
         let frame_store = match (codec, present) {
-            (Some(H264Codec::Avc420), true) => FrameStore::Present,
+            (Some(_), true) => FrameStore::Present,
             _ => FrameStore::Absent,
         };
         let in_effect = picture
-            .zip(codec)
-            .map(|(choice, codec)| choice.in_effect(codec, frame_store, decoder.output()));
+            .filter(|_| codec.is_some())
+            .map(|choice| choice.in_effect(frame_store, decoder.output()));
         let path = in_effect.map(|choice| choice.path);
         if path != Some(PicturePath::NoCopy) {
             // A decoder that cannot hand over planes keeps its surfaces,
@@ -1392,10 +1397,11 @@ mod tests {
     // Spec rdp-h264-zero-copy, tasks 2.4, 2.5 and 3.7: the tap owns the
     // connection's decoder for either H.264 codec in force, AVC420 and
     // AVC444, from a decoder that hands over planes; with the session's
-    // frame store it sends AVC420 pictures to the GPU, and the path in
-    // effect is conversion on the GPU. Without a store, and for AVC444, it
-    // converts on the CPU and says why. With an RGBA-only decoder the
-    // upstream client keeps the decoder as before the tap.
+    // frame store it sends AVC420 and AVC444 pictures to the GPU (task 4.2),
+    // and the path in effect is conversion on the GPU. Without a store, or
+    // without the override for AVC444, it converts on the CPU and says why.
+    // With an RGBA-only decoder the upstream client keeps the decoder as
+    // before the tap.
     #[test]
     fn the_tap_owns_a_decoder_with_planes_for_either_h264_codec() {
         use crate::rdp::h264::picture::{H264Codec, PictureChoice, PictureOverride, PictureReason};
@@ -1489,18 +1495,44 @@ mod tests {
                 Some(cpu(PictureReason::NoFrameStore))
             );
 
+            // AVC444 as AVC420 (task 4.2).
             let avc444 = channel(GraphicsChoice::Avc444, ready(GrayPlanesDecoder), requested);
             assert_eq!(avc444.processor(), GraphicsProcessor::Tap, "{requested:?}");
             assert!(owns_decoder(&avc444), "the tap owns the decoder");
-            assert!(!sends_to_store(&avc444), "AVC444 stays on the CPU");
-            let in_effect = avc444.picture_in_effect().expect("H.264 in force");
+            assert!(sends_to_store(&avc444), "AVC444 goes to the GPU");
+            assert_eq!(
+                avc444.picture_in_effect(),
+                Some(PictureChoice {
+                    path: PicturePath::GpuConversion,
+                    reason
+                })
+            );
+            let storeless = channel_for(
+                GraphicsChoice::Avc444,
+                ready(GrayPlanesDecoder),
+                requested,
+                None,
+            );
+            assert!(!sends_to_store(&storeless));
+            assert_eq!(
+                storeless.picture_in_effect(),
+                Some(cpu(PictureReason::NoFrameStore))
+            );
+            // Without the override AVC444 stays on the CPU, saying why.
+            let default = channel(
+                GraphicsChoice::Avc444,
+                ready(GrayPlanesDecoder),
+                PictureOverride::Defaults,
+            );
+            assert!(!sends_to_store(&default), "the default is today's path");
+            let in_effect = default.picture_in_effect().expect("H.264 in force");
             assert_eq!(
                 in_effect,
-                cpu(PictureReason::NotBuiltFor(H264Codec::Avc444))
+                cpu(PictureReason::PlatformDefault(H264Codec::Avc444))
             );
             assert_eq!(
                 in_effect.reason.to_string(),
-                "AVC444 is not converted on the GPU yet"
+                "the default for AVC444 on this platform"
             );
 
             let rgba = channel(GraphicsChoice::Avc420, ready(RgbaPictureDecoder), requested);

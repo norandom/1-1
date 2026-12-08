@@ -276,8 +276,18 @@ fn a_copy_the_gpu_refuses_answers_gpu() {
 fn a_pass_that_fails_answers_no_renderer() {
     let Some(mut layer) = layer() else { return };
     let mut a = SessionA::started(&mut layer, "a");
-    let mut avc444 = op(i420(4, 4, 1), (0, 0), &[surface_rect(0, 0, 4, 4)]);
-    avc444.view = PictureView::Avc444Main;
+    // An AVC444 update that keeps a 4:4:4 picture the GPU does not hold.
+    let avc444 = crate::renderer::session_picture::testing::avc444_op(
+        1,
+        (4, 4),
+        (0, 0),
+        crate::renderer::picture::Avc444Start::Kept,
+        Some(crate::renderer::session_picture::testing::avc444_view(
+            crate::renderer::picture::Picture::Planes(i420(4, 4, 1)),
+            &[surface_rect(0, 0, 4, 4)],
+        )),
+        None,
+    );
     a.writer.section(&[&a.store], vec![Step::Picture(avc444)]);
     let reader = filed(&layer.stores, &a.store, &[output_rect(0, 0, 4, 4)]);
     assert!(

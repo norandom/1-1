@@ -235,35 +235,92 @@ fn a_resize_replaces_the_picture_and_later_pictures_draw_on_it() {
 }
 
 #[test]
-fn avc444_views_are_refused_and_nothing_is_drawn() {
+fn avc444_updates_paint_upstreams_four_four_four_picture() {
+    use ironrdp_egfx::avc444::Avc444Layout;
+
+    use crate::renderer::avc444::reference;
+    use crate::renderer::picture::{Avc444Release, Avc444Start, SurfaceId};
+    use crate::renderer::session_picture::testing::{avc444_op, avc444_view};
+
     let (store, mut writer) = shown_store();
+    let (main, auxiliary) = (i420(16, 16, 2), i420(16, 16, 3));
+    let surface = (10, 7);
+    let main_rects = [surface_rect(1, 1, 9, 7)];
+    let auxiliary_rects = [surface_rect(4, 0, 12, 3), surface_rect(1, 1, 9, 7)];
     writer.section(
         &[&store],
-        vec![Step::Picture(op(
-            i420(4, 4, 1),
-            (0, 0),
-            &[surface_rect(0, 0, 4, 4)],
+        vec![Step::Picture(avc444_op(
+            1,
+            surface,
+            (2, 1),
+            Avc444Start::New,
+            Some(avc444_view(Picture::Planes(main.clone()), &main_rects)),
+            Some((
+                Avc444Layout::V2,
+                avc444_view(Picture::Planes(auxiliary.clone()), &auxiliary_rects),
+            )),
         ))],
     );
     let mut session = ModelSession::default();
-    session.take(&store).expect("an AVC420 picture");
-    let before = started(&session).clone();
-    for view in [
-        View::Avc444Main,
-        View::Avc444Auxiliary(ironrdp_egfx::avc444::Avc444Layout::V1),
-    ] {
-        let mut avc444 = op(i420(4, 4, 2), (4, 0), &[surface_rect(0, 0, 4, 4)]);
-        avc444.view = view;
-        writer.section(
-            &[&store],
-            vec![
-                Step::Picture(op(i420(4, 4, 3), (0, 4), &[surface_rect(0, 0, 4, 4)])),
-                Step::Picture(avc444),
-            ],
-        );
-        assert_eq!(session.take(&store), Err(ModelError::View(view)));
-        assert_eq!(started(&session), &before, "nothing drawn");
+    session.take(&store).expect("the model takes AVC444");
+    let wire = |rects: &[SurfaceRect]| -> Vec<ExclusiveRectangle> {
+        rects.iter().copied().map(wire_rect).collect()
+    };
+    let mut frame = Yuv444Frame::new(surface.0, surface.1);
+    frame.apply_main_view(&upstream_view(&main).expect("planes"), &wire(&main_rects));
+    frame.apply_auxiliary_view(
+        Avc444Layout::V2,
+        &upstream_view(&auxiliary).expect("planes"),
+        &wire(&auxiliary_rects),
+    );
+    let model = started(&session);
+    for y in 0..surface.1 {
+        for x in 0..surface.0 {
+            let painted = (1..9).contains(&x) && (1..7).contains(&y)
+                || (4..10).contains(&x) && (0..3).contains(&y);
+            let shown = pixel(model, u32::from(x) + 2, u32::from(y) + 1);
+            let expected: [u8; 4] = if painted {
+                let one = ExclusiveRectangle {
+                    left: x,
+                    top: y,
+                    right: x + 1,
+                    bottom: y + 1,
+                };
+                frame.to_rgba(&one).try_into().expect("one pixel")
+            } else {
+                pattern_pixel(u32::from(x) + 2, u32::from(y) + 1, 1)
+            };
+            assert_eq!(shown, expected, "({x}, {y})");
+        }
     }
+    assert_eq!(
+        model
+            .avc444_texels(SurfaceId(1))
+            .map(|texels| texels.texels),
+        Some(reference::texels(&frame))
+    );
+
+    // The end of the picture, then an update that keeps one: refused.
+    writer.section(
+        &[&store],
+        vec![Step::Picture(PictureOp::Avc444Dropped(
+            Avc444Release::Surfaces(vec![SurfaceId(1)]),
+        ))],
+    );
+    session.take(&store).expect("an end");
+    assert_eq!(started(&session).avc444_texels(SurfaceId(1)), None);
+    writer.section(
+        &[&store],
+        vec![Step::Picture(avc444_op(
+            1,
+            surface,
+            (2, 1),
+            Avc444Start::Kept,
+            Some(avc444_view(Picture::Planes(main), &main_rects)),
+            None,
+        ))],
+    );
+    assert_eq!(session.take(&store), Err(ModelError::Avc444(1)));
 }
 
 #[test]

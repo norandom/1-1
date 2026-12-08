@@ -77,60 +77,135 @@ fn first_byte(answer: &ReadBackAnswer) -> u8 {
     answer.as_ref().expect("pixels")[0].rgba[0]
 }
 
+/// The slot's answer of pixels `answer`.
+fn given(answer: ReadBackAnswer) -> Answer {
+    answer.map(Given::Pixels)
+}
+
+/// The first byte of the pixels the slot answered.
+fn first_given_byte(answer: &Answer) -> u8 {
+    match answer {
+        Ok(Given::Pixels(pixels)) => pixels[0].rgba[0],
+        other => panic!("pixels expected: {other:?}"),
+    }
+}
+
+fn no_renderer(answer: Option<Answer>) -> bool {
+    matches!(answer, Some(Err(ReadBackError::NoRenderer)))
+}
+
 // --- The slot ---
 
 #[test]
 fn the_slot_hands_each_answer_to_its_own_request_only() {
     let rects = vec![output_rect(0, 0, 1, 1)];
+    let pixels = || Asked::Pixels(rects.clone());
     let mut slot = ReadBackSlot::default();
     assert!(slot.is_free());
     assert!(slot.take().is_none(), "nothing filed");
 
-    let first = slot.file(rects.clone());
+    let first = slot.file(pixels());
     assert!(!slot.is_free());
-    assert!(!slot.answer(first, filled(&rects, 1)), "not taken yet");
-    let (taken, taken_rects) = slot.take().expect("filed");
-    assert_eq!((taken, taken_rects), (first, rects.clone()));
+    assert!(
+        !slot.answer(first, given(filled(&rects, 1))),
+        "not taken yet"
+    );
+    let (taken, taken_asked) = slot.take().expect("filed");
+    assert_eq!((taken, taken_asked), (first, pixels()));
     assert!(slot.take().is_none(), "taken once");
     assert!(slot.collect(first).is_none(), "not answered yet");
-    assert!(slot.answer(first, filled(&rects, 1)));
-    assert!(!slot.answer(first, filled(&rects, 2)), "answered once");
-    assert_eq!(slot.collect(first).map(|a| first_byte(&a)), Some(1));
+    assert!(slot.answer(first, given(filled(&rects, 1))));
+    assert!(
+        !slot.answer(first, given(filled(&rects, 2))),
+        "answered once"
+    );
+    assert_eq!(slot.collect(first).map(|a| first_given_byte(&a)), Some(1));
     assert!(slot.is_free());
 
     // Withdrawn while filed: never served.
-    let second = slot.file(rects.clone());
+    let second = slot.file(pixels());
     assert_ne!(second, first, "ids are not reused");
     slot.withdraw(second);
     assert!(slot.is_free() && slot.take().is_none());
 
     // Withdrawn while served: the late answer is dropped, and it does not
     // reach the next request either, filed or served.
-    let third = slot.file(rects.clone());
+    let third = slot.file(pixels());
     let _ = slot.take();
     slot.withdraw(third);
-    let fourth = slot.file(rects.clone());
-    assert!(!slot.answer(third, filled(&rects, 3)));
+    let fourth = slot.file(pixels());
+    assert!(!slot.answer(third, given(filled(&rects, 3))));
     let _ = slot.take();
-    assert!(!slot.answer(third, filled(&rects, 3)));
+    assert!(!slot.answer(third, given(filled(&rects, 3))));
     assert!(slot.collect(third).is_none());
-    assert!(slot.answer(fourth, filled(&rects, 4)));
+    assert!(slot.answer(fourth, given(filled(&rects, 4))));
     slot.withdraw(fourth);
     assert_eq!(
-        slot.collect(fourth).map(|a| first_byte(&a)),
+        slot.collect(fourth).map(|a| first_given_byte(&a)),
         Some(4),
         "an answered request is not withdrawn"
     );
 
     // Ended: what is filed or served answers that nothing renders.
-    let fifth = slot.file(rects.clone());
+    let fifth = slot.file(pixels());
     assert!(slot.end());
-    assert_eq!(slot.collect(fifth), Some(Err(ReadBackError::NoRenderer)));
-    let sixth = slot.file(rects);
-    let _ = slot.take();
+    assert!(no_renderer(slot.collect(fifth)));
+    let sixth = slot.file(Asked::Avc444(SurfaceId(3)));
+    let (_, asked) = slot.take().expect("filed");
+    assert_eq!(asked, Asked::Avc444(SurfaceId(3)));
     assert!(slot.end());
     assert!(!slot.end(), "nothing left to end");
-    assert_eq!(slot.collect(sixth), Some(Err(ReadBackError::NoRenderer)));
+    assert!(no_renderer(slot.collect(sixth)));
+}
+
+// A read-back of a 4:4:4 picture (task 4.2) takes the same slot: filed,
+// taken by the render side, which sees the surface and no rectangles, and
+// answered in kind; a request of pixels is not answered with texels.
+#[test]
+fn a_read_back_of_a_four_four_four_picture_gets_its_texels() {
+    let (store, wake) = rung_store(8, 6);
+    let seen = generation(&wake);
+    let reader = {
+        let store = Arc::clone(&store);
+        thread::spawn(move || store.read_back_avc444(SurfaceId(5), LONG))
+    };
+    assert_ne!(wake.wait(seen, LONG), seen, "the read-back was filed");
+    let request = store.take_read_back().expect("filed");
+    assert_eq!(request.avc444_surface(), Some(SurfaceId(5)));
+    assert!(request.rects().is_empty());
+    let texels = Avc444Texels {
+        surface: (3, 2),
+        texels: vec![9; 16 * 16 * 4],
+    };
+    request.answer_avc444(Ok(texels.clone()));
+    assert_eq!(reader.join().expect("no panic"), Ok(texels));
+
+    // The render side failing it: the waiter gets the reason.
+    let seen = generation(&wake);
+    let reader = {
+        let store = Arc::clone(&store);
+        thread::spawn(move || store.read_back_avc444(SurfaceId(5), LONG))
+    };
+    assert_ne!(wake.wait(seen, LONG), seen, "filed");
+    let request = store.take_read_back().expect("filed");
+    request.answer_avc444(Err(ReadBackError::NoPicture));
+    assert_eq!(
+        reader.join().expect("no panic"),
+        Err(ReadBackError::NoPicture)
+    );
+
+    // Dropped unanswered: nothing renders.
+    let seen = generation(&wake);
+    let reader = {
+        let store = Arc::clone(&store);
+        thread::spawn(move || store.read_back_avc444(SurfaceId(5), LONG))
+    };
+    assert_ne!(wake.wait(seen, LONG), seen, "filed");
+    drop(store.take_read_back().expect("filed"));
+    assert_eq!(
+        reader.join().expect("no panic"),
+        Err(ReadBackError::NoRenderer)
+    );
 }
 
 // --- Served ---

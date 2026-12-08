@@ -161,8 +161,9 @@ pub(crate) enum SurfaceImports {
 enum Decoding {
     /// The fake's planes, as the decoders of `rdp-terminal-graphics`.
     Planes,
-    /// A hardware decoder's surfaces, imported as this says.
-    Surfaces(SurfaceImports),
+    /// A hardware decoder's surfaces, imported as this says, from a pool
+    /// that behaves as this says.
+    Surfaces(SurfaceImports, Pool),
 }
 
 /// A hardware decoder that hands over surfaces, standing in for a
@@ -176,6 +177,19 @@ struct SurfaceDecoder {
     output: PictureOutput,
     imports: SurfaceImports,
     handed_over: Arc<Mutex<Vec<PictureOutput>>>,
+    pool: Pool,
+    decoded: usize,
+}
+
+/// How the stand-in's pool of surfaces behaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pool {
+    /// Never runs dry.
+    Ample,
+    /// Runs dry for every second picture, which goes as planes, as the
+    /// Windows decoder hands a picture over when its pool is full (task 8.2):
+    /// the two views of an AVC444 update come one of each kind.
+    DryEveryOther,
 }
 
 impl SurfaceDecoder {
@@ -194,8 +208,10 @@ impl SurfaceDecoder {
 
 impl PictureDecoder for SurfaceDecoder {
     fn decode(&mut self, access_unit: &[u8]) -> DecoderResult<Picture> {
+        self.decoded += 1;
+        let dry = self.pool == Pool::DryEveryOther && self.decoded.is_multiple_of(2);
         let picture = match (self.output, self.planes.decode(access_unit)?) {
-            (PictureOutput::Surfaces, Picture::Planes(frame)) => {
+            (PictureOutput::Surfaces, Picture::Planes(frame)) if !dry => {
                 Picture::Surface(Box::new(self.surface(&frame)))
             }
             (_, picture) => picture,
@@ -288,7 +304,7 @@ impl ThreeWay {
     /// sets, (c) rendered by `render`; `None`, with the reason printed, for
     /// [`Render::Gpu`] without a GPU that can build the render loop.
     pub(crate) fn new(fake: Fake, render: Render) -> Option<Self> {
-        Self::decoding(fake, render, Decoding::Planes)
+        Self::decoding(fake, render, Decoding::Planes, GraphicsChoice::Avc420)
     }
 
     /// [`Self::new`], (c) owning a hardware decoder of surfaces (task 7.2),
@@ -300,24 +316,70 @@ impl ThreeWay {
         render: Render,
         imports: SurfaceImports,
     ) -> Option<Self> {
-        Self::decoding(fake, render, Decoding::Surfaces(imports))
+        Self::decoding(
+            fake,
+            render,
+            Decoding::Surfaces(imports, Pool::Ample),
+            GraphicsChoice::Avc420,
+        )
     }
 
-    fn decoding(fake: Fake, render: Render, decoding: Decoding) -> Option<Self> {
-        let advertised = Advertised::Policy(GraphicsChoice::Avc420);
+    /// [`Self::new`] for a host set to AVC444 (task 4.2): the three sides
+    /// advertise 1-1's AVC444 sets, and (c)'s counters accept AVC444.
+    pub(crate) fn avc444(fake: Fake, render: Render) -> Option<Self> {
+        Self::decoding(fake, render, Decoding::Planes, GraphicsChoice::Avc444)
+    }
+
+    /// [`Self::with_surfaces`] for a host set to AVC444 (task 4.2).
+    pub(crate) fn avc444_with_surfaces(
+        fake: Fake,
+        render: Render,
+        imports: SurfaceImports,
+    ) -> Option<Self> {
+        Self::decoding(
+            fake,
+            render,
+            Decoding::Surfaces(imports, Pool::Ample),
+            GraphicsChoice::Avc444,
+        )
+    }
+
+    /// [`Self::avc444_with_surfaces`] whose decoder's pool runs dry for
+    /// every second picture, which it hands over as planes: an update's two
+    /// views come one as a surface, one as planes.
+    pub(crate) fn avc444_with_a_dry_pool(
+        fake: Fake,
+        render: Render,
+        imports: SurfaceImports,
+    ) -> Option<Self> {
+        Self::decoding(
+            fake,
+            render,
+            Decoding::Surfaces(imports, Pool::DryEveryOther),
+            GraphicsChoice::Avc444,
+        )
+    }
+
+    fn decoding(
+        fake: Fake,
+        render: Render,
+        decoding: Decoding,
+        choice: GraphicsChoice,
+    ) -> Option<Self> {
+        let advertised = Advertised::Policy(choice);
         let (direct_observed, cpu_observed, gpu_observed) =
             (Observed::new(), Observed::new(), Observed::new());
         let (width, height) = super::INITIAL_IMAGE;
         let store = SharedFrame::new(u32::from(width), u32::from(height));
         let (model_imports, gpu_imports) = match decoding {
-            Decoding::Planes | Decoding::Surfaces(SurfaceImports::AsThePlatform) => {
+            Decoding::Planes | Decoding::Surfaces(SurfaceImports::AsThePlatform, _) => {
                 (ModelImports::AsThePlatform, GpuImports::AsThePlatform)
             }
-            Decoding::Surfaces(SurfaceImports::Working) => {
+            Decoding::Surfaces(SurfaceImports::Working, _) => {
                 (ModelImports::Working, GpuImports::ByUpload)
             }
             #[cfg(windows)]
-            Decoding::Surfaces(SurfaceImports::Unopenable) => {
+            Decoding::Surfaces(SurfaceImports::Unopenable, _) => {
                 assert_eq!(render, Render::Gpu, "the model cannot fail such an import");
                 (ModelImports::AsThePlatform, GpuImports::AsThePlatform)
             }
@@ -334,23 +396,25 @@ impl ThreeWay {
         let handed_over = Arc::new(Mutex::new(Vec::new()));
         let (gpu_decoder, path) = match decoding {
             Decoding::Planes => (planes, PicturePath::GpuConversion),
-            Decoding::Surfaces(imports) => (
+            Decoding::Surfaces(imports, pool) => (
                 Box::new(SurfaceDecoder {
                     planes,
                     output: PictureOutput::Surfaces,
                     imports,
                     handed_over: Arc::clone(&handed_over),
+                    pool,
+                    decoded: 0,
                 }) as Box<dyn PictureDecoder>,
                 PicturePath::NoCopy,
             ),
         };
         let policy = Arc::new(
-            CodecErrorPolicy::for_codecs(CodecPolicy::new(GraphicsChoice::Avc420)).with_picture(
-                Some(PictureChoice {
+            CodecErrorPolicy::for_codecs(CodecPolicy::new(choice)).with_picture(Some(
+                PictureChoice {
                     path,
                     reason: PictureReason::Requested,
-                }),
-            ),
+                },
+            )),
         );
         let direct = GraphicsPipelineClient::new(
             direct_observed.handler(Default::default(), advertised),
@@ -489,11 +553,33 @@ impl ThreeWay {
         // keeps showing what it showed: nothing to compare yet.
         let presented = self.delivered == Some(self.size);
         if shown == Shown::Upstream && presented {
-            assert_eq!(
-                Pixels(self.shown()),
-                direct.composited.image,
-                "what the GPU tap's session shows differs from upstream alone's image"
-            );
+            let session = Pixels(self.shown());
+            if session != direct.composited.image {
+                let width = usize::from(self.size.0);
+                let at = session
+                    .0
+                    .chunks(4)
+                    .zip(direct.composited.image.0.chunks(4))
+                    .position(|(shown, upstream)| shown != upstream);
+                let place = at.map(|at| (at % width.max(1), at / width.max(1)));
+                let values = at.map(|at| {
+                    (
+                        &session.0[at * 4..at * 4 + 4],
+                        &direct.composited.image.0[at * 4..at * 4 + 4],
+                    )
+                });
+                let count = session
+                    .0
+                    .chunks(4)
+                    .zip(direct.composited.image.0.chunks(4))
+                    .filter(|(shown, upstream)| shown != upstream)
+                    .count();
+                assert_eq!(
+                    session, direct.composited.image,
+                    "what the GPU tap's session shows differs from upstream alone's image, \
+                     first at (x, y) = {place:?} (shown, upstream) {values:?}, {count} pixels"
+                );
+            }
         }
         ThreeStep { direct, gpu }
     }
@@ -670,6 +756,20 @@ impl ThreeWay {
     /// The read-backs the GPU tap asked of its store so far.
     pub(crate) fn read_backs_asked(&self) -> u32 {
         self.gpu.read_backs_asked()
+    }
+
+    /// The GPU tap's budget for 4:4:4 pictures on the GPU.
+    pub(crate) fn set_avc444_budget(&mut self, bytes: usize) {
+        self.gpu.set_avc444_budget(bytes);
+    }
+
+    /// Where AVC444 surface `surface_id`'s 4:4:4 picture is in the GPU tap
+    /// (task 4.2): on the GPU, in its CPU mode; never both.
+    #[track_caller]
+    pub(crate) fn avc444_held(&self, surface_id: u16) -> (bool, bool) {
+        let held = self.gpu.avc444_held(surface_id);
+        assert!(!(held.0 && held.1), "never on both sides");
+        held
     }
 
     /// The pixels the GPU tap could not pay back since the last call.

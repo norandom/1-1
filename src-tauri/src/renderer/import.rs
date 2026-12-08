@@ -281,7 +281,7 @@ pub(super) type Import = fn(
 /// Held pictures from this many on are logged, at each power of two: the
 /// layer's GPU has not finished reading them, so their decoders' pool
 /// textures are not free. A pass holds the pictures of the frames in flight,
-/// a few; a decoder's pool has 20 textures (`rdp::h264::media_foundation`),
+/// a few; a decoder's pool has 24 textures (`rdp::h264::media_foundation`),
 /// and when it runs dry the decoder hands pictures over as planes, which
 /// the decoder logs too.
 const HELD_WARNING: usize = 8;

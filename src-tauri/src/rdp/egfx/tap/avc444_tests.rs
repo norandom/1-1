@@ -61,7 +61,7 @@ pub(super) fn view<'a>(
 }
 
 /// The bitmap of an update carrying both views.
-fn both(
+pub(super) fn both(
     main: &[ExclusiveRectangle],
     main_unit: &[u8],
     auxiliary: &[ExclusiveRectangle],
@@ -86,7 +86,7 @@ pub(super) fn luma(rectangles: &[ExclusiveRectangle], unit: &[u8]) -> Vec<u8> {
 }
 
 /// The bitmap of a chroma-only update: the auxiliary view.
-fn chroma(rectangles: &[ExclusiveRectangle], unit: &[u8]) -> Vec<u8> {
+pub(super) fn chroma(rectangles: &[ExclusiveRectangle], unit: &[u8]) -> Vec<u8> {
     encode_vec(&Avc444BitmapStream {
         encoding: Encoding::CHROMA,
         stream1: view(rectangles, unit),
@@ -120,7 +120,7 @@ fn decoded(units: &[Vec<u8>]) -> Vec<DecoderCall> {
 }
 
 /// A capability set that offers AVC444 and allows a protocol reset.
-fn with_avc444() -> CapabilitySet {
+pub(super) fn with_avc444() -> CapabilitySet {
     CapabilitySet::V10_7 {
         flags: CapabilitiesV107Flags::SMALL_CACHE,
     }

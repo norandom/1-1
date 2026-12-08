@@ -40,10 +40,9 @@ use super::display_path::*;
 use super::import::Importer;
 use super::native_layer::{Geometry, LayerTarget, SurfaceSource, Wake};
 use super::session_picture::{
-    self, GpuWait, Imports, ReadFailure, SessionPicture, SessionPictureError,
+    self, Converters, GpuWait, Imports, ReadFailure, SessionPicture, SessionPictureError,
 };
 use super::shared_frame::{Damage, ReadBackError, ReadBackRequest, SharedFrame, Update};
-use super::yuv::YuvConverter;
 
 /// A rectangle in floating point (CSS pixels or remote pixels).
 #[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
@@ -430,11 +429,12 @@ struct Frames {
     /// Whether the visible session's own picture changed while the window
     /// had no size ([`Self::drain`]); the next pass presents it, untimed.
     unshown: Content,
-    /// One for all sessions: each conversion writes the converter's uniforms
-    /// and plane textures through the queue and submits before it returns,
-    /// so no conversion sees another's. Made on the first picture, so a
-    /// layer without H.264 pictures never builds its shader.
-    converter: Option<YuvConverter>,
+    /// One of each for all sessions: each conversion writes its converter's
+    /// uniforms and plane textures through the queue and submits before it
+    /// returns, so no conversion sees another's. Each is made on the first
+    /// picture that needs it, so a layer without H.264 pictures never builds
+    /// a shader.
+    converters: Converters,
     /// The sessions with pictures, by session id.
     sessions: HashMap<String, Session>,
     /// How a read-back waits for the GPU: [`session_picture::wait_for_gpu`];
@@ -839,7 +839,7 @@ impl Frames {
             shown: None,
             visible: None,
             unshown: Content::Unchanged,
-            converter: None,
+            converters: Converters::default(),
             sessions: HashMap::new(),
             wait_for_gpu: session_picture::wait_for_gpu,
             importer: Importer::new(super::import::Opened::import),
@@ -999,21 +999,25 @@ impl Frames {
             let taken = match self.sessions.get_mut(&id) {
                 Some(session) => {
                     let update = store.take_update();
-                    let converter = converter(&mut self.converter, &self.device);
                     session
                         .picture
-                        .apply(&self.device, &self.queue, converter, imports, &update)
+                        .apply(
+                            &self.device,
+                            &self.queue,
+                            &mut self.converters,
+                            imports,
+                            &update,
+                        )
                         .map_err(failed)?;
                     Some(Taken::of(&update))
                 }
                 None if store.has_queued_pictures() => {
                     let full = store.take_full();
                     let update = store.take_update();
-                    let converter = converter(&mut self.converter, &self.device);
                     let picture = SessionPicture::start(
                         &self.device,
                         &self.queue,
-                        converter,
+                        &mut self.converters,
                         imports,
                         &full,
                         &update,
@@ -1053,27 +1057,46 @@ impl Frames {
             return Ok(());
         }
         let Some(session) = self.sessions.get(id) else {
-            request.answer(Err(ReadBackError::NoPicture));
+            match request.avc444_surface() {
+                Some(_) => request.answer_avc444(Err(ReadBackError::NoPicture)),
+                None => request.answer(Err(ReadBackError::NoPicture)),
+            }
             return Ok(());
         };
-        let read = session.picture.read(
-            &self.device,
-            &self.queue,
-            request.rects(),
-            self.wait_for_gpu,
-        );
-        match read {
-            Ok(pixels) => request.answer(Ok(pixels)),
-            Err(ReadFailure::Refused(reason)) => request.answer(Err(ReadBackError::Gpu(reason))),
-            Err(ReadFailure::DeviceLost(reason)) => {
-                request.answer(Err(ReadBackError::Gpu(reason.clone())));
-                return Err(SessionFailure {
-                    session: id.to_owned(),
-                    error: SessionPictureError::DeviceLost(reason),
-                });
+        // A 4:4:4 picture (task 4.2), or the pixels shown.
+        let lost = match request.avc444_surface() {
+            Some(surface) => {
+                let read = session.picture.read_avc444(
+                    &self.device,
+                    &self.queue,
+                    surface,
+                    self.wait_for_gpu,
+                );
+                let (answer, lost) = answer_of(read);
+                request.answer_avc444(
+                    answer.and_then(|texels| texels.ok_or(ReadBackError::NoPicture)),
+                );
+                lost
             }
+            None => {
+                let read = session.picture.read(
+                    &self.device,
+                    &self.queue,
+                    request.rects(),
+                    self.wait_for_gpu,
+                );
+                let (answer, lost) = answer_of(read);
+                request.answer(answer);
+                lost
+            }
+        };
+        match lost {
+            Some(reason) => Err(SessionFailure {
+                session: id.to_owned(),
+                error: SessionPictureError::DeviceLost(reason),
+            }),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Clears `target` to the page's background, draws what the pass left
@@ -1233,12 +1256,16 @@ impl Drop for Frames {
     }
 }
 
-/// The converter, made on the first picture of any session.
-fn converter<'a>(
-    slot: &'a mut Option<YuvConverter>,
-    device: &wgpu::Device,
-) -> &'a mut YuvConverter {
-    slot.get_or_insert_with(|| YuvConverter::new(device, session_picture::FORMAT))
+/// What a read-back from the GPU gives its waiter, and the reason when the
+/// device was lost meanwhile (the pass then fails, and the layer ends).
+fn answer_of<T>(read: Result<T, ReadFailure>) -> (Result<T, ReadBackError>, Option<String>) {
+    match read {
+        Ok(read) => (Ok(read), None),
+        Err(ReadFailure::Refused(reason)) => (Err(ReadBackError::Gpu(reason)), None),
+        Err(ReadFailure::DeviceLost(reason)) => {
+            (Err(ReadBackError::Gpu(reason.clone())), Some(reason))
+        }
+    }
 }
 
 #[cfg(test)]

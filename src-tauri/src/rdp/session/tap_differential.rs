@@ -931,9 +931,11 @@ fn an_avc444_stream_acts_the_same_with_and_without_the_tap() {
         first.observation.picture_path,
         Some(PicturePath::CpuConversion)
     );
+    // The pair has no frame store: AVC444 takes the GPU like AVC420 since
+    // task 4.2, so the reason is the store's absence.
     assert_eq!(
         first.observation.picture_path_reason.as_deref(),
-        Some("AVC444 is not converted on the GPU yet")
+        Some("the session has no frame store on the native layer")
     );
     assert_eq!(first.h264.frames(PicturePath::CpuConversion), 1);
     assert!(first.activity.bitmap_delivered);
@@ -1536,6 +1538,117 @@ fn an_avc420_stream_on_the_native_layer_is_shown_from_the_gpu_as_upstream_shows_
     assert_eq!(checked.mismatches, Vec::<usize>::new());
 }
 
+// Task 4.2 at the session: a host set to AVC444 asking for the GPU on the
+// native layer. Both views of every update go to the GPU together, the
+// session shows upstream alone's image after every PDU and at every take of
+// the render side, the details name AVC444 and conversion on the GPU, and
+// the summary counts the frames under that path; a frame with an update the
+// GPU declines (too many rectangles) counts under the CPU, and the next
+// one under the GPU again, the 4:4:4 picture handed over both ways.
+#[test]
+fn an_avc444_stream_on_the_native_layer_is_shown_from_the_gpu_as_upstream_shows_it() {
+    let mut pair = GpuPair::new(|| avc444_asking_for_the_gpu(StreamDecoder { pictures: 0 }));
+    assert_eq!(
+        pair.gpu.policy.observation().picture_path,
+        Some(PicturePath::GpuConversion)
+    );
+    assert_eq!(
+        pair.gpu.policy.observation().picture_path_reason.as_deref(),
+        Some("chosen with ONE_ONE_H264_PICTURE")
+    );
+    pair.open(&ironrdp_egfx::pdu::CapabilitySet::V10_7 {
+        flags: ironrdp_egfx::pdu::CapabilitiesV107Flags::SMALL_CACHE,
+    });
+    pair.gfx(&[reset(W, H), create_surface(1, W, H), map_to_output(1)]);
+    let unit = |n: u8| vec![0, 0, 0, 1, 0x65, n];
+    let all = [full_rect(W, H)];
+
+    let (upstream, gpu) = pair.frame(
+        1,
+        vec![avc444_wire(
+            Codec1Type::Avc444v2,
+            Views::Both {
+                main: (&all, &unit(1)),
+                auxiliary: (&all, &unit(2)),
+            },
+        )],
+    );
+    assert_eq!(upstream.regions, vec![whole(W, H)]);
+    assert_eq!(gpu.observation.codecs, ["avc444v2"]);
+    assert_eq!(gpu.h264.frames(PicturePath::GpuConversion), 1);
+    assert_eq!(gpu.h264.frames(PicturePath::CpuConversion), 0);
+    assert!(gpu.activity.bitmap_delivered, "a decoded picture");
+
+    let partial = [rect(8, 8, 32, 22), rect(40, 40, 24, 24)];
+    pair.frame(
+        2,
+        vec![
+            GfxPdu::WireToSurface1(sub_rect_clearcodec_wire([5, 6, 7], 0, 0, 16, 16)),
+            avc444_wire(Codec1Type::Avc444v2, Views::Luma(&partial, &unit(3))),
+            uncompressed_wire(1, &solid_rgba(8, 8, [240, 9, 130]), rect(36, 36, 8, 8)),
+            avc444_wire(
+                Codec1Type::Avc444v2,
+                Views::Chroma(&[rect(0, 20, 64, 20)], &unit(4)),
+            ),
+        ],
+    );
+    // A reader of what the store has: read back.
+    let (upstream, gpu) = pair.frame(
+        3,
+        vec![GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+            source_surface_id: 1,
+            destination_surface_id: 1,
+            source_rectangle: rect(8, 8, 16, 16),
+            destination_points: vec![Point { x: 44, y: 2 }],
+        })],
+    );
+    assert_eq!(gpu.h264.read_backs(), 1);
+    assert_eq!(gpu.image, upstream.image, "every held pixel was paid back");
+    assert_eq!(gpu.h264.frames(PicturePath::GpuConversion), 2);
+
+    // An update the GPU declines: the 4:4:4 picture comes back (one more
+    // read-back), the frame counts under the CPU; the next goes back.
+    let many: Vec<ExclusiveRectangle> = (0..65)
+        .map(|i| {
+            let (x, y) = ((i % 8) * 8, (i / 8 % 8) * 8);
+            rect(x, y, 5, 3)
+        })
+        .collect();
+    let (_, gpu) = pair.frame(
+        4,
+        vec![avc444_wire(
+            Codec1Type::Avc444v2,
+            Views::Both {
+                main: (&many, &unit(5)),
+                auxiliary: (&many, &unit(6)),
+            },
+        )],
+    );
+    assert_eq!(gpu.h264.read_backs(), 2, "the 4:4:4 picture read back");
+    assert_eq!(gpu.h264.frames(PicturePath::CpuConversion), 1);
+    let (_, gpu) = pair.frame(
+        5,
+        vec![avc444_wire(
+            Codec1Type::Avc444v2,
+            Views::Both {
+                main: (&partial, &unit(7)),
+                auxiliary: (&all, &unit(8)),
+            },
+        )],
+    );
+    assert_eq!(gpu.h264.frames(PicturePath::GpuConversion), 3);
+    assert_eq!(
+        gpu.observation.picture_path,
+        Some(PicturePath::GpuConversion),
+        "still on the GPU"
+    );
+
+    pair.model.stop();
+    let checked = pair.model.state.lock().unwrap();
+    assert!(checked.takes >= 6, "{} takes", checked.takes);
+    assert_eq!(checked.mismatches, Vec::<usize>::new());
+}
+
 /// An access unit of a picture [`StreamDecoder`] decodes.
 fn unit(n: u8) -> Vec<u8> {
     vec![0, 0, 0, 1, 0x65, n]
@@ -1700,6 +1813,311 @@ fn a_hardware_decoders_pictures_go_without_a_copy_and_the_details_say_so() {
     );
     assert_eq!(connection.policy.h264_counts().read_backs(), 0);
     drop(render);
+}
+
+/// Upstream's H.264 decoder of planes made of a picture decoder that hands
+/// over planes (the hardware decoder after `use_planes`), for a reference
+/// connection that upstream alone serves (task 4.2).
+#[cfg(windows)]
+struct PlanesAsH264(Box<dyn crate::rdp::h264::picture::PictureDecoder>);
+
+#[cfg(windows)]
+impl ironrdp_egfx::decode::H264Decoder for PlanesAsH264 {
+    fn decode(
+        &mut self,
+        _data: &[u8],
+    ) -> ironrdp_egfx::decode::DecoderResult<ironrdp_egfx::decode::DecodedFrame> {
+        Err(ironrdp_egfx::decode::DecoderError::msg("planes only"))
+    }
+
+    fn decode_yuv420(
+        &mut self,
+        data: &[u8],
+    ) -> ironrdp_egfx::decode::DecoderResult<ironrdp_egfx::decode::Yuv420Frame> {
+        match self.0.decode(data)? {
+            crate::renderer::picture::Picture::Planes(frame) => {
+                crate::renderer::session_picture::model::upstream_view(&frame)
+                    .map_err(|error| ironrdp_egfx::decode::DecoderError::msg(error.to_string()))
+            }
+            crate::renderer::picture::Picture::Surface(_) => Err(
+                ironrdp_egfx::decode::DecoderError::msg("a surface, planes expected"),
+            ),
+        }
+    }
+
+    fn supports_yuv420(&self) -> bool {
+        true
+    }
+
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+}
+
+/// Spec rdp-h264-zero-copy, task 4.2, Windows, the highest level short of a
+/// host, as `a_hardware_decoders_pictures_go_without_a_copy_and_the_details_say_so`
+/// for AVC420: a session on the native layer whose host is set to AVC444,
+/// started with `ONE_ONE_H264_PICTURE=nocopy`, on a machine with a hardware
+/// H.264 decoder, gets `stream` (AVC444 or AVC444v2, both views, luma only
+/// and chroma only, made with Cisco's encoder). The connection's search
+/// makes the system's decoder on the layer's adapter and advertises AVC444,
+/// the user's choice; the tap owns the decoder, which decodes both views of
+/// every update, and sends both surfaces of an update to the session's frame
+/// store; the render thread's passes import them and apply them to the
+/// surface's 4:4:4 picture. After every frame the details say "no copy" and
+/// name the hardware decoder, no import failed, the frames count under no
+/// copy, and the session's picture, read back from the GPU, is byte for byte
+/// what upstream alone paints with the same decoder's planes (which equal
+/// Cisco's, `media_foundation::avc444_tests`). Skipped only where the
+/// machine has no hardware decoder (`ONE_ONE_REQUIRE_HW_H264=1` fails then).
+#[cfg(windows)]
+fn a_hardware_decoders_avc444_session_shows_upstreams_picture(
+    stream: &crate::rdp::h264::media_foundation::avc444_streams::Stream,
+    name: &str,
+) {
+    use crate::rdp::codec_policy::CodecPolicy;
+    use crate::rdp::h264::connection::{H264Details, NotOffered, ReadyDecoder};
+    use crate::rdp::h264::media_foundation::testing::hardware_decoder_or_skip;
+    use crate::rdp::h264::picture::{FrameStore, PictureDecoder};
+    use crate::renderer::display_path::{Path, RenderAdapter};
+    use crate::renderer::gpu::stand_in::{GpuImports, GpuServer};
+    use crate::renderer::session_picture::testing::{
+        assert_read_back, gpu_on, output_rect, output_region,
+    };
+
+    let Some((adapter, mut reference_decoder)) = hardware_decoder_or_skip() else {
+        return;
+    };
+    let hardware = reference_decoder.name().to_owned();
+    reference_decoder.use_planes();
+    let graphics = graphics_in_force(
+        GraphicsChoice::Avc444,
+        || Err(NotOffered::NotInstalled),
+        PictureConditions {
+            display: Path::Native,
+            requested: PictureOverride::NoCopy,
+            adapter: RenderAdapter::Luid(adapter.luid),
+            store: FrameStore::Present,
+            ..PictureConditions::canvas()
+        },
+    );
+    assert_eq!(
+        graphics.h264,
+        Some(H264Details::Decoder(hardware.clone())),
+        "{name}: the search made the hardware decoder"
+    );
+    assert_eq!(
+        graphics.codecs,
+        CodecPolicy::new(GraphicsChoice::Avc444),
+        "{name}: AVC444 advertised, the user's choice"
+    );
+    let reference_graphics = graphics_in_force(
+        GraphicsChoice::Avc444,
+        || {
+            Ok(ReadyDecoder {
+                name: "reference".into(),
+                decoder: Box::new(PlanesAsH264(Box::new(reference_decoder))),
+            })
+        },
+        PictureConditions::canvas(),
+    );
+    let (width, height) = stream.surface;
+    let store = SharedFrame::new(u32::from(width), u32::from(height));
+    let (device, queue) = gpu_on(adapter.luid);
+    let render = GpuServer::on_device(&store, GpuImports::AsThePlatform, device, queue);
+    let mut connection = Connection::on_store(graphics, &store);
+    let mut reference = Connection::new(reference_graphics, GraphicsProcessor::Upstream);
+    let observation = connection.policy.observation();
+    assert_eq!(
+        observation.picture_path,
+        Some(PicturePath::NoCopy),
+        "{name}"
+    );
+    assert_eq!(observation.decoder.as_deref(), Some(hardware.as_str()));
+
+    let (mut compressor, mut reference_compressor) = (Compressor::new(), Compressor::new());
+    // The frames of one graphics message: a large one (an IDR picture of a
+    // large surface) goes in pieces, `DataFirst` then `Data`, as a host
+    // sends it, each piece in a frame of its own, within the 16 KiB an MCS
+    // length takes without fragments.
+    let message = |compressor: &mut Compressor, pdus: &[GfxPdu]| -> Vec<Vec<u8>> {
+        const PIECE: usize = 15 * 1024;
+        let mut buf = WriteBuf::new();
+        for pdu in pdus {
+            encode_buf(pdu, &mut buf).expect("GfxPdu encodes");
+        }
+        let wrapped = compress_and_wrap_egfx(buf.filled(), compressor, CompressionMode::Auto)
+            .expect("zgfx wrap");
+        if wrapped.len() <= PIECE {
+            return vec![dvc_frame(&DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(
+                DataPdu::new(GFX_DVC_CHANNEL_ID, wrapped),
+            )))];
+        }
+        let total = u32::try_from(wrapped.len()).expect("a message within 4 GiB");
+        wrapped
+            .chunks(PIECE)
+            .enumerate()
+            .map(|(index, piece)| {
+                let data = match index {
+                    0 => DrdynvcDataPdu::DataFirst(ironrdp_dvc::pdu::DataFirstPdu::new(
+                        GFX_DVC_CHANNEL_ID,
+                        total,
+                        piece.to_vec(),
+                    )),
+                    _ => DrdynvcDataPdu::Data(DataPdu::new(GFX_DVC_CHANNEL_ID, piece.to_vec())),
+                };
+                dvc_frame(&DrdynvcServerPdu::Data(data))
+            })
+            .collect()
+    };
+    let mut send = |connection: &mut Connection, reference: &mut Connection, pdus: &[GfxPdu]| {
+        let frames = message(&mut compressor, pdus);
+        let mut steps = frames
+            .iter()
+            .map(|frame| {
+                let step = connection.process(Action::X224, frame);
+                connection.present(&store, step.plan.as_ref());
+                step
+            })
+            .collect::<Vec<_>>();
+        let reference_frames = message(&mut reference_compressor, pdus);
+        let mut reference_steps = reference_frames
+            .iter()
+            .map(|frame| reference.process(Action::X224, frame))
+            .collect::<Vec<_>>();
+        (
+            steps.pop().expect("a frame"),
+            reference_steps.pop().expect("a frame"),
+        )
+    };
+    let create = dvc_frame(&DrdynvcServerPdu::Create(CreateRequestPdu::new(
+        GFX_DVC_CHANNEL_ID,
+        CHANNEL_NAME.to_owned(),
+    )));
+    connection.process(Action::X224, &create);
+    reference.process(Action::X224, &create);
+    send(
+        &mut connection,
+        &mut reference,
+        &[GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu(
+            RawCapabilitySet::from(&ironrdp_egfx::pdu::CapabilitySet::V10_7 {
+                flags: ironrdp_egfx::pdu::CapabilitiesV107Flags::SMALL_CACHE,
+            }),
+        ))],
+    );
+    send(
+        &mut connection,
+        &mut reference,
+        &[
+            reset(width, height),
+            create_surface(1, width, height),
+            map_to_output(1),
+        ],
+    );
+
+    let whole = [output_rect(0, 0, u32::from(width), u32::from(height))];
+    for (index, update) in stream.updates.iter().enumerate() {
+        let frame_id = u32::try_from(index).expect("a few frames") + 1;
+        let wire = GfxPdu::WireToSurface1(WireToSurface1Pdu {
+            surface_id: 1,
+            codec_id: stream.codec,
+            pixel_format: PixelFormat::XRgb,
+            destination_rectangle: rect(0, 0, width, height),
+            bitmap_data: update.bitmap(),
+        });
+        let (step, reference_step) = send(
+            &mut connection,
+            &mut reference,
+            &framed(frame_id, vec![wire]),
+        );
+        let step_name = format!("{name}, frame {frame_id}");
+        assert_eq!(
+            step.observation.picture_path,
+            Some(PicturePath::NoCopy),
+            "{step_name}"
+        );
+        assert_eq!(
+            step.observation.decoder.as_deref(),
+            Some(hardware.as_str()),
+            "{step_name}"
+        );
+        assert_eq!(
+            step.h264.frames(PicturePath::NoCopy),
+            u64::from(frame_id),
+            "{step_name}: every frame without a copy"
+        );
+        assert_eq!(step.dropped, Some(0), "{step_name}");
+        assert_eq!(reference_step.dropped, Some(0), "{step_name}");
+        let shown = store
+            .read_back(&output_region(&whole), std::time::Duration::from_secs(10))
+            .unwrap_or_else(|error| panic!("{step_name}: read back: {error}"));
+        assert_read_back(
+            &shown,
+            &whole,
+            (u32::from(width), u32::from(height)),
+            &reference_step.image.0,
+            &step_name,
+        );
+        assert_eq!(store.import_failure(), None, "{step_name}: imported");
+    }
+    let observation = connection.policy.observation();
+    assert_eq!(observation.picture_path, Some(PicturePath::NoCopy));
+    assert_eq!(
+        observation.picture_path_reason.as_deref(),
+        Some("chosen with ONE_ONE_H264_PICTURE")
+    );
+    assert_eq!(
+        observation.codecs,
+        [match stream.codec {
+            Codec1Type::Avc444 => "avc444",
+            _ => "avc444v2",
+        }]
+    );
+    // Every frame was read back by the test, none by the tap.
+    assert_eq!(connection.policy.h264_counts().read_backs(), 0);
+    drop(render);
+}
+
+// The two fixtures: AVC444 at 70x50 (views of the padded size) and AVC444v2
+// at 74x42 (views cropped to the surface).
+#[cfg(windows)]
+#[test]
+fn a_hardware_decoders_avc444_pictures_go_without_a_copy_and_the_details_say_so() {
+    use crate::rdp::h264::media_foundation::avc444_streams::{
+        AVC444_70X50, AVC444V2_74X42, Stream,
+    };
+    a_hardware_decoders_avc444_session_shows_upstreams_picture(
+        &Stream::parse(AVC444_70X50),
+        "avc444-70x50",
+    );
+    a_hardware_decoders_avc444_session_shows_upstreams_picture(
+        &Stream::parse(AVC444V2_74X42),
+        "avc444v2-74x42",
+    );
+}
+
+// The larger streams in `ONE_ONE_AVC444_STREAMS`: the user's session size
+// (3150x1305, AVC444v2) and 1920x1080 with views of 1080 and 1088 rows.
+#[cfg(windows)]
+#[test]
+#[ignore = "needs ONE_ONE_AVC444_STREAMS, the larger streams of the scratch tool"]
+fn a_hardware_decoders_avc444_pictures_of_the_larger_streams_show_upstreams_picture() {
+    use crate::rdp::h264::media_foundation::avc444_streams::{STREAMS_ENV, Stream};
+    let dir = std::env::var_os(STREAMS_ENV).expect("ONE_ONE_AVC444_STREAMS names the streams");
+    let mut tested = 0;
+    for entry in std::fs::read_dir(dir).expect("a directory") {
+        let path = entry.expect("an entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("a444") {
+            continue;
+        }
+        let stream = Stream::parse(&std::fs::read(&path).expect("readable"));
+        a_hardware_decoders_avc444_session_shows_upstreams_picture(
+            &stream,
+            &path.display().to_string(),
+        );
+        tested += 1;
+    }
+    assert!(tested > 0, "streams found");
 }
 
 /// A session on the native layer whose host is set to AVC420 and asks for
@@ -2677,18 +3095,19 @@ async fn pixels_the_render_thread_lost_on_an_idle_host_are_asked_for() {
 // usable.
 #[test]
 fn a_refused_push_leaves_the_store_usable() {
-    use crate::renderer::picture::{OutputPoint, Picture, PictureOp, View};
+    use crate::renderer::picture::{Avc420Op, OutputPoint, Picture, PictureOp};
     use crate::renderer::session_picture::testing::{i420, surface_rect};
     use crate::renderer::shared_frame::MAX_QUEUED_PICTURES;
     let store = SharedFrame::new(u32::from(W), u32::from(H));
     let image = DecodedImage::new(ImageFormat::RgbA32, W, H);
     let picture = Arc::new(Picture::Planes(i420(u32::from(W), u32::from(H), 1)));
     let ops = (0..=MAX_QUEUED_PICTURES)
-        .map(|_| PictureOp {
-            picture: Arc::clone(&picture),
-            view: View::Avc420,
-            surface_origin: OutputPoint { x: 0, y: 0 },
-            rects: vec![surface_rect(0, 0, 8, 8)],
+        .map(|_| {
+            PictureOp::Avc420(Avc420Op {
+                picture: Arc::clone(&picture),
+                surface_origin: OutputPoint { x: 0, y: 0 },
+                rects: vec![surface_rect(0, 0, 8, 8)],
+            })
         })
         .collect();
     let pictures = crate::rdp::egfx::StorePictures {

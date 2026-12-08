@@ -67,6 +67,18 @@
 //! the decoder's samples equal Cisco's bit for bit (the probe, and the
 //! stream test here), so they mean what Cisco's mean.
 //!
+//! AVC444 (task 4.2): the two views of an update are one H.264 stream whose
+//! pictures alternate, main and auxiliary (MS-RDPEGFX 2.2.4.5; upstream's
+//! `decode_avc444` and FreeRDP decode both with one decoder, so a P picture
+//! of one view may refer to one of the other), so this one decoder decodes
+//! both, main first, as it decodes AVC420. In low-latency mode it gives one
+//! picture per access unit for such a stream too, equal to Cisco's
+//! (`tests::avc444`, on streams made with Cisco's encoder from a 4:4:4
+//! picture split by upstream's own `Yuv444Frame::split`). Each view's
+//! picture has the visible size of its stream, as Cisco's (the minimum
+//! display aperture), which the 4:4:4 picture's last macroblock row depends
+//! on.
+//!
 //! All `unsafe` of the decoder is in this module's files, behind safe
 //! functions, each block with its `// SAFETY:` comment.
 
@@ -93,6 +105,10 @@ mod mfplat;
 mod pool;
 mod transform;
 
+#[cfg(test)]
+pub(crate) mod avc444_streams;
+#[cfg(test)]
+mod avc444_tests;
 #[cfg(test)]
 pub(crate) mod testing;
 #[cfg(test)]

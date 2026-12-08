@@ -52,7 +52,7 @@ use ironrdp_session::SessionResult;
 use ironrdp_session::image::DecodedImage;
 
 use crate::rdp::h264::picture::{GpuExit, PictureDecoder, PictureOutput};
-use crate::renderer::picture::Picture;
+use crate::renderer::picture::{Picture, SurfaceId};
 use crate::renderer::shared_frame::QueueFull;
 
 mod avc444;
@@ -61,6 +61,12 @@ mod cpu;
 mod gpu;
 
 pub use gpu::{PictureSink, StorePictures, Unpaid};
+
+/// Upstream's views of an AVC444 update and its rules for them, for the CPU
+/// model of the render side (task 4.2), which applies them as the CPU mode
+/// does.
+#[cfg(test)]
+pub(crate) use avc444::Views as Avc444Views;
 
 /// Capacity of the decompressed-message buffer kept between messages; the
 /// upstream client keeps the same.
@@ -591,6 +597,25 @@ impl GfxTap {
         self.gpu.as_ref().map_or(0, gpu::GpuMode::read_backs_asked)
     }
 
+    /// The GPU mode's budget for 4:4:4 pictures, for tests.
+    #[cfg(test)]
+    pub(super) fn set_avc444_budget(&mut self, bytes: usize) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_avc444_budget(bytes);
+        }
+    }
+
+    /// Whether the GPU holds AVC444 surface `surface_id`'s 4:4:4 picture
+    /// (task 4.2), for tests; and whether the CPU mode holds one.
+    #[cfg(test)]
+    pub(super) fn avc444_held(&self, surface_id: u16) -> (bool, bool) {
+        let on_gpu = self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.holds_avc444(SurfaceId(surface_id)));
+        (on_gpu, self.avc444.holds(surface_id))
+    }
+
     /// The upstream client, for `composite_graphics_pipeline`.
     pub fn pipeline_mut(&mut self) -> &mut GraphicsPipelineClient {
         &mut self.upstream.client
@@ -652,7 +677,13 @@ impl GfxTap {
         // to the id.
         let channel_id = self.channel_id.unwrap_or_default();
         // Uncompressed updates have no replies.
-        let left = gpu.leave(&mut self.upstream, channel_id, why, &mut Vec::new());
+        let left = gpu.leave(
+            &mut self.upstream,
+            &mut self.avc444,
+            channel_id,
+            why,
+            &mut Vec::new(),
+        );
         #[cfg(test)]
         if left.is_ok() && self.pay_backs == PayBacks::Refused {
             return Err(ironrdp_pdu::pdu_other_err!("a pay-back refused by a test"));
@@ -708,9 +739,13 @@ impl GfxTap {
         replies
     }
 
-    /// Drops the AVC444 pictures upstream dropped since the last call.
+    /// Drops the AVC444 pictures upstream dropped since the last call, the
+    /// CPU mode's and the GPU's (task 4.2).
     fn follow_releases(&mut self) {
         let released = std::mem::take(&mut *lock(&self.released));
+        if let Some(gpu) = &mut self.gpu {
+            gpu.release_avc444(&released);
+        }
         self.avc444.release(released);
     }
 
@@ -779,7 +814,19 @@ impl GfxTap {
         let Some(gpu) = &self.gpu else {
             return Ok(());
         };
-        let care = gpu.care(&pdu);
+        // A mapping may show a surface the run creates over held pixels of
+        // another: the bookkeeping knows that surface's size only once the
+        // run is followed, so the run goes first and the care is asked then
+        // (found with task 4.2; mappings are rare).
+        let care = if gpu.needs_the_run_followed(&pdu) && !run.pdus.is_empty() {
+            self.forward_run(channel_id, run, span.start, replies)?;
+            match &self.gpu {
+                Some(gpu) => gpu.care(&pdu),
+                None => return Ok(()),
+            }
+        } else {
+            gpu.care(&pdu)
+        };
         if !care.is_needed() {
             run.pdus.push(pdu);
             return Ok(());
@@ -884,7 +931,13 @@ impl GfxTap {
             return Ok(());
         };
         let channel_id = self.channel_id.unwrap_or_default();
-        gpu.leave(&mut self.upstream, channel_id, why, replies)
+        gpu.leave(
+            &mut self.upstream,
+            &mut self.avc444,
+            channel_id,
+            why,
+            replies,
+        )
     }
 
     /// Takes over the H.264 update `pdu` where upstream alone would decode
@@ -994,11 +1047,12 @@ impl GfxTap {
     }
 
     /// Decodes the AVC444 or AVC444v2 update `pdu` (auxiliary view in
-    /// `layout`) to a surface of `surface` size, combines its views into the
+    /// `layout`) to a surface of `surface` size and sends its views to the
+    /// GPU where it can (GPU mode, task 4.2), or else combines them into the
     /// surface's picture and writes what upstream's `decode_avc444` paints:
-    /// each rectangle converted by the picture's own `to_rgba`. AVC444
-    /// always takes the CPU mode (until task 4.2); in the GPU mode its
-    /// rectangles are writers of held pixels.
+    /// each rectangle converted by the picture's own `to_rgba`. In the GPU
+    /// mode, an update that takes the CPU mode writes over held pixels, and
+    /// takes the surface's 4:4:4 picture back from the GPU first.
     fn take_avc444(
         &mut self,
         channel_id: u32,
@@ -1007,15 +1061,15 @@ impl GfxTap {
         layout: Avc444Layout,
         replies: &mut Vec<DvcMessage>,
     ) -> PduResult<Handling> {
-        let views = {
+        let decoded = {
             let mut decoder = lock(&self.decoder);
             let Some(decoder) = decoder.as_mut() else {
                 return Ok(Handling::Upstream);
             };
-            avc444::Views::decode(decoder.as_mut(), &pdu.bitmap_data)
+            avc444::Decoded::decode(decoder.as_mut(), &pdu.bitmap_data)
         };
-        let views = match views {
-            Ok(views) => views,
+        let decoded = match decoded {
+            Ok(decoded) => decoded,
             Err(why) => {
                 self.drop_update(pdu, &why);
                 return Ok(Handling::Dropped);
@@ -1023,12 +1077,39 @@ impl GfxTap {
         };
         // The pictures upstream dropped before it would meet this update.
         self.follow_releases();
+        let declined = match &mut self.gpu {
+            Some(gpu) => match gpu.offer_avc444(pdu, surface, layout, &decoded, &mut self.avc444) {
+                gpu::Avc444Offer::Taken => return Ok(Handling::OnGpu),
+                gpu::Avc444Offer::Declined(why) => {
+                    log::trace!(
+                        "AVC444 update of surface {} converted on the CPU: {why:?}",
+                        pdu.surface_id
+                    );
+                    Some(why)
+                }
+            },
+            None => None,
+        };
+        let views = match decoded.into_upstream() {
+            Ok(views) => views,
+            Err(why) => {
+                // Dropped as upstream drops it: the 4:4:4 picture stays
+                // where it is.
+                self.drop_update(pdu, &why);
+                return Ok(Handling::Dropped);
+            }
+        };
         // The rectangles it paints, written as the CPU mode writes; held
-        // pixels they would cut too finely are paid back first.
+        // pixels they would cut too finely are paid back first, and the
+        // surface's 4:4:4 picture comes back from the GPU.
         let painted = views.painted(surface);
-        let pay_first = self.gpu.as_ref().map_or_else(Vec::new, |gpu| {
-            gpu.before_cpu_write(pdu.surface_id, &painted, None)
-        });
+        let pay_first = match &mut self.gpu {
+            Some(gpu) => {
+                gpu.take_back_avc444(SurfaceId(pdu.surface_id), &mut self.avc444);
+                gpu.before_cpu_write(pdu.surface_id, &painted, declined)
+            }
+            None => Vec::new(),
+        };
         self.pay_back_surfaces(channel_id, &pay_first, replies)?;
         let frame = match self.avc444.frame(pdu.surface_id, surface) {
             Ok(frame) => frame,
@@ -1284,6 +1365,8 @@ impl DvcClientProcessor for GfxTap {}
 
 #[cfg(test)]
 mod avc420_tests;
+#[cfg(test)]
+mod avc444_gpu_streams;
 #[cfg(test)]
 mod avc444_tests;
 #[cfg(test)]

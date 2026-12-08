@@ -24,19 +24,20 @@
 //! its own. The decoder's colour matrix is not read: upstream converts
 //! AVC444 with MS-RDPEGFX's fixed transform whatever the decoder says, and
 //! so does the tap's CPU mode.
+//!
+//! The session's GPU picture keeps a state per AVC444 surface and applies
+//! the tap's AVC444 operations with one converter per device (task 4.2,
+//! `session_picture`); a state goes back to the CPU through a read-back of
+//! its texels ([`Avc444State::read`], [`upstream_frame`]).
 
-// The whole module waits for its first caller (task 4.2). Once every item
-// is used the expectation fails the build and must go; an item-level one
-// takes its place for anything still unused then.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tap draws AVC444 on the GPU from task 4.2")
-)]
+use std::fmt;
 
 use ironrdp_egfx::avc444::{Avc444Layout, Yuv444Frame};
 use ironrdp_egfx::decode::DecoderError;
 
 use super::picture::{OutputPoint, OutputRect, PictureSize, SurfaceRect};
+use super::session_picture::{GpuWait, ReadFailure, read_texture};
+use super::shared_frame::Avc444Texels;
 use super::yuv::{self, ChromaViews, PlaneError, PlaneViews, UploadedPlanes, YuvFrame};
 use areas::StateRect;
 
@@ -55,7 +56,7 @@ const UNIFORM_BYTES: usize = 48;
 /// A surface's 4:4:4 picture on the GPU, as upstream's `Yuv444Frame` holds
 /// it: the surface's size padded to whole macroblocks, Y in red, U in green,
 /// V in blue, alpha 0. Its texture can be copied from, which hands the
-/// picture back to upstream ([`Self::upstream_frame`]).
+/// picture back to upstream ([`Self::read`], [`upstream_frame`]).
 #[derive(Debug)]
 pub struct Avc444State {
     texture: wgpu::Texture,
@@ -66,13 +67,33 @@ pub struct Avc444State {
 
 /// A state cannot be made for a surface of this size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "a {width}x{height} surface has no 4:4:4 picture on the GPU (padded sides of 1 to {max} texels)"
-)]
-pub struct StateSizeError {
-    pub width: u16,
-    pub height: u16,
-    pub max: u32,
+pub enum StateSizeError {
+    /// A side of the surface is zero.
+    #[error("a {width}x{height} surface has no pixel for a 4:4:4 picture")]
+    Empty { width: u16, height: u16 },
+    /// A padded side exceeds the GPU's largest texture.
+    #[error(
+        "a {width}x{height} surface's 4:4:4 picture exceeds the GPU's largest texture \
+         (padded sides of at most {max} texels)"
+    )]
+    TooLarge { width: u16, height: u16, max: u32 },
+}
+
+/// Why texels do not make upstream's frame ([`upstream_frame`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HandOverError {
+    /// The texels are not the padded picture's size.
+    #[error("{got} bytes of 4:4:4 texels for a {width}x{height} surface, which needs {needed}")]
+    Length {
+        width: u16,
+        height: u16,
+        got: usize,
+        needed: usize,
+    },
+    /// Upstream refuses the views made of them (not reachable for texels of
+    /// the right length: their planes hold every row).
+    #[error("upstream refuses the 4:4:4 picture's views: {0}")]
+    Upstream(String),
 }
 
 impl Avc444State {
@@ -96,8 +117,11 @@ impl Avc444State {
             height: padded(height),
             depth_or_array_layers: 1,
         };
-        if width == 0 || height == 0 || size.width > max || size.height > max {
-            return Err(StateSizeError { width, height, max });
+        if width == 0 || height == 0 {
+            return Err(StateSizeError::Empty { width, height });
+        }
+        if size.width > max || size.height > max {
+            return Err(StateSizeError::TooLarge { width, height, max });
         }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("avc444-state"),
@@ -145,29 +169,57 @@ impl Avc444State {
 
     /// The state's texture: `Rgba8Uint`, the surface's size rounded up to
     /// multiples of 16, `COPY_SRC`.
+    #[cfg(test)]
     pub fn texture(&self) -> &wgpu::Texture {
         &self.texture
     }
 
     /// The surface's width and height.
+    #[cfg(test)]
     pub fn surface(&self) -> (u16, u16) {
         self.surface
     }
 
-    /// Upstream's frame holding the picture of this state, from `texels`,
-    /// its texture copied out as tight rows (four bytes a texel): the way
-    /// from the GPU back to the CPU mode. The frame's views are built from
-    /// the texels in the AVC444 layout and applied over the whole surface,
-    /// which writes every sample a view of upstream can write; the others
-    /// are never written on either side. The way there is
-    /// [`Avc444Converter::restore`].
+    /// The state's texels as they are once the GPU has done the work
+    /// submitted so far: the way from the GPU back to the CPU mode (task
+    /// 4.2), which [`upstream_frame`] turns into upstream's frame. Blocks
+    /// the calling (render) thread for one copy and one map, as a read-back
+    /// of a session picture does (`SessionPicture::read`).
     ///
     /// # Errors
     ///
-    /// When `texels` is not the texture's size.
-    pub fn upstream_frame(&self, texels: &[u8]) -> Result<Yuv444Frame, DecoderError> {
-        hand_over::frame_from_texels(self.surface, texels)
+    /// As a session picture's read-back: refused by the GPU, or the device
+    /// taken as lost while waiting, after which it must not be used again.
+    pub(super) fn read(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        wait: GpuWait,
+    ) -> Result<Avc444Texels, ReadFailure> {
+        let size = self.texture.size();
+        let whole = OutputRect::new(0, 0, size.width, size.height)
+            .ok_or_else(|| ReadFailure::Refused("a 4:4:4 picture without texels".to_owned()))?;
+        let mut pieces = read_texture(device, queue, &self.texture, &[whole], wait)?;
+        let texels = pieces.pop().map(|piece| piece.rgba).unwrap_or_default();
+        Ok(Avc444Texels {
+            surface: self.surface,
+            texels,
+        })
     }
+}
+
+/// Upstream's frame holding the 4:4:4 picture `texels` read back from a
+/// state ([`Avc444State::read`]): the way from the GPU back to the CPU mode.
+/// The frame's views are built from the texels in the AVC444 layout and
+/// applied over the whole surface, which writes every sample a view of
+/// upstream can write; the others are never written on either side. The
+/// way there is [`Avc444Converter::restore`].
+///
+/// # Errors
+///
+/// When the texels are not the padded picture's size.
+pub fn upstream_frame(texels: &Avc444Texels) -> Result<Yuv444Frame, HandOverError> {
+    hand_over::frame_from_texels(texels.surface, &texels.texels)
 }
 
 /// Where one view's planes are.
@@ -180,9 +232,19 @@ pub enum ViewPlanes<'a> {
     Memory(&'a YuvFrame),
 }
 
+impl fmt::Debug for ViewPlanes<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Gpu(views) => f.debug_tuple("Gpu").field(&views.visible).finish(),
+            Self::Memory(frame) => f.debug_tuple("Memory").field(&frame.visible()).finish(),
+        }
+    }
+}
+
 /// One view of an update: its picture and the update's region rectangles
 /// for it, in surface coordinates, as the wire has them (empty ones kept:
 /// upstream widens even those to chroma blocks).
+#[derive(Debug)]
 pub struct ViewUpdate<'a> {
     pub planes: ViewPlanes<'a>,
     pub rects: &'a [SurfaceRect],
@@ -190,6 +252,7 @@ pub struct ViewUpdate<'a> {
 
 /// The auxiliary view of an update and its packing, which the update's
 /// codec gives (AVC444: `V1`, AVC444v2: `V2`).
+#[derive(Debug)]
 pub struct AuxiliaryUpdate<'a> {
     pub layout: Avc444Layout,
     pub view: ViewUpdate<'a>,
@@ -199,6 +262,7 @@ pub struct AuxiliaryUpdate<'a> {
 /// applies, each present when the update carries it and it decoded (both,
 /// the main view alone for luma-only, the auxiliary view alone for
 /// chroma-only).
+#[derive(Debug)]
 pub struct Avc444Update<'a> {
     pub main: Option<ViewUpdate<'a>>,
     pub auxiliary: Option<AuxiliaryUpdate<'a>>,
@@ -217,7 +281,7 @@ pub enum RestoreError {
     #[error("upstream's 4:4:4 picture was not split: {0}")]
     Split(#[from] DecoderError),
     /// The views' planes were not uploaded.
-    #[error("{0}")]
+    #[error(transparent)]
     Planes(#[from] PlaneError),
 }
 
@@ -230,6 +294,15 @@ pub struct Avc444Converter {
     main_planes: Option<UploadedPlanes>,
     /// The same for the auxiliary view, which the same update can carry.
     auxiliary_planes: Option<UploadedPlanes>,
+}
+
+impl fmt::Debug for Avc444Converter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Avc444Converter")
+            .field("main_planes", &self.main_planes.is_some())
+            .field("auxiliary_planes", &self.auxiliary_planes.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Avc444Converter {
@@ -274,14 +347,34 @@ impl Avc444Converter {
         origin: OutputPoint,
         target: &wgpu::Texture,
     ) -> Result<(), PlaneError> {
-        self.record(device, queue, state, update, Some(Paint { origin, target }))
+        let Self {
+            passes,
+            main_planes,
+            auxiliary_planes,
+        } = self;
+        let slots = Slots {
+            main: main_planes,
+            auxiliary: auxiliary_planes,
+        };
+        record(
+            passes,
+            device,
+            queue,
+            state,
+            update,
+            slots,
+            Some(Paint { origin, target }),
+        )
     }
 
     /// Makes `state` hold `frame`'s picture, the CPU's (upstream's) picture
     /// of the same surface, without painting: the frame is split into two
     /// views (`Yuv444Frame::split`, the AVC444 layout) and both are applied
     /// over the whole surface, which writes every sample a view of upstream
-    /// can write. The way back is [`Avc444State::upstream_frame`].
+    /// can write. The way back is [`Avc444State::read`] and
+    /// [`upstream_frame`]. The views, of the padded size, go through
+    /// textures of their own, so the next update's planes from memory still
+    /// find theirs.
     ///
     /// # Errors
     ///
@@ -316,45 +409,67 @@ impl Avc444Converter {
                 },
             }),
         };
-        Ok(self.record(device, queue, state, update, None)?)
-    }
-
-    fn record(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        state: &mut Avc444State,
-        update: Avc444Update<'_>,
-        paint: Option<Paint<'_>>,
-    ) -> Result<(), PlaneError> {
-        let Avc444Update { main, auxiliary } = update;
-        let surface = state.surface;
-        // Planes in memory are uploaded before anything is recorded, so a
-        // refusal draws nothing.
-        let main = match main {
-            Some(view) => {
-                let planes = on_gpu(device, queue, view.planes, &mut self.main_planes)?;
-                Some(MainDraw::new(planes, view.rects, surface))
-            }
-            None => None,
+        let (mut main_slot, mut auxiliary_slot) = (None, None);
+        let slots = Slots {
+            main: &mut main_slot,
+            auxiliary: &mut auxiliary_slot,
         };
-        let auxiliary = match auxiliary {
-            Some(AuxiliaryUpdate { layout, view }) => {
-                let planes = on_gpu(device, queue, view.planes, &mut self.auxiliary_planes)?;
-                Some(AuxiliaryDraw::new(layout, planes, view.rects, surface))
-            }
-            None => None,
-        };
-        self.passes.encode(
+        Ok(record(
+            &self.passes,
             device,
             queue,
             state,
-            main.as_ref(),
-            auxiliary.as_ref(),
-            paint,
-        );
-        Ok(())
+            update,
+            slots,
+            None,
+        )?)
     }
+}
+
+/// Where an update's planes from memory are uploaded.
+struct Slots<'s> {
+    main: &'s mut Option<UploadedPlanes>,
+    auxiliary: &'s mut Option<UploadedPlanes>,
+}
+
+/// Uploads `update`'s planes from memory into `slots`, then records and
+/// submits the views' pass and, with `paint`, the conversion's.
+fn record(
+    passes: &Passes,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    state: &mut Avc444State,
+    update: Avc444Update<'_>,
+    slots: Slots<'_>,
+    paint: Option<Paint<'_>>,
+) -> Result<(), PlaneError> {
+    let Avc444Update { main, auxiliary } = update;
+    let surface = state.surface;
+    // Planes in memory are uploaded before anything is recorded, so a
+    // refusal draws nothing.
+    let main = match main {
+        Some(view) => {
+            let planes = on_gpu(device, queue, view.planes, slots.main)?;
+            Some(MainDraw::new(planes, view.rects, surface))
+        }
+        None => None,
+    };
+    let auxiliary = match auxiliary {
+        Some(AuxiliaryUpdate { layout, view }) => {
+            let planes = on_gpu(device, queue, view.planes, slots.auxiliary)?;
+            Some(AuxiliaryDraw::new(layout, planes, view.rects, surface))
+        }
+        None => None,
+    };
+    passes.encode(
+        device,
+        queue,
+        state,
+        main.as_ref(),
+        auxiliary.as_ref(),
+        paint,
+    );
+    Ok(())
 }
 
 /// `planes` as views on the GPU: themselves, or uploaded into `slot`;
@@ -754,7 +869,7 @@ fn v2_view_width(visible: PictureSize) -> u32 {
 }
 
 #[cfg(test)]
-mod reference;
+pub(crate) mod reference;
 
 #[cfg(test)]
 mod tests;

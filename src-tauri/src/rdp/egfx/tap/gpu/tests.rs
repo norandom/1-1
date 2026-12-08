@@ -183,7 +183,10 @@ fn completed_frames_are_handed_over_with_their_held_region() {
     gpu.after_forward(&end_frame());
     let taken = gpu.take_pictures().expect("a completed frame");
     assert_eq!(taken.ops.len(), 1);
-    assert_eq!(taken.ops[0].rects, [srect(0, 0, 16, 16)]);
+    assert_eq!(
+        crate::renderer::session_picture::testing::avc420(&taken.ops[0]).rects,
+        [srect(0, 0, 16, 16)]
+    );
     assert_eq!(held_rects(&taken.held), [output_rect(0, 0, 16, 16)]);
     assert!(gpu.take_pictures().is_none(), "taken once");
 
@@ -240,7 +243,19 @@ fn completed_frames_are_handed_over_with_their_held_region() {
         monitors: Vec::new(),
     }));
     let taken = gpu.take_pictures().expect("a reset");
-    assert!(taken.ops.is_empty() && taken.held.is_empty());
+    // No picture; the end of every 4:4:4 picture of AVC444 (task 4.2),
+    // which a reset drops, those of a connection before this one too.
+    assert!(
+        matches!(
+            taken.ops.as_slice(),
+            [PictureOp::Avc444Dropped(
+                crate::renderer::picture::Avc444Release::Every
+            )]
+        ),
+        "{:?}",
+        taken.ops
+    );
+    assert!(taken.held.is_empty());
     assert!(gpu.orphans().is_empty());
 }
 
@@ -1017,15 +1032,14 @@ fn a_picture_that_does_not_convert_for_a_pay_back_is_reported() {
     broken.y.truncate(10);
     let rects = vec![srect(0, 0, 16, 16)];
     gpu.held.hold(SurfaceId(1), &rects);
-    gpu.pending.push(Accepted {
-        surface: SurfaceId(1),
-        op: PictureOp {
+    gpu.pending.push(Accepted::update(
+        SurfaceId(1),
+        PictureOp::Avc420(Avc420Op {
             picture: Arc::new(Picture::Planes(broken)),
-            view: View::Avc420,
             surface_origin: OutputPoint { x: 0, y: 0 },
             rects: rects.clone(),
-        },
-    });
+        }),
+    ));
     gpu.pay_back(upstream, 0, SurfaceId(1), &mut Vec::new())
         .expect("nothing written");
     assert_eq!(

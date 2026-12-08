@@ -156,9 +156,9 @@ pub fn graphics_in_force_with(
 }
 
 /// The graphics of a connection whose hardware decoder was made: the host's
-/// H.264 codec is advertised (the search tries the hardware decoder for
-/// AVC420 alone), the details name the decoder, and the picture path follows
-/// what it hands over.
+/// H.264 codec is advertised, exactly as with the software decoder (AVC420,
+/// or AVC444 since task 4.2), the details name the decoder, and the picture
+/// path follows what it hands over.
 fn hardware_in_force(
     host: GraphicsChoice,
     decoder: Box<dyn PictureDecoder>,
@@ -975,11 +975,14 @@ pub(crate) mod tests {
         }
     }
 
-    // Task 7.2: AVC444 is not taken by the GPU yet (task 4.2), so a host set
-    // to AVC444 never gets a hardware decoder: the search is the one before
-    // step 2, whatever the conditions.
+    // Task 4.2: a host set to AVC444 gets the hardware decoder exactly where
+    // one set to AVC420 does (no copy the path, a frame store, an adapter),
+    // and the connection offers AVC444, the user's choice, as it does with
+    // Cisco's decoder: the client never offers a mode the user did not
+    // choose. Everywhere else, the default included, the search and its
+    // result are the ones before step 2.
     #[test]
-    fn a_host_set_to_avc444_gets_no_hardware_decoder() {
+    fn a_host_set_to_avc444_gets_the_hardware_decoder_where_no_copy_is_the_path() {
         for library in LIBRARIES {
             for conditions in [asking_for_no_copy()].into_iter().chain(every_condition()) {
                 let loaded = RefCell::new(Vec::new());
@@ -996,18 +999,43 @@ pub(crate) mod tests {
                     conditions,
                 );
                 let case = format!("{library:?} {conditions:?}");
-                assert_eq!(*asked.borrow(), 0, "{case}");
                 let before = software_in_force(
                     GraphicsChoice::Avc444,
                     cisco(library, &RefCell::new(Vec::new())),
                     conditions,
                 );
-                assert_eq!(summary(&in_force), summary(&before), "{case}");
+                match conditions.hardware_search(H264Codec::Avc444) {
+                    HardwareSearch::Try(_) => {
+                        assert_eq!(*asked.borrow(), 1, "{case}");
+                        assert!(loaded.borrow().is_empty(), "Cisco's untouched: {case}");
+                        assert_eq!(
+                            summary(&in_force),
+                            (
+                                CodecPolicy::new(GraphicsChoice::Avc444),
+                                Some(("hardware", "Fake hardware decoder".to_owned())),
+                                Some(H264Details::Decoder("Fake hardware decoder".into())),
+                                Some(choose_picture_path(
+                                    &conditions.facts(H264Codec::Avc444, PictureOutput::Surfaces)
+                                )),
+                            ),
+                            "{case}"
+                        );
+                        assert_eq!(
+                            in_force.picture.map(|picture| picture.path),
+                            Some(PicturePath::NoCopy),
+                            "{case}"
+                        );
+                    }
+                    HardwareSearch::Skip(_) => {
+                        assert_eq!(*asked.borrow(), 0, "{case}");
+                        assert_eq!(summary(&in_force), summary(&before), "{case}");
+                    }
+                }
             }
         }
         assert_eq!(
             asking_for_no_copy().hardware_search(H264Codec::Avc444),
-            HardwareSearch::Skip(Skipped::Avc444)
+            HardwareSearch::Try(RenderAdapter::Unnamed)
         );
     }
 

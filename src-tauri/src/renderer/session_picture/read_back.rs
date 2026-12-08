@@ -112,36 +112,53 @@ impl SessionPicture {
         rects: &[OutputRect],
         wait: GpuWait,
     ) -> Result<Vec<RectPixels>, ReadFailure> {
-        let (width, height) = self.size();
-        if let Some(rect) = rects
-            .iter()
-            .find(|rect| rect.right() > width || rect.bottom() > height)
-        {
-            return Err(ReadFailure::Refused(format!(
-                "{rect:?} reaches beyond the {width}x{height} picture"
-            )));
-        }
-        let plan = CopyPlan::new(rects);
-        if plan.copies.is_empty() {
-            return Ok(plan.crop(&[], rects));
-        }
-        let largest = device.limits().max_buffer_size;
-        if plan.size > largest {
-            return Err(ReadFailure::Refused(format!(
-                "a read-back of {} bytes exceeds the GPU's largest buffer of {largest} bytes",
-                plan.size
-            )));
-        }
-        let buffer = copy_to_buffer(device, queue, &self.texture, &plan)?;
-        map(device, &buffer, wait)?;
-        // The mapped view ends inside the closure, before the unmap.
-        let pixels = buffer
-            .slice(..)
-            .get_mapped_range()
-            .map(|mapped| plan.crop(&mapped, rects));
-        buffer.unmap();
-        pixels.map_err(|error| ReadFailure::Refused(error.to_string()))
+        read_texture(device, queue, &self.texture, rects, wait)
     }
+}
+
+/// [`SessionPicture::read`] of any texture of four bytes a texel: a session
+/// picture, or an AVC444 surface's 4:4:4 picture (task 4.2,
+/// `avc444::Avc444State::read`), whose texels come back as they are.
+///
+/// # Errors
+///
+/// As [`SessionPicture::read`].
+pub(in crate::renderer) fn read_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    rects: &[OutputRect],
+    wait: GpuWait,
+) -> Result<Vec<RectPixels>, ReadFailure> {
+    let (width, height) = (texture.width(), texture.height());
+    if let Some(rect) = rects
+        .iter()
+        .find(|rect| rect.right() > width || rect.bottom() > height)
+    {
+        return Err(ReadFailure::Refused(format!(
+            "{rect:?} reaches beyond the {width}x{height} picture"
+        )));
+    }
+    let plan = CopyPlan::new(rects);
+    if plan.copies.is_empty() {
+        return Ok(plan.crop(&[], rects));
+    }
+    let largest = device.limits().max_buffer_size;
+    if plan.size > largest {
+        return Err(ReadFailure::Refused(format!(
+            "a read-back of {} bytes exceeds the GPU's largest buffer of {largest} bytes",
+            plan.size
+        )));
+    }
+    let buffer = copy_to_buffer(device, queue, texture, &plan)?;
+    map(device, &buffer, wait)?;
+    // The mapped view ends inside the closure, before the unmap.
+    let pixels = buffer
+        .slice(..)
+        .get_mapped_range()
+        .map(|mapped| plan.crop(&mapped, rects));
+    buffer.unmap();
+    pixels.map_err(|error| ReadFailure::Refused(error.to_string()))
 }
 
 /// Records and submits the copies of `plan` into a new buffer; the GPU's

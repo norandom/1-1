@@ -79,7 +79,7 @@ fn on_cpu(outcome: &Outcome) -> usize {
         .count()
 }
 
-fn create(surface_id: u16, width: u16, height: u16) -> GfxPdu {
+pub(super) fn create(surface_id: u16, width: u16, height: u16) -> GfxPdu {
     GfxPdu::CreateSurface(CreateSurfacePdu {
         surface_id,
         width,
@@ -88,7 +88,7 @@ fn create(surface_id: u16, width: u16, height: u16) -> GfxPdu {
     })
 }
 
-fn map(surface_id: u16, x: u32, y: u32) -> GfxPdu {
+pub(super) fn map(surface_id: u16, x: u32, y: u32) -> GfxPdu {
     GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
         surface_id,
         output_origin_x: x,
@@ -96,7 +96,12 @@ fn map(surface_id: u16, x: u32, y: u32) -> GfxPdu {
     })
 }
 
-fn copy(source: u16, destination: u16, from: ExclusiveRectangle, to: &[(u16, u16)]) -> GfxPdu {
+pub(super) fn copy(
+    source: u16,
+    destination: u16,
+    from: ExclusiveRectangle,
+    to: &[(u16, u16)],
+) -> GfxPdu {
     GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
         source_surface_id: source,
         destination_surface_id: destination,
@@ -105,7 +110,7 @@ fn copy(source: u16, destination: u16, from: ExclusiveRectangle, to: &[(u16, u16
     })
 }
 
-fn store(surface_id: u16, slot: u16, from: ExclusiveRectangle) -> GfxPdu {
+pub(super) fn store(surface_id: u16, slot: u16, from: ExclusiveRectangle) -> GfxPdu {
     GfxPdu::SurfaceToCache(SurfaceToCachePdu {
         surface_id,
         cache_key: 0x0A0B_0C0D_0E0F_1011 ^ u64::from(slot),
@@ -114,7 +119,7 @@ fn store(surface_id: u16, slot: u16, from: ExclusiveRectangle) -> GfxPdu {
     })
 }
 
-fn paste(slot: u16, surface_id: u16, to: &[(u16, u16)]) -> GfxPdu {
+pub(super) fn paste(slot: u16, surface_id: u16, to: &[(u16, u16)]) -> GfxPdu {
     GfxPdu::CacheToSurface(CacheToSurfacePdu {
         cache_slot: slot,
         surface_id,
@@ -135,13 +140,13 @@ fn uncompressed_to(surface_id: u16, destination: ExclusiveRectangle, value: [u8;
 
 /// A frame that shows surface 1 again where it is: its whole content
 /// reaches the image.
-fn refresh(frame_id: u32) -> Vec<GfxPdu> {
+pub(super) fn refresh(frame_id: u32) -> Vec<GfxPdu> {
     framed(frame_id, vec![map_surface_pdu()])
 }
 
 /// Runs `stream` on the CPU model and on the real render thread where a
 /// GPU can build it.
-fn on_every_render_side(stream: fn(Render)) {
+pub(super) fn on_every_render_side(stream: fn(Render)) {
     stream(Render::Model);
     stream(Render::Gpu);
 }
@@ -811,10 +816,11 @@ fn a_refused_push_leaves_the_gpu_and_converts_the_pictures_on_the_cpu() {
         three.send(&server.uncompressed(&framed(4, vec![avc420(&[region(0, 0, 8, 8)], &unit(3))])));
     assert_eq!(on_cpu(&step.gpu), 1, "the CPU mode from now on");
 }
-// AVC444 updates on a connection that sends AVC420 to the GPU take the CPU
-// mode, and write over held pixels as any other codec.
+// AVC444 updates on a connection that sends AVC420 to the GPU go there too
+// (task 4.2; until then they took the CPU mode), over held AVC420 pixels,
+// and a copy reads both.
 #[test]
-fn avc444_takes_the_cpu_mode_and_writes_over_held_pixels() {
+fn avc444_on_a_connection_sending_avc420_to_the_gpu_goes_there_too() {
     on_every_render_side(|render| {
         let Some((mut three, mut server)) = opened(Fake::planes(W, H), render) else {
             return;
@@ -829,7 +835,17 @@ fn avc444_takes_the_cpu_mode_and_writes_over_held_pixels() {
                 avc420(&[region(40, 40, 64, 64)], &unit(3)),
             ],
         )));
-        assert_eq!(on_cpu(&step.gpu), 0, "AVC444 is reported as AVC444");
+        assert_eq!(on_cpu(&step.gpu), 0, "AVC420 on the GPU");
+        assert!(
+            !step.gpu.calls.iter().any(|call| matches!(
+                call,
+                Call::BitmapUpdated {
+                    codec: Codec1Type::Avc444,
+                    ..
+                }
+            )),
+            "AVC444 on the GPU"
+        );
         three.send(
             &server.uncompressed(&framed(3, vec![copy(1, 1, rect(0, 0, 64, 64), &[(0, 0)])])),
         );
@@ -1313,6 +1329,40 @@ fn another_surface_mapped_over_held_pixels_shows_over_them() {
     });
 }
 
+// Found with task 4.2: a surface created and mapped over held pixels in one
+// message, the creation and the mapping in one run. The mapping's pay-back
+// is asked once the creation is followed, so the held pixels it covers are
+// paid back first, as when the two come in separate messages.
+#[test]
+fn a_surface_created_and_mapped_over_held_pixels_in_one_message_shows_over_them() {
+    on_every_render_side(|render| {
+        let Some((mut three, mut server)) =
+            opened_on(Fake::planes(W, H), render, (2 * W, H), &[(1, W, H, (0, 0))])
+        else {
+            return;
+        };
+        three.send(
+            &server.uncompressed(&framed(1, vec![avc420(&[region(0, 0, 64, 64)], &unit(1))])),
+        );
+        let read_backs = three.policy().h264_counts().read_backs();
+        three.send(&server.uncompressed(&framed(
+            2,
+            vec![
+                create(2, 32, 32),
+                uncompressed_to(2, rect(0, 0, 32, 32), [70, 80, 90]),
+                map(2, 16, 16),
+            ],
+        )));
+        assert_eq!(
+            three.policy().h264_counts().read_backs(),
+            read_backs + 1,
+            "surface 1 paid back"
+        );
+        three.leave_gpu();
+        three.assert_surfaces_equal(&server.uncompressed(&refresh(3)));
+    });
+}
+
 // Task 3.7 review: two pictures over the same pixels, neither in the store
 // yet, then a reader in the same frame: each pixel is paid back from the
 // newer picture.
@@ -1390,7 +1440,7 @@ fn after_a_timed_out_read_back_the_store_is_not_asked_again() {
 }
 
 /// The StartFrame of frame `frame_id`.
-fn start_frame(frame_id: u32) -> GfxPdu {
+pub(super) fn start_frame(frame_id: u32) -> GfxPdu {
     GfxPdu::StartFrame(StartFramePdu {
         timestamp: Timestamp {
             milliseconds: 0,
@@ -1403,7 +1453,7 @@ fn start_frame(frame_id: u32) -> GfxPdu {
 }
 
 /// The EndFrame of frame `frame_id`.
-fn end_frame(frame_id: u32) -> GfxPdu {
+pub(super) fn end_frame(frame_id: u32) -> GfxPdu {
     GfxPdu::EndFrame(ironrdp_egfx::pdu::EndFramePdu { frame_id })
 }
 

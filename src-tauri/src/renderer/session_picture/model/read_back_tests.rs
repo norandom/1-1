@@ -162,8 +162,18 @@ fn a_refused_update_answers_no_renderer() {
     let store = SharedFrame::new(8, 8);
     let wake = Arc::new(Wake::default());
     store.set_wake(Arc::clone(&wake));
-    let mut avc444 = op(i420(4, 4, 1), (0, 0), &[surface_rect(0, 0, 4, 4)]);
-    avc444.view = View::Avc444Main;
+    // An AVC444 update that keeps a 4:4:4 picture nobody made.
+    let avc444 = crate::renderer::session_picture::testing::avc444_op(
+        1,
+        (4, 4),
+        (0, 0),
+        crate::renderer::picture::Avc444Start::Kept,
+        Some(crate::renderer::session_picture::testing::avc444_view(
+            Picture::Planes(i420(4, 4, 1)),
+            &[surface_rect(0, 0, 4, 4)],
+        )),
+        None,
+    );
     Writer::new(8, 8).section(&[&store], vec![Step::Picture(avc444)]);
     // Filed before the stand-in starts, so its first take carries both.
     let seen = wake.wait(u64::MAX, Duration::ZERO);
@@ -180,10 +190,7 @@ fn a_refused_update_answers_no_renderer() {
     let (answer, took) = reader.join().expect("the reader does not panic");
     assert_eq!(answer, Err(ReadBackError::NoRenderer));
     assert!(took < MARGIN, "{took:?}");
-    assert_eq!(
-        server.stop().err(),
-        Some(ModelError::View(View::Avc444Main))
-    );
+    assert_eq!(server.stop().err(), Some(ModelError::Avc444(1)));
 }
 
 /// The stand-in serves while a writer pushes pictures and damage and a

@@ -26,44 +26,67 @@
 //! works.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use ironrdp_egfx::avc444::{Avc444Layout, Yuv444Frame};
 use ironrdp_egfx::decode::Yuv420Frame;
+use ironrdp_pdu::geometry::ExclusiveRectangle;
 
+use crate::rdp::egfx::Avc444Views;
+use crate::renderer::avc444::reference;
 use crate::renderer::import::ImportError;
 use crate::renderer::native_layer::Wake;
 use crate::renderer::picture::{
-    DecoderSurface, OutputRect, Picture, PictureOp, PictureSize, SurfaceHandle, View,
+    Avc420Op, Avc444Op, Avc444Release, Avc444Start, Avc444View, DecoderSurface, OutputPoint,
+    OutputRect, Picture, PictureOp, PictureSize, SurfaceHandle, SurfaceId, SurfaceRect,
     checked_download,
 };
 use crate::renderer::region::OutputRegion;
 use crate::renderer::shared_frame::{
-    Damage, ReadBackAnswer, ReadBackError, RectPixels, SharedFrame, Update,
+    Avc444Answer, Avc444Texels, Damage, ReadBackAnswer, ReadBackError, RectPixels, SharedFrame,
+    Update,
 };
 use crate::renderer::yuv::{Chroma, YuvFrame};
 
 /// Why the model refuses an update; the GPU picture refuses the same ones.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ModelError {
-    #[error("{0:?} pictures are not drawn")]
-    View(View),
     #[error("damage of another frame size without the whole frame")]
     PartialResize,
     #[error("upstream refuses the planes: {0}")]
     Planes(String),
+    /// An AVC444 surface's 4:4:4 picture cannot start as the operation says
+    /// (`SessionPictureError::Avc444`): here only when the surface has none
+    /// to keep.
+    #[error("the 4:4:4 picture of surface {0} did not start")]
+    Avc444(u16),
 }
 
-/// A session's picture as shown, on the CPU: tight RGBA rows.
-#[derive(Clone, PartialEq, Eq)]
+/// A session's picture as shown, on the CPU: tight RGBA rows; and the 4:4:4
+/// picture of each AVC444 surface (task 4.2), upstream's own frames, as the
+/// GPU picture keeps them.
+#[derive(Clone)]
 pub(crate) struct PictureModel {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
+    states: BTreeMap<SurfaceId, Yuv444Frame>,
 }
+
+/// Two models are equal when they show the same picture; their 4:4:4
+/// pictures are compared through their read-backs.
+impl PartialEq for PictureModel {
+    fn eq(&self, other: &Self) -> bool {
+        (self.width, self.height, &self.rgba) == (other.width, other.height, &other.rgba)
+    }
+}
+
+impl Eq for PictureModel {}
 
 impl fmt::Debug for PictureModel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -81,7 +104,22 @@ impl PictureModel {
             width,
             height,
             rgba: vec![0; width as usize * height as usize * 4],
+            states: BTreeMap::new(),
         }
+    }
+
+    /// The 4:4:4 picture of AVC444 surface `surface` as the GPU picture's
+    /// read-back gives it (task 4.2); `None` without one.
+    pub(crate) fn avc444_texels(&self, surface: SurfaceId) -> Option<Avc444Texels> {
+        self.states.get(&surface).map(|frame| Avc444Texels {
+            surface: (frame.width(), frame.height()),
+            texels: reference::texels(frame),
+        })
+    }
+
+    /// The AVC444 surfaces with a 4:4:4 picture.
+    pub(crate) fn avc444_surfaces(&self) -> Vec<SurfaceId> {
+        self.states.keys().copied().collect()
     }
 
     /// The picture of a session's first take: `full` taken right before
@@ -174,24 +212,28 @@ impl PictureModel {
         base: Option<&Damage>,
         imports: ModelImports,
     ) -> Result<(), ModelError> {
-        for op in &update.pictures {
-            match op.view {
-                View::Avc420 => {}
-                view @ (View::Avc444Main | View::Avc444Auxiliary(_)) => {
-                    return Err(ModelError::View(view));
-                }
-            }
-        }
         if let Some(damage) = &update.damage
             && (damage.frame_width, damage.frame_height) != self.size()
         {
             if !damage.full {
                 return Err(ModelError::PartialResize);
             }
+            // The 4:4:4 pictures are the surfaces', not the frame's.
+            let states = std::mem::take(&mut self.states);
             *self = Self::blank(damage.frame_width, damage.frame_height);
+            self.states = states;
         }
         for op in &update.pictures {
-            self.paint_picture(store, op, imports)?;
+            match op {
+                PictureOp::Avc420(op) => self.paint_picture(store, op, imports)?,
+                PictureOp::Avc444(op) => self.paint_avc444(store, op, imports)?,
+                PictureOp::Avc444Dropped(Avc444Release::Every) => self.states.clear(),
+                PictureOp::Avc444Dropped(Avc444Release::Surfaces(surfaces)) => {
+                    for surface in surfaces {
+                        self.states.remove(surface);
+                    }
+                }
+            }
         }
         let held = self.held_pixels(&update.held);
         for damage in base.into_iter().chain(&update.damage) {
@@ -212,23 +254,17 @@ impl PictureModel {
     fn paint_picture(
         &mut self,
         store: &SharedFrame,
-        op: &PictureOp,
+        op: &Avc420Op,
         imports: ModelImports,
     ) -> Result<(), ModelError> {
         let (frame, rgba) = match &*op.picture {
             Picture::Planes(frame) => (Cow::Borrowed(frame), upstream_rgba(frame)?),
             Picture::Surface(surface) => {
-                let Some(area) = self.reached(op, surface.visible_size()) else {
+                let Some(area) = self.reached(&op.rects, op.surface_origin, surface.visible_size())
+                else {
                     return Ok(());
                 };
-                match imports {
-                    ModelImports::AsThePlatform => {
-                        if let Some(failure) = import_failure(surface.as_ref()) {
-                            store.record_import_failure(failure);
-                        }
-                    }
-                    ModelImports::Working => {}
-                }
+                imported(store, surface.as_ref(), imports);
                 let downloaded = checked_download(surface.as_ref()).ok().and_then(|frame| {
                     let rgba = upstream_rgba(&frame).ok()?;
                     Some((frame, rgba))
@@ -262,15 +298,125 @@ impl PictureModel {
         Ok(())
     }
 
-    /// The rectangle around the frame pixels that `op`'s rectangles reach
-    /// within a visible picture of `visible` size; `None` when they reach
-    /// none.
-    fn reached(&self, op: &PictureOp, visible: PictureSize) -> Option<OutputRect> {
-        let (origin_x, origin_y) = (
-            u64::from(op.surface_origin.x),
-            u64::from(op.surface_origin.y),
-        );
-        op.rects
+    /// AVC444 update `op` as the GPU picture takes it (task 4.2), with
+    /// upstream's own frame and functions: the surface's 4:4:4 picture
+    /// starts as the operation says, the views are applied in upstream's
+    /// order (`Views::apply` of the tap's CPU mode) and the rectangles
+    /// upstream paints (`Views::painted`) are converted with the frame's
+    /// `to_rgba` at the surface's origin, clipped to the frame. A decoder's
+    /// surface is taken as the GPU picture takes it (imported or from its
+    /// download, the failed import recorded); one that gives no planes is
+    /// left out and the area reported as lost pixels, as there.
+    fn paint_avc444(
+        &mut self,
+        store: &SharedFrame,
+        op: &Avc444Op,
+        imports: ModelImports,
+    ) -> Result<(), ModelError> {
+        let (width, height) = op.surface;
+        if let Avc444Start::Kept = op.start
+            && !self.states.contains_key(&op.surface_id)
+        {
+            return Err(ModelError::Avc444(op.surface_id.0));
+        }
+        let mut lost = false;
+        let mut upstream = |view: &Avc444View| -> Result<Option<UpstreamView>, ModelError> {
+            let planes = match &*view.picture {
+                Picture::Planes(planes) => Cow::Borrowed(planes),
+                Picture::Surface(surface) => {
+                    imported(store, surface.as_ref(), imports);
+                    match checked_download(surface.as_ref()) {
+                        Ok(planes) => Cow::Owned(planes),
+                        Err(_) => {
+                            lost = true;
+                            return Ok(None);
+                        }
+                    }
+                }
+            };
+            let rects = view.rects.iter().copied().map(wire_rect).collect();
+            Ok(Some((upstream_view(&planes)?, rects)))
+        };
+        let main = op.main.as_ref().map(&mut upstream).transpose()?.flatten();
+        let auxiliary = op
+            .auxiliary
+            .as_ref()
+            .map(|(_, auxiliary)| upstream(auxiliary))
+            .transpose()?
+            .flatten();
+        // Without an auxiliary view the layout is not read.
+        let layout = op
+            .auxiliary
+            .as_ref()
+            .map_or(Avc444Layout::V1, |(layout, _)| *layout);
+        let views = Avc444Views::new(main, auxiliary);
+        let mut frame = match &op.start {
+            Avc444Start::Kept => self
+                .states
+                .remove(&op.surface_id)
+                .ok_or(ModelError::Avc444(op.surface_id.0))?,
+            Avc444Start::New => Yuv444Frame::new(width, height),
+            Avc444Start::Restored(frame) => frame.as_ref().clone(),
+        };
+        views.apply(&mut frame, layout);
+        for rectangle in &views.painted(op.surface) {
+            let rgba = frame.to_rgba(rectangle);
+            // Painted rectangles are clipped and not empty.
+            if let Some(rect) = SurfaceRect::new(
+                rectangle.left,
+                rectangle.top,
+                rectangle.right,
+                rectangle.bottom,
+            ) {
+                self.place(&rgba, rect, op.surface_origin);
+            }
+        }
+        self.states.insert(op.surface_id, frame);
+        let all: Vec<SurfaceRect> = op
+            .main
+            .iter()
+            .chain(op.auxiliary.iter().map(|(_, view)| view))
+            .flat_map(|view| view.rects.iter().copied())
+            .collect();
+        let surface = PictureSize {
+            width: u32::from(width),
+            height: u32::from(height),
+        };
+        if lost && let Some(area) = self.reached(&all, op.surface_origin, surface) {
+            store.note_lost_pixels(area);
+        }
+        Ok(())
+    }
+
+    /// Writes `rgba`, the tight rows of `rect` of a surface whose first
+    /// pixel is at `origin`, into the picture, clipped to it.
+    fn place(&mut self, rgba: &[u8], rect: SurfaceRect, origin: OutputPoint) {
+        let width = usize::from(rect.width());
+        for (row, y) in (rect.top()..rect.bottom()).enumerate() {
+            for (column, x) in (rect.left()..rect.right()).enumerate() {
+                let target_x = u64::from(origin.x) + u64::from(x);
+                let target_y = u64::from(origin.y) + u64::from(y);
+                if target_x >= u64::from(self.width) || target_y >= u64::from(self.height) {
+                    continue;
+                }
+                let from = (row * width + column) * 4;
+                let to = self.at(target_x as u32, target_y as u32);
+                self.rgba[to..to + 4].copy_from_slice(&rgba[from..from + 4]);
+            }
+        }
+    }
+
+    /// The rectangle around the frame pixels that `rects` reach within a
+    /// visible picture of `visible` size at `origin`; `None` when they
+    /// reach none.
+    fn reached(
+        &self,
+        rects: &[SurfaceRect],
+        origin: OutputPoint,
+        visible: PictureSize,
+    ) -> Option<OutputRect> {
+        let (origin_x, origin_y) = (u64::from(origin.x), u64::from(origin.y));
+        rects
             .iter()
             .filter_map(|rect| {
                 let right = u64::from(rect.right()).min(u64::from(visible.width));
@@ -412,15 +558,30 @@ impl ModelSession {
             }
             None => {}
         }
-        if let Some(request) = read_back.filter(|request| request.is_awaited()) {
-            let answer = match (&self.picture, self.read_backs) {
-                (_, ReadBacks::Failing) => {
-                    Err(ReadBackError::Gpu("failure forced by a test".into()))
-                }
-                (Some(picture), ReadBacks::Served) => picture.read(request.rects()),
-                (None, ReadBacks::Served) => Err(ReadBackError::NoPicture),
-            };
-            request.answer(answer);
+        let Some(request) = read_back.filter(|request| request.is_awaited()) else {
+            return Ok(());
+        };
+        let forced = || ReadBackError::Gpu("failure forced by a test".into());
+        match request.avc444_surface() {
+            // A 4:4:4 picture (task 4.2).
+            Some(surface) => {
+                let answer: Avc444Answer = match (&self.picture, self.read_backs) {
+                    (_, ReadBacks::Failing) => Err(forced()),
+                    (Some(picture), ReadBacks::Served) => picture
+                        .avc444_texels(surface)
+                        .ok_or(ReadBackError::NoPicture),
+                    (None, ReadBacks::Served) => Err(ReadBackError::NoPicture),
+                };
+                request.answer_avc444(answer);
+            }
+            None => {
+                let answer = match (&self.picture, self.read_backs) {
+                    (_, ReadBacks::Failing) => Err(forced()),
+                    (Some(picture), ReadBacks::Served) => picture.read(request.rects()),
+                    (None, ReadBacks::Served) => Err(ReadBackError::NoPicture),
+                };
+                request.answer(answer);
+            }
         }
         Ok(())
     }
@@ -524,6 +685,33 @@ impl Drop for ModelServer {
     }
 }
 
+/// An AVC444 view as upstream's `Yuv444Frame` takes it: the picture and the
+/// view's rectangles.
+type UpstreamView = (Yuv420Frame, Vec<ExclusiveRectangle>);
+
+/// `rect` as the wire has it.
+fn wire_rect(rect: SurfaceRect) -> ExclusiveRectangle {
+    ExclusiveRectangle {
+        left: rect.left(),
+        top: rect.top(),
+        right: rect.right(),
+        bottom: rect.bottom(),
+    }
+}
+
+/// Records in `store` that the layer did not import `surface`, as the
+/// render thread does, unless the model's imports work.
+fn imported(store: &SharedFrame, surface: &dyn DecoderSurface, imports: ModelImports) {
+    match imports {
+        ModelImports::AsThePlatform => {
+            if let Some(failure) = import_failure(surface) {
+                store.record_import_failure(failure);
+            }
+        }
+        ModelImports::Working => {}
+    }
+}
+
 /// What the render thread reports when the platform's import
 /// ([`crate::renderer::import::Opened::import`]) does not take `surface`;
 /// `None` where it does. A surface without a handle is not imported
@@ -547,6 +735,12 @@ fn import_failure(surface: &dyn DecoderSurface) -> Option<ImportError> {
 /// Upstream's conversion of `frame`'s visible picture, tight RGBA rows. NV12
 /// chroma is split into its two planes, which changes no sample.
 pub(crate) fn upstream_rgba(frame: &YuvFrame) -> Result<Vec<u8>, ModelError> {
+    Ok(upstream_view(frame)?.to_rgba().into_data())
+}
+
+/// `frame`'s visible picture as upstream's 4:2:0 frame, which upstream's
+/// `Yuv444Frame` also takes as an AVC444 view.
+pub(crate) fn upstream_view(frame: &YuvFrame) -> Result<Yuv420Frame, ModelError> {
     let refused = |error: &dyn fmt::Display| ModelError::Planes(error.to_string());
     let size = |value: u32| u16::try_from(value).map_err(|error| refused(&error));
     let (width, height) = (size(frame.width)?, size(frame.height)?);
@@ -568,7 +762,7 @@ pub(crate) fn upstream_rgba(frame: &YuvFrame) -> Result<Vec<u8>, ModelError> {
             (u, v, chroma_width)
         }
     };
-    let planes = Yuv420Frame::new(
+    Yuv420Frame::new(
         width,
         height,
         frame.y.clone(),
@@ -577,8 +771,7 @@ pub(crate) fn upstream_rgba(frame: &YuvFrame) -> Result<Vec<u8>, ModelError> {
         v,
         chroma_stride,
     )
-    .map_err(|error| refused(&error))?;
-    Ok(planes.to_rgba().into_data())
+    .map_err(|error| refused(&error))
 }
 
 mod tests;

@@ -183,18 +183,56 @@ fn the_state_goes_back_to_upstream_and_comes_from_it() {
         }
         let expected = texels(&sides.reference);
 
-        let read = gpu.read(sides.state.texture());
-        let back = sides
+        let read = sides
             .state
-            .upstream_frame(&read)
-            .expect("the texture's texels");
+            .read(
+                &gpu.device,
+                &gpu.queue,
+                crate::renderer::session_picture::wait_for_gpu,
+            )
+            .expect("read back");
+        assert_eq!(read.surface, surface);
+        assert!(
+            read.texels == gpu.read(sides.state.texture()),
+            "the texture's texels"
+        );
+        let back = upstream_frame(&read).expect("the texture's texels");
         assert!(
             texels(&back) == expected,
             "{surface:?}: the frame from the GPU's state has upstream's planes"
         );
+        let short = Avc444Texels {
+            surface,
+            texels: read.texels[4..].to_vec(),
+        };
         assert!(
-            sides.state.upstream_frame(&read[4..]).is_err(),
+            matches!(upstream_frame(&short), Err(HandOverError::Length { .. })),
             "texels of another size"
+        );
+
+        // Restored into a state that had updates of its own: the frame's
+        // picture replaces them all.
+        let mut overwritten = Surface::plain(&gpu, surface);
+        for _ in 0..3 {
+            let update = random_update(&mut rng, surface);
+            overwritten.apply(&gpu, &mut converter, &update, "before a restore over it");
+        }
+        converter
+            .restore(
+                &gpu.device,
+                &gpu.queue,
+                &mut overwritten.state,
+                &sides.reference,
+            )
+            .expect("a frame of the surface's size");
+        overwritten.reference = sides.reference.clone();
+        overwritten.compare(&gpu, "restored over updates");
+        let update = random_update(&mut rng, surface);
+        overwritten.apply(
+            &gpu,
+            &mut converter,
+            &update,
+            "after a restore over updates",
         );
 
         let mut restored = Surface::plain(&gpu, surface);

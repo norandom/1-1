@@ -7,9 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::renderer::import::{ImportError, ImportedPlanes, Opened};
+use ironrdp_egfx::avc444::Avc444Layout;
+
 use crate::renderer::picture::{
-    DecoderSurface, OutputPoint, OutputRect, Picture, PictureError, PictureOp, PictureSize,
-    SurfaceHandle, SurfaceRect, View,
+    Avc420Op, Avc444Op, Avc444Start, Avc444View, DecoderSurface, OutputPoint, OutputRect, Picture,
+    PictureError, PictureOp, PictureSize, SurfaceHandle, SurfaceId, SurfaceRect,
 };
 use crate::renderer::region::{OutputRegion, Region};
 use crate::renderer::shared_frame::{RectPixels, SharedFrame};
@@ -269,14 +271,21 @@ pub(crate) fn output_rect(left: u32, top: u32, right: u32, bottom: u32) -> Outpu
 
 /// An AVC420 operation drawing `frame` with its top-left pixel at `origin`.
 pub(crate) fn op(frame: YuvFrame, origin: (u32, u32), rects: &[SurfaceRect]) -> PictureOp {
-    PictureOp {
+    PictureOp::Avc420(Avc420Op {
         picture: Arc::new(Picture::Planes(frame)),
-        view: View::Avc420,
         surface_origin: OutputPoint {
             x: origin.0,
             y: origin.1,
         },
         rects: rects.to_vec(),
+    })
+}
+
+/// The AVC420 operation `op` is; panics for another.
+pub(crate) fn avc420(op: &PictureOp) -> &Avc420Op {
+    match op {
+        PictureOp::Avc420(op) => op,
+        other => panic!("an AVC420 operation expected: {other:?}"),
     }
 }
 
@@ -356,6 +365,37 @@ impl DecoderSurface for FakeSurface {
     }
 }
 
+/// An AVC444 view of `picture` with region rectangles `rects` (task 4.2).
+pub(crate) fn avc444_view(picture: Picture, rects: &[SurfaceRect]) -> Avc444View {
+    Avc444View {
+        picture: Arc::new(picture),
+        rects: rects.to_vec(),
+    }
+}
+
+/// An AVC444 update of surface `surface_id`, of `surface` size, sitting at
+/// `origin` of the output, whose 4:4:4 picture starts as `start` (task 4.2).
+pub(crate) fn avc444_op(
+    surface_id: u16,
+    surface: (u16, u16),
+    origin: (u32, u32),
+    start: Avc444Start,
+    main: Option<Avc444View>,
+    auxiliary: Option<(Avc444Layout, Avc444View)>,
+) -> PictureOp {
+    PictureOp::Avc444(Avc444Op {
+        surface_id: SurfaceId(surface_id),
+        surface,
+        surface_origin: OutputPoint {
+            x: origin.0,
+            y: origin.1,
+        },
+        start,
+        main,
+        auxiliary,
+    })
+}
+
 /// An AVC420 operation drawing `surface` with its top-left pixel at
 /// `origin`.
 pub(crate) fn surface_op(
@@ -363,15 +403,14 @@ pub(crate) fn surface_op(
     origin: (u32, u32),
     rects: &[SurfaceRect],
 ) -> PictureOp {
-    PictureOp {
+    PictureOp::Avc420(Avc420Op {
         picture: Arc::new(Picture::Surface(Box::new(surface))),
-        view: View::Avc420,
         surface_origin: OutputPoint {
             x: origin.0,
             y: origin.1,
         },
         rects: rects.to_vec(),
-    }
+    })
 }
 
 /// A stand-in for a platform's import where none works: the surface's
@@ -471,6 +510,35 @@ fn pattern(rect: OutputRect, seed: u32) -> Vec<u8> {
         .collect()
 }
 
+/// Where an operation's surface sits and the rectangles it paints: an
+/// AVC420 picture's own, an AVC444 update's views' rectangles clipped to the
+/// surface (as upstream paints them), none for the end of 4:4:4 pictures.
+pub(crate) fn painted(op: &PictureOp) -> (OutputPoint, Vec<SurfaceRect>) {
+    match op {
+        PictureOp::Avc420(op) => (op.surface_origin, op.rects.clone()),
+        PictureOp::Avc444(op) => {
+            let (width, height) = op.surface;
+            let rects = op
+                .main
+                .iter()
+                .chain(op.auxiliary.iter().map(|(_, view)| view))
+                .flat_map(|view| view.rects.iter())
+                .filter_map(|rect| {
+                    SurfaceRect::new(
+                        rect.left(),
+                        rect.top(),
+                        rect.right().min(width),
+                        rect.bottom().min(height),
+                    )
+                    .filter(|rect| !rect.is_empty())
+                })
+                .collect();
+            (op.surface_origin, rects)
+        }
+        PictureOp::Avc444Dropped(_) => (OutputPoint { x: 0, y: 0 }, Vec::new()),
+    }
+}
+
 /// One write of a section, in the order the graphics frame has them.
 pub(crate) enum Step {
     /// RGBA written by the CPU at these output pixels, with this seed.
@@ -524,12 +592,13 @@ impl Writer {
                     rgba.push((rect, pattern(rect, seed)));
                 }
                 Step::Picture(op) => {
-                    for rect in &op.rects {
+                    let (origin, rects) = painted(&op);
+                    for rect in &rects {
                         let placed = surface_rect(
-                            rect.left() + small(op.surface_origin.x),
-                            rect.top() + small(op.surface_origin.y),
-                            rect.right() + small(op.surface_origin.x),
-                            rect.bottom() + small(op.surface_origin.y),
+                            rect.left() + small(origin.x),
+                            rect.top() + small(origin.y),
+                            rect.right() + small(origin.x),
+                            rect.bottom() + small(origin.y),
                         );
                         self.held.add(placed);
                     }

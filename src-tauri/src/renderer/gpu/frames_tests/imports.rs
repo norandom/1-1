@@ -10,7 +10,7 @@ use crate::rdp::h264::connection::tests::access_units;
 use crate::rdp::h264::media_foundation::Decoder;
 use crate::rdp::h264::media_foundation::testing::{TINY, TINY_SIZE, hardware_decoder_or_skip};
 use crate::rdp::h264::picture::PictureDecoder;
-use crate::renderer::picture::{OutputPoint, Picture, PictureOp};
+use crate::renderer::picture::{Avc420Op, OutputPoint, Picture, PictureOp};
 use crate::renderer::session_picture::testing::gpu_on;
 
 /// A layer on the device of the decoder's adapter, with the platform's
@@ -53,9 +53,8 @@ fn write(picture: Picture, stores: &[&SharedFrame]) -> std::sync::Weak<Picture> 
     let picture = Arc::new(picture);
     assert!(matches!(*picture, Picture::Surface(_)), "a surface");
     let watched = Arc::downgrade(&picture);
-    let op = PictureOp {
+    let op = PictureOp::Avc420(Avc420Op {
         picture,
-        view: PictureView::Avc420,
         surface_origin: OutputPoint { x: 0, y: 0 },
         rects: vec![surface_rect(
             0,
@@ -63,7 +62,7 @@ fn write(picture: Picture, stores: &[&SharedFrame]) -> std::sync::Weak<Picture> 
             TINY_SIZE.width as u16,
             TINY_SIZE.height as u16,
         )],
-    };
+    });
     Writer::new(SIZE.0, SIZE.1).section(stores, vec![Step::Picture(op)]);
     watched
 }

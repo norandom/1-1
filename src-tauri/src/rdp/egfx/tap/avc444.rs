@@ -13,15 +13,17 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use ironrdp_core::{ReadCursor, decode_cursor};
 use ironrdp_egfx::avc444::{Avc444Layout, Yuv444Frame};
-use ironrdp_egfx::decode::Yuv420Frame;
+use ironrdp_egfx::decode::{DecoderResult, Yuv420Frame};
 use ironrdp_egfx::pdu::{Avc420BitmapStream, Avc444BitmapStream, Codec1Type, Encoding};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 
 use super::cpu::{self, Dropped};
 use crate::rdp::h264::picture::PictureDecoder;
+use crate::renderer::picture::{Avc444Op, Avc444View, Picture, SurfaceRect};
 
 /// The longest surface edge upstream's compositor allocates a canvas for
 /// (`MAX_SURFACE_DIM`, private in ironrdp-egfx 0.5.0 `compositor.rs`;
@@ -46,26 +48,46 @@ pub(super) fn layout(codec: Codec1Type) -> Option<Avc444Layout> {
     }
 }
 
-/// One decoded view and the rectangles it covers.
+/// One view as upstream's `Yuv444Frame` takes it, and the rectangles it
+/// covers.
 struct View {
     picture: Yuv420Frame,
     rectangles: Vec<ExclusiveRectangle>,
 }
 
+/// One decoded view as the decoder handed it over (planes, or a hardware
+/// decoder's surface), and the rectangles it covers. Shared with the GPU
+/// mode's operation while it is offered; held by nothing else when the
+/// update takes the CPU mode.
+struct DecodedView {
+    picture: Arc<Picture>,
+    rectangles: Vec<ExclusiveRectangle>,
+}
+
+/// The views of one AVC444 update as the decoder handed them over, before
+/// the update takes a mode: the GPU mode sends them as they are (task 4.2),
+/// the CPU mode makes upstream's frames of them ([`Self::into_upstream`]).
+pub(super) struct Decoded {
+    main: Option<DecodedView>,
+    auxiliary: Option<DecodedView>,
+}
+
 /// The views of one AVC444 update, decoded: the main view (luma and
 /// subsampled chroma) and the auxiliary view (the other chroma samples),
-/// each present when the update carries it.
-pub(super) struct Views {
+/// each present when the update carries it, as upstream's frames.
+pub(crate) struct Views {
     main: Option<View>,
     auxiliary: Option<View>,
 }
 
-impl Views {
+impl Decoded {
     /// Parses the AVC444 bitmap stream `bitmap` and decodes its views with
     /// `decoder`, as upstream does: the main view's access unit first, then
     /// the auxiliary view's, and a view that fails stops there (a failing
     /// main view leaves the auxiliary one undecoded). A stream that does not
-    /// parse reaches no decoder.
+    /// parse reaches no decoder. Both views come from the connection's one
+    /// decoder: they are one H.264 stream (MS-RDPEGFX 2.2.4.5, and so
+    /// upstream and FreeRDP decode them), whose pictures alternate.
     pub(super) fn decode(decoder: &mut dyn PictureDecoder, bitmap: &[u8]) -> Result<Self, Dropped> {
         let Avc444BitmapStream {
             encoding,
@@ -91,14 +113,106 @@ impl Views {
             .transpose()
             .map_err(Dropped::Decoder)?;
         Ok(Self {
-            main: View::of(main, main_picture)?,
-            auxiliary: View::of(auxiliary, auxiliary_picture)?,
+            main: DecodedView::of(main, main_picture),
+            auxiliary: DecodedView::of(auxiliary, auxiliary_picture),
         })
+    }
+
+    /// The rectangles upstream paints on a surface of `surface` size
+    /// ([`Views::painted`]).
+    pub(super) fn painted(&self, surface: (u16, u16)) -> Vec<ExclusiveRectangle> {
+        painted(
+            self.main
+                .iter()
+                .chain(&self.auxiliary)
+                .map(|view| &view.rectangles),
+            surface,
+        )
+    }
+
+    /// The decoded pictures, the main view's first.
+    pub(super) fn pictures(&self) -> impl Iterator<Item = &Arc<Picture>> {
+        self.main
+            .iter()
+            .chain(&self.auxiliary)
+            .map(|view| &view.picture)
+    }
+
+    /// The most region rectangles a view carries.
+    pub(super) fn most_rectangles(&self) -> usize {
+        self.main
+            .iter()
+            .chain(&self.auxiliary)
+            .map(|view| view.rectangles.len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Upstream's frames of the views, for the CPU mode: a hardware
+    /// decoder's surface is downloaded.
+    ///
+    /// # Errors
+    ///
+    /// A picture upstream does not take, or a download that fails: the
+    /// update is dropped, as upstream drops one whose decoding fails.
+    pub(super) fn into_upstream(self) -> Result<Views, Dropped> {
+        let upstream = |view: Option<DecodedView>| -> Result<Option<View>, Dropped> {
+            view.map(|view| {
+                let picture = cpu::unshared(view.picture)
+                    .and_then(cpu::upstream_frame)
+                    .map_err(Dropped::Decoder)?;
+                Ok(View {
+                    picture,
+                    rectangles: view.rectangles,
+                })
+            })
+            .transpose()
+        };
+        Ok(Views {
+            main: upstream(self.main)?,
+            auxiliary: upstream(self.auxiliary)?,
+        })
+    }
+
+    /// The views as the GPU mode sends them (task 4.2): each picture as the
+    /// decoder handed it over, its rectangles as the wire has them (an
+    /// inverted one, which upstream skips, dropped), the main view first.
+    pub(super) fn op_views(&self) -> (Option<Avc444View>, Option<Avc444View>) {
+        let op_view = |view: &DecodedView| Avc444View {
+            picture: Arc::clone(&view.picture),
+            rects: view
+                .rectangles
+                .iter()
+                .filter_map(|rect| SurfaceRect::new(rect.left, rect.top, rect.right, rect.bottom))
+                .collect(),
+        };
+        (
+            self.main.as_ref().map(op_view),
+            self.auxiliary.as_ref().map(op_view),
+        )
+    }
+}
+
+impl Views {
+    /// The views of an update as upstream takes them: each picture and its
+    /// region rectangles.
+    pub(crate) fn new(
+        main: Option<(Yuv420Frame, Vec<ExclusiveRectangle>)>,
+        auxiliary: Option<(Yuv420Frame, Vec<ExclusiveRectangle>)>,
+    ) -> Self {
+        let view = |(picture, rectangles)| View {
+            picture,
+            rectangles,
+        };
+        Self {
+            main: main.map(view),
+            auxiliary: auxiliary.map(view),
+        }
     }
 
     /// Updates `frame` with the views within their own rectangles, the main
     /// view first, the auxiliary view in `layout`.
-    pub(super) fn apply(&self, frame: &mut Yuv444Frame, layout: Avc444Layout) {
+    pub(crate) fn apply(&self, frame: &mut Yuv444Frame, layout: Avc444Layout) {
         if let Some(main) = &self.main {
             frame.apply_main_view(&main.picture, &main.rectangles);
         }
@@ -111,42 +225,109 @@ impl Views {
     /// its order: the main view's rectangles, then the auxiliary view's,
     /// each clipped to the surface; one without area, or one painted
     /// already, is skipped.
-    pub(super) fn painted(&self, surface: (u16, u16)) -> Vec<ExclusiveRectangle> {
-        let (width, height) = surface;
-        let mut seen = BTreeSet::new();
-        self.main
-            .iter()
-            .chain(&self.auxiliary)
-            .flat_map(|view| &view.rectangles)
-            .filter_map(|rectangle| {
-                let clipped = ExclusiveRectangle {
-                    left: rectangle.left,
-                    top: rectangle.top,
-                    right: rectangle.right.min(width),
-                    bottom: rectangle.bottom.min(height),
-                };
-                let fresh = clipped.left < clipped.right
-                    && clipped.top < clipped.bottom
-                    && seen.insert((clipped.left, clipped.top, clipped.right, clipped.bottom));
-                fresh.then_some(clipped)
-            })
-            .collect()
+    pub(crate) fn painted(&self, surface: (u16, u16)) -> Vec<ExclusiveRectangle> {
+        painted(
+            self.main
+                .iter()
+                .chain(&self.auxiliary)
+                .map(|view| &view.rectangles),
+            surface,
+        )
     }
 }
 
-impl View {
+/// The rectangles upstream paints for views with `rectangles` (the main
+/// view's first) on a surface of `surface` size ([`Views::painted`]).
+fn painted<'r>(
+    rectangles: impl Iterator<Item = &'r Vec<ExclusiveRectangle>>,
+    surface: (u16, u16),
+) -> Vec<ExclusiveRectangle> {
+    let (width, height) = surface;
+    let mut seen = BTreeSet::new();
+    rectangles
+        .flatten()
+        .filter_map(|rectangle| {
+            let clipped = ExclusiveRectangle {
+                left: rectangle.left,
+                top: rectangle.top,
+                right: rectangle.right.min(width),
+                bottom: rectangle.bottom.min(height),
+            };
+            let fresh = clipped.left < clipped.right
+                && clipped.top < clipped.bottom
+                && seen.insert((clipped.left, clipped.top, clipped.right, clipped.bottom));
+            fresh.then_some(clipped)
+        })
+        .collect()
+}
+
+/// The rectangles upstream paints for AVC444 operation `op`
+/// ([`Views::painted`]), in surface coordinates.
+pub(super) fn op_painted(op: &Avc444Op) -> Vec<SurfaceRect> {
+    let wire = |view: &Avc444View| -> Vec<ExclusiveRectangle> {
+        view.rects
+            .iter()
+            .map(|rect| ExclusiveRectangle {
+                left: rect.left(),
+                top: rect.top(),
+                right: rect.right(),
+                bottom: rect.bottom(),
+            })
+            .collect()
+    };
+    let rectangles: Vec<Vec<ExclusiveRectangle>> = op
+        .main
+        .iter()
+        .chain(op.auxiliary.iter().map(|(_, view)| view))
+        .map(wire)
+        .collect();
+    painted(rectangles.iter(), op.surface)
+        .into_iter()
+        .filter_map(|rect| SurfaceRect::new(rect.left, rect.top, rect.right, rect.bottom))
+        .collect()
+}
+
+/// Upstream's frames of the views of AVC444 operation `op`, for a replay of
+/// it on the CPU (task 4.2): a hardware decoder's surface is downloaded.
+///
+/// # Errors
+///
+/// A picture upstream does not take, or a download that fails.
+pub(super) fn op_views(op: &Avc444Op) -> DecoderResult<Views> {
+    let upstream = |view: &Avc444View| -> DecoderResult<(Yuv420Frame, Vec<ExclusiveRectangle>)> {
+        let planes = cpu::copy_planes(&view.picture)?;
+        let picture = cpu::upstream_frame(Picture::Planes(planes))?;
+        let rectangles = view
+            .rects
+            .iter()
+            .map(|rect| ExclusiveRectangle {
+                left: rect.left(),
+                top: rect.top(),
+                right: rect.right(),
+                bottom: rect.bottom(),
+            })
+            .collect();
+        Ok((picture, rectangles))
+    };
+    Ok(Views::new(
+        op.main.as_ref().map(upstream).transpose()?,
+        op.auxiliary
+            .as_ref()
+            .map(|(_, view)| upstream(view))
+            .transpose()?,
+    ))
+}
+
+impl DecodedView {
     /// The view of `stream` from its decoded `picture`, when both are there.
-    fn of(
-        stream: Option<Avc420BitmapStream<'_>>,
-        picture: Option<crate::renderer::picture::Picture>,
-    ) -> Result<Option<Self>, Dropped> {
+    fn of(stream: Option<Avc420BitmapStream<'_>>, picture: Option<Picture>) -> Option<Self> {
         let (Some(stream), Some(picture)) = (stream, picture) else {
-            return Ok(None);
+            return None;
         };
-        Ok(Some(Self {
-            picture: cpu::upstream_frame(picture).map_err(Dropped::Decoder)?,
+        Some(Self {
+            picture: Arc::new(picture),
             rectangles: stream.rectangles,
-        }))
+        })
     }
 }
 
@@ -154,7 +335,7 @@ impl View {
 /// since the tap last looked: every surface's (on a graphics reset and on a
 /// protocol reset, where upstream resets its decoder) or some surfaces'
 /// (created again or deleted, which upstream's handler is told).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Releases {
     /// The pictures of these surfaces.
     Surfaces(BTreeSet<u16>),
@@ -241,6 +422,42 @@ impl Frames {
                 Ok(&mut held.frame)
             }
         }
+    }
+
+    /// Whether surface `surface_id` has a combined picture, for tests.
+    #[cfg(test)]
+    pub(super) fn holds(&self, surface_id: u16) -> bool {
+        self.frames.contains_key(&surface_id)
+    }
+
+    /// Hands surface `surface_id`'s picture over to the GPU (task 4.2),
+    /// which keeps it from now on: the tap holds none for the surface.
+    pub(super) fn take(&mut self, surface_id: u16) -> Option<Yuv444Frame> {
+        let held = self.frames.remove(&surface_id)?;
+        self.held = self.held.saturating_sub(held.charge);
+        Some(held.frame)
+    }
+
+    /// Takes surface `surface_id`'s picture back from the GPU (task 4.2),
+    /// within the budget; a picture the budget does not allow is not kept,
+    /// and the surface's next update is dropped as over budget, as upstream
+    /// drops one its compositor cannot hold.
+    pub(super) fn put(&mut self, surface_id: u16, frame: Yuv444Frame) {
+        self.release(Releases::Surfaces(BTreeSet::from([surface_id])));
+        let surface = (frame.width(), frame.height());
+        let total = charge(surface).and_then(|charge| {
+            let total = self.held.checked_add(charge)?;
+            (total <= BUDGET).then_some((charge, total))
+        });
+        let Some((charge, total)) = total else {
+            log::warn!(
+                "The 4:4:4 picture of surface {surface_id} taken back from the GPU exceeds the \
+                 tap's budget; it is dropped"
+            );
+            return;
+        };
+        self.held = total;
+        self.frames.insert(surface_id, Held { frame, charge });
     }
 
     /// Drops the pictures upstream dropped.

@@ -29,16 +29,19 @@
 //! they stay held there as orphans until a later update of the output
 //! covers them ([`GpuMode::after_forward`]).
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use ironrdp_dvc::DvcMessage;
+use ironrdp_egfx::avc444::{Avc444Layout, Yuv444Frame};
 use ironrdp_egfx::decode::DecodedFrame;
 use ironrdp_egfx::pdu::{Codec1Type, GfxPdu, PixelFormat, WireToSurface1Pdu};
 use ironrdp_pdu::PduResult;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 
 use super::Upstream;
+use super::avc444::{self, Releases};
 use super::cpu::{self, Piece, Source};
 use crate::rdp::codec_policy::CodecErrorPolicy;
 use crate::rdp::egfx::held::{
@@ -47,7 +50,8 @@ use crate::rdp::egfx::held::{
 };
 use crate::rdp::h264::picture::{GpuExit, PictureChoice, PictureOutput, ReadBackFailure};
 use crate::renderer::picture::{
-    OutputPoint, OutputRect, Picture, PictureOp, PicturePath, SurfaceRect, View,
+    Avc420Op, Avc444Op, Avc444Release, Avc444Start, OutputPoint, OutputRect, Picture, PictureOp,
+    PicturePath, SurfaceRect,
 };
 use crate::renderer::region::{OutputRegion, Region};
 use crate::renderer::shared_frame::{QueueFull, RectPixels, SharedFrame};
@@ -111,6 +115,23 @@ pub const MAX_UNPAID: usize = 16;
 /// The most rectangles one report keeps; a report with more keeps the
 /// rectangle around them, which covers every pixel lost.
 pub const MAX_UNPAID_RECTS: usize = MAX_OUTPUT_HELD_RECTS;
+
+/// The most bytes of AVC444 surfaces' 4:4:4 pictures a connection keeps on
+/// the GPU (task 4.2): textures of four bytes a pixel, padded to whole
+/// macroblocks, about 33 MB for a 4K surface, so seven 4K surfaces. The same
+/// number as the budget of the tap's CPU mode for its own 4:4:4 pictures
+/// (`avc444::BUDGET`, upstream's compositor's). A surface that would pass it
+/// makes the connection leave the GPU ([`GpuExit::Avc444Budget`]): its
+/// pictures go on converted on the CPU, which holds them within that
+/// budget, and the details say why. Provisional until task 4.3 measures.
+pub const MAX_AVC444_BYTES: usize = 256 * 1024 * 1024;
+
+/// Bytes of a 4:4:4 picture's texel on the GPU (`renderer::avc444`).
+const AVC444_TEXEL_BYTES: usize = 4;
+
+/// Upstream pads its 4:4:4 pictures to whole macroblocks of this side, and
+/// so does the GPU's.
+const MACROBLOCK: u32 = 16;
 
 /// Where the tap sends pictures (design "PictureSink"): the session's frame
 /// store, held weakly, since the session drops it when the canvas takes over
@@ -178,11 +199,29 @@ enum Reach {
     Stuck(ReadBackFailure),
 }
 
-/// An AVC420 update sent to the GPU whose picture has not reached the store.
+/// An operation for the store that has not reached it: an H.264 update sent
+/// to the GPU, or the end of 4:4:4 pictures (task 4.2).
 #[derive(Debug)]
 struct Accepted {
-    surface: SurfaceId,
+    /// The surface an update paints; `None` for the end of 4:4:4 pictures,
+    /// which paints nothing.
+    surface: Option<SurfaceId>,
     op: PictureOp,
+}
+
+impl Accepted {
+    /// An update of `surface`.
+    fn update(surface: SurfaceId, op: PictureOp) -> Self {
+        Self {
+            surface: Some(surface),
+            op,
+        }
+    }
+
+    /// Whether it is an AVC420 update of `surface`.
+    fn is_avc420_of(&self, surface: SurfaceId) -> bool {
+        self.surface == Some(surface) && matches!(self.op, PictureOp::Avc420(_))
+    }
 }
 
 /// The graphics frames completed since the session last took them.
@@ -256,6 +295,63 @@ pub(super) enum CpuBecause {
     TooManyRects,
     /// Holding the rectangles would pass a cap of held rectangles.
     HeldFull(Full),
+    /// An AVC444 surface whose 4:4:4 picture, padded, is larger than the
+    /// session's picture, padded: it might not fit a texture of the GPU.
+    Avc444TooLarge,
+    /// A new 4:4:4 picture would pass [`MAX_AVC444_BYTES`]; the connection
+    /// leaves the GPU.
+    Avc444Budget,
+}
+
+/// What the tap does with a decoded AVC444 update (task 4.2).
+pub(super) enum Avc444Offer {
+    /// Sent to the GPU.
+    Taken,
+    /// To be converted on the CPU, for this reason.
+    Declined(CpuBecause),
+}
+
+/// An AVC444 surface whose 4:4:4 picture the GPU holds, with the
+/// operations not in the store yet.
+#[derive(Debug, Clone, Copy)]
+struct OnGpu {
+    /// The surface's width and height.
+    surface: (u16, u16),
+    /// The picture's bytes on the GPU, charged to [`MAX_AVC444_BYTES`].
+    charge: usize,
+}
+
+/// A surface's 4:4:4 picture replayed on the CPU (task 4.2).
+struct Replayed {
+    /// The picture after every operation not in the store yet; `None` when
+    /// they end it.
+    frame: Option<Yuv444Frame>,
+    /// The pixels of each part asked for, tight RGBA rows, as the update
+    /// that painted it left the picture.
+    pieces: Vec<(SurfaceRect, Vec<u8>)>,
+}
+
+/// Why a 4:4:4 picture could not be replayed on the CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayFailure {
+    /// The store did not give the picture it holds.
+    ReadBack(ReadBackFailure),
+    /// A view did not convert: a decoder surface's download failed.
+    Unconverted,
+}
+
+impl ReplayFailure {
+    /// The report of `rects` of `surface` that could not be had.
+    fn unpaid(self, surface: SurfaceId, rects: Vec<SurfaceRect>) -> Unpaid {
+        match self {
+            Self::ReadBack(why) => Unpaid::Surface {
+                surface,
+                rects,
+                why,
+            },
+            Self::Unconverted => Unpaid::Unconverted { surface, rects },
+        }
+    }
 }
 
 /// Which cap of held rectangles an update would pass.
@@ -306,9 +402,9 @@ pub(super) struct GpuMode {
     pending: Vec<Accepted>,
     /// Frames completed since the session last took them.
     ready: Option<Commit>,
-    /// The surfaces of the pictures the session took last, in order, to
+    /// The surfaces of the operations the session took last, in order, to
     /// follow a refused push.
-    taken: Vec<SurfaceId>,
+    taken: Vec<Option<SurfaceId>>,
     /// Pictures the store refused, while the tap leaves the GPU.
     refused: Vec<Accepted>,
     /// Each surface's held pixels at the latest frame end, placed: what
@@ -336,6 +432,15 @@ pub(super) struct GpuMode {
     /// ([`Self::take_left_pixels`], task 3.8). At most the held pixels,
     /// which lie on the output without overlapping: one output's worth.
     left_pixels: Vec<RectPixels>,
+    /// The AVC444 surfaces whose 4:4:4 picture the GPU holds (task 4.2),
+    /// counting the operations not in the store yet; the tap's CPU mode
+    /// holds none for them. Its picture comes back to the CPU when an update
+    /// of it takes the CPU mode, and when the tap leaves the GPU.
+    avc444: BTreeMap<SurfaceId, OnGpu>,
+    /// The sum of their charges.
+    avc444_bytes: usize,
+    /// Their budget: [`MAX_AVC444_BYTES`], or a test's.
+    avc444_budget: usize,
     /// Read-backs asked of the store, for tests.
     #[cfg(test)]
     asked: u32,
@@ -366,9 +471,18 @@ impl GpuMode {
             reported: OutputRegion::default(),
             reach: Reach::Answers,
             left_pixels: Vec::new(),
+            avc444: BTreeMap::new(),
+            avc444_bytes: 0,
+            avc444_budget: MAX_AVC444_BYTES,
             #[cfg(test)]
             asked: 0,
         }
+    }
+
+    /// The budget of the AVC444 surfaces' 4:4:4 pictures, for tests.
+    #[cfg(test)]
+    pub(super) fn set_avc444_budget(&mut self, bytes: usize) {
+        self.avc444_budget = bytes;
     }
 
     /// Upstream accepted a graphics reset to `width` x `height`.
@@ -399,6 +513,8 @@ impl GpuMode {
                 // their pixels in its image are orphans now.
                 self.left_pixels.clear();
                 self.held.reset_protocol();
+                // And its 4:4:4 pictures, as the GPU does after what it has.
+                self.end_every_avc444();
             }
             (Protocol::Resetting, false) => self.protocol = Protocol::Active,
             (Protocol::Active, false) | (Protocol::Resetting, true) => {}
@@ -427,19 +543,14 @@ impl GpuMode {
             (Picture::Surface(_), DecoderOutput::Surfaces) => PicturePath::NoCopy,
             (Picture::Surface(_), _) | (Picture::Planes(_), _) => PicturePath::GpuConversion,
         };
-        let op = PictureOp {
+        let op = Avc420Op {
             picture: Arc::new(picture),
-            view: View::Avc420,
             surface_origin: origin,
             rects,
         };
         // Every picture the next push carries, this one included: the store
         // only empties its queue meanwhile, so the answer holds.
-        let mut frame_ops: Vec<PictureOp> = self.unpushed().map(|a| a.op.clone()).collect();
-        frame_ops.push(op.clone());
-        if !store.has_room_for(&frame_ops) {
-            // Its clone in `frame_ops` goes with them.
-            drop(frame_ops);
+        if !self.has_room_with(&store, PictureOp::Avc420(op.clone())) {
             return Offer::Declined(op.picture, CpuBecause::NoRoom);
         }
         let surface = SurfaceId(surface_id);
@@ -451,8 +562,18 @@ impl GpuMode {
         self.sink
             .policy
             .note_gpu_picture(Codec1Type::Avc420, path, surface_id, &destinations);
-        self.pending.push(Accepted { surface, op });
+        self.pending
+            .push(Accepted::update(surface, PictureOp::Avc420(op)));
         Offer::Taken
+    }
+
+    /// Whether the store takes `op` with every operation not in it yet; the
+    /// store only empties its queue meanwhile, so the answer holds. The
+    /// clones go before this returns, so a picture comes back unshared.
+    fn has_room_with(&self, store: &SharedFrame, op: PictureOp) -> bool {
+        let mut frame_ops: Vec<PictureOp> = self.unpushed().map(|a| a.op.clone()).collect();
+        frame_ops.push(op);
+        store.has_room_for(&frame_ops)
     }
 
     /// The store, the surface's origin and the rectangles of the picture's
@@ -506,12 +627,18 @@ impl GpuMode {
         if !inside {
             return Err(CpuBecause::OutsideOutput);
         }
-        // The caps, with this picture held: at most `MAX_UPDATE_RECTS` adds
-        // to a region of at most `MAX_HELD_RECTS`.
-        let before = self.held.held_rects(id);
-        let after = self.held.region(id).map_or(rects.len(), |held| {
+        self.within_caps(id, &rects)?;
+        Ok((store, origin, rects))
+    }
+
+    /// Whether holding `rects` of `surface` keeps the held regions within
+    /// their caps: at most `MAX_UPDATE_RECTS` adds to a region of at most
+    /// `MAX_HELD_RECTS`.
+    fn within_caps(&self, surface: SurfaceId, rects: &[SurfaceRect]) -> Result<(), CpuBecause> {
+        let before = self.held.held_rects(surface);
+        let after = self.held.region(surface).map_or(rects.len(), |held| {
             let mut held = held.clone();
-            for &rect in &rects {
+            for &rect in rects {
                 held.add(rect);
             }
             held.rects().len()
@@ -522,7 +649,373 @@ impl GpuMode {
         if self.output_held_rects() - before + after > MAX_OUTPUT_HELD_RECTS {
             return Err(CpuBecause::HeldFull(Full::Output));
         }
-        Ok((store, origin, rects))
+        Ok(())
+    }
+
+    /// Whether the decoded AVC444 update `views` of surface `surface_id`,
+    /// of `surface` size, whose auxiliary view has `layout`, goes to the GPU
+    /// (task 4.2); if so its operation is queued for the store, its painted
+    /// rectangles are held and the update is reported, and nothing is
+    /// written into upstream's surface. The surface's 4:4:4 picture comes
+    /// along: new, or handed over from `frames`, the CPU mode's, where that
+    /// holds one (`restore`), or kept where the GPU holds it. Otherwise the
+    /// update takes the CPU mode, for the reason given; the caller then
+    /// takes the picture back from the GPU first
+    /// ([`Self::take_back_avc444`]).
+    pub(super) fn offer_avc444(
+        &mut self,
+        pdu: &WireToSurface1Pdu,
+        surface: (u16, u16),
+        layout: Avc444Layout,
+        views: &avc444::Decoded,
+        frames: &mut avc444::Frames,
+    ) -> Avc444Offer {
+        let surface_id = SurfaceId(pdu.surface_id);
+        let painted: Vec<SurfaceRect> = views
+            .painted(surface)
+            .iter()
+            .filter_map(|rect| SurfaceRect::new(rect.left, rect.top, rect.right, rect.bottom))
+            .collect();
+        let (store, origin) = match self.avc444_eligible(surface_id, surface, views, &painted) {
+            Ok(eligible) => eligible,
+            Err(why) => return Avc444Offer::Declined(why),
+        };
+        let kept = self.avc444.contains_key(&surface_id);
+        let charge = avc444_charge(surface);
+        if !kept && self.avc444_bytes.saturating_add(charge) > self.avc444_budget {
+            self.ask_exit(GpuExit::Avc444Budget);
+            return Avc444Offer::Declined(CpuBecause::Avc444Budget);
+        }
+        let start = if kept {
+            Avc444Start::Kept
+        } else {
+            match frames.take(pdu.surface_id) {
+                Some(frame) => Avc444Start::Restored(Arc::new(frame)),
+                None => Avc444Start::New,
+            }
+        };
+        let (main, auxiliary) = views.op_views();
+        let op = Avc444Op {
+            surface_id,
+            surface,
+            surface_origin: origin,
+            start,
+            main,
+            auxiliary: auxiliary.map(|view| (layout, view)),
+        };
+        if !self.has_room_with(&store, PictureOp::Avc444(op.clone())) {
+            // The CPU mode's picture goes back where it was.
+            if let Avc444Start::Restored(frame) = op.start {
+                let frame = Arc::try_unwrap(frame).unwrap_or_else(|shared| (*shared).clone());
+                frames.put(pdu.surface_id, frame);
+            }
+            return Avc444Offer::Declined(CpuBecause::NoRoom);
+        }
+        // No copy while every view is a decoder's surface the layer imports
+        // (task 7.2); planes, or a picture the decoder handed over as planes
+        // (its pool was full), are converted on the GPU.
+        let surfaces = views
+            .pictures()
+            .all(|picture| matches!(&**picture, Picture::Surface(_)));
+        let path = match (surfaces, self.decoder_output) {
+            (true, DecoderOutput::Surfaces) => PicturePath::NoCopy,
+            _ => PicturePath::GpuConversion,
+        };
+        if !kept {
+            self.avc444.insert(surface_id, OnGpu { surface, charge });
+            self.avc444_bytes = self.avc444_bytes.saturating_add(charge);
+        }
+        self.held.hold(surface_id, &painted);
+        let destinations: Vec<ExclusiveRectangle> =
+            painted.iter().map(|&rect| wire_rect(rect)).collect();
+        self.sink
+            .policy
+            .note_gpu_picture(pdu.codec_id, path, pdu.surface_id, &destinations);
+        self.pending
+            .push(Accepted::update(surface_id, PictureOp::Avc444(op)));
+        Avc444Offer::Taken
+    }
+
+    /// The store and the surface's origin for an AVC444 update of
+    /// `surface` painting `painted`, or why it takes the CPU mode: the rules
+    /// of AVC420 ([`Self::eligible`]), except that its pictures need not
+    /// start at a destination (upstream applies the views from the
+    /// surface's corner) and that an update painting nothing still goes,
+    /// since its views may change the 4:4:4 picture; and its 4:4:4 picture
+    /// must fit wherever the session's picture fits.
+    fn avc444_eligible(
+        &mut self,
+        surface_id: SurfaceId,
+        surface: (u16, u16),
+        views: &avc444::Decoded,
+        painted: &[SurfaceRect],
+    ) -> Result<(Arc<SharedFrame>, OutputPoint), CpuBecause> {
+        if let Mode::Left(_) = self.mode {
+            return Err(CpuBecause::Left);
+        }
+        if views.most_rectangles() > MAX_UPDATE_RECTS {
+            return Err(CpuBecause::TooManyRects);
+        }
+        let Some(store) = self.sink.store.upgrade() else {
+            self.ask_exit(GpuExit::FrameStoreGone);
+            return Err(CpuBecause::FrameStoreGone);
+        };
+        let origin = match self.held.eligibility(surface_id, GpuPicture::Present) {
+            Eligibility::Eligible { origin } => origin,
+            Eligibility::Ineligible(why) => {
+                if why == Ineligible::TooManyReadBacks {
+                    self.ask_exit(GpuExit::TooManyReadBacks);
+                }
+                return Err(CpuBecause::Ineligible(why));
+            }
+        };
+        let frame = self
+            .frame()
+            .filter(|frame| store.dimensions() == (frame.width(), frame.height()))
+            .ok_or(CpuBecause::FrameSize)?;
+        if self.held.shares_output(surface_id) {
+            return Err(CpuBecause::SharedOutput);
+        }
+        if !views
+            .pictures()
+            .all(|picture| view_converts_as_upstream(picture))
+        {
+            return Err(CpuBecause::Planes);
+        }
+        let padded = |side: u32| side.next_multiple_of(MACROBLOCK);
+        if padded(u32::from(surface.0)) > padded(frame.width())
+            || padded(u32::from(surface.1)) > padded(frame.height())
+        {
+            return Err(CpuBecause::Avc444TooLarge);
+        }
+        let inside = painted.iter().all(|&rect| {
+            placed_rect(origin, rect).is_some_and(|placed| {
+                placed.right() <= frame.right() && placed.bottom() <= frame.bottom()
+            })
+        });
+        if !inside {
+            return Err(CpuBecause::OutsideOutput);
+        }
+        self.within_caps(surface_id, painted)?;
+        Ok((store, origin))
+    }
+
+    /// Whether the GPU holds AVC444 surface `surface`'s 4:4:4 picture.
+    #[cfg(test)]
+    pub(super) fn holds_avc444(&self, surface: SurfaceId) -> bool {
+        self.avc444.contains_key(&surface)
+    }
+
+    /// Follows what upstream released of its 4:4:4 pictures (task 4.2):
+    /// those the GPU holds end there too, after the operations before.
+    pub(super) fn release_avc444(&mut self, released: &Releases) {
+        match released {
+            Releases::Every => {
+                if !self.avc444.is_empty() {
+                    self.end_every_avc444();
+                }
+            }
+            Releases::Surfaces(surfaces) => {
+                let ended: Vec<SurfaceId> = surfaces
+                    .iter()
+                    .map(|&surface| SurfaceId(surface))
+                    .filter(|surface| self.avc444.contains_key(surface))
+                    .collect();
+                if !ended.is_empty() {
+                    self.end_avc444(ended);
+                }
+            }
+        }
+    }
+
+    /// The GPU's 4:4:4 pictures of `surfaces` end, after the operations
+    /// queued before.
+    fn end_avc444(&mut self, surfaces: Vec<SurfaceId>) {
+        for surface in &surfaces {
+            if let Some(on_gpu) = self.avc444.remove(surface) {
+                self.avc444_bytes = self.avc444_bytes.saturating_sub(on_gpu.charge);
+            }
+        }
+        self.pending.push(Accepted {
+            surface: None,
+            op: PictureOp::Avc444Dropped(Avc444Release::Surfaces(surfaces)),
+        });
+    }
+
+    /// Every 4:4:4 picture of the GPU ends, after the operations queued
+    /// before; also those a connection before this one left in the store.
+    fn end_every_avc444(&mut self) {
+        self.avc444.clear();
+        self.avc444_bytes = 0;
+        self.pending.push(Accepted {
+            surface: None,
+            op: PictureOp::Avc444Dropped(Avc444Release::Every),
+        });
+    }
+
+    /// Takes AVC444 surface `surface`'s 4:4:4 picture back from the GPU into
+    /// `frames`, the CPU mode's (task 4.2): the picture the store holds,
+    /// read back, with the surface's operations not in the store yet
+    /// replayed on the CPU ([`Self::replay_avc444`]). The GPU's picture
+    /// ends there, after those operations, which still paint what they
+    /// hold. When the picture cannot be had (the read-back failed, a view
+    /// did not convert), the CPU mode starts the surface with a new one, as
+    /// upstream after a reset, and the whole surface is reported, so the
+    /// session asks the host to draw it again. Nothing happens for a
+    /// surface whose picture the GPU does not hold.
+    pub(super) fn take_back_avc444(&mut self, surface: SurfaceId, frames: &mut avc444::Frames) {
+        let Some(on_gpu) = self.avc444.get(&surface).copied() else {
+            return;
+        };
+        match self.replay_avc444(surface, &BTreeMap::new()) {
+            Ok(Replayed {
+                frame: Some(frame), ..
+            }) => frames.put(surface.0, frame),
+            // Not reachable: an end of the picture takes it off the GPU.
+            Ok(Replayed { frame: None, .. }) => {}
+            Err(failed) => {
+                log::warn!(
+                    "The 4:4:4 picture of surface {} did not come back from the GPU ({failed:?}); \
+                     the CPU starts it anew and the host is asked to draw the surface again",
+                    surface.0
+                );
+                let (width, height) = on_gpu.surface;
+                let whole = SurfaceRect::new(0, 0, width, height).into_iter().collect();
+                self.report(failed.unpaid(surface, whole));
+            }
+        }
+        self.end_avc444(vec![surface]);
+    }
+
+    /// AVC444 surface `surface`'s 4:4:4 picture replayed on the CPU (task
+    /// 4.2): from the picture its first operation not in the store yet
+    /// starts with (a new one, upstream's frame handed over, or the one the
+    /// store holds, read back), each of those operations applied in order
+    /// with upstream's own functions; and, after the operation at each place
+    /// of `parts` (among [`Self::unpushed`]), the pixels of those parts.
+    /// Without such operations it is the picture the store holds.
+    fn replay_avc444(
+        &mut self,
+        surface: SurfaceId,
+        parts: &BTreeMap<usize, Vec<SurfaceRect>>,
+    ) -> Result<Replayed, ReplayFailure> {
+        let ops: Vec<(usize, PictureOp)> = self
+            .unpushed()
+            .enumerate()
+            .filter(|(_, accepted)| match &accepted.op {
+                PictureOp::Avc444(op) => op.surface_id == surface,
+                PictureOp::Avc444Dropped(release) => release.includes(surface),
+                PictureOp::Avc420(_) => false,
+            })
+            .map(|(index, accepted)| (index, accepted.op.clone()))
+            .collect();
+        // Operations before the latest that starts the picture anew, up to
+        // the first part asked for, change nothing asked: the replay starts
+        // there, without a read-back when it can.
+        let first_part = parts.keys().next().copied();
+        let starts_anew = |op: &PictureOp| match op {
+            PictureOp::Avc444(op) => !matches!(op.start, Avc444Start::Kept),
+            PictureOp::Avc444Dropped(_) => true,
+            PictureOp::Avc420(_) => false,
+        };
+        let from = ops
+            .iter()
+            .rposition(|(index, op)| {
+                first_part.is_none_or(|first| *index <= first) && starts_anew(op)
+            })
+            .unwrap_or(0);
+        // `None` until an operation says what the picture is.
+        let mut frame: Option<Option<Yuv444Frame>> = None;
+        let mut pieces = Vec::new();
+        for (index, op) in ops.into_iter().skip(from) {
+            let op = match op {
+                PictureOp::Avc444(op) => op,
+                PictureOp::Avc444Dropped(_) => {
+                    frame = Some(None);
+                    continue;
+                }
+                PictureOp::Avc420(_) => continue,
+            };
+            let (width, height) = op.surface;
+            let mut picture = match (&op.start, frame.take()) {
+                (Avc444Start::New, _) => Yuv444Frame::new(width, height),
+                (Avc444Start::Restored(restored), _) => restored.as_ref().clone(),
+                (Avc444Start::Kept, Some(Some(kept))) => kept,
+                (Avc444Start::Kept, None) => self.read_back_avc444(surface)?,
+                // Not reachable: an update after the end of a picture starts
+                // a new one.
+                (Avc444Start::Kept, Some(None)) => Yuv444Frame::new(width, height),
+            };
+            let views = avc444::op_views(&op).map_err(|_| ReplayFailure::Unconverted)?;
+            // Without an auxiliary view the layout is not read.
+            let layout = op
+                .auxiliary
+                .as_ref()
+                .map_or(Avc444Layout::V1, |(layout, _)| *layout);
+            views.apply(&mut picture, layout);
+            for &part in parts.get(&index).into_iter().flatten() {
+                pieces.push((part, picture.to_rgba(&wire_rect(part))));
+            }
+            frame = Some(Some(picture));
+        }
+        let frame = match frame {
+            Some(frame) => frame,
+            None => Some(self.read_back_avc444(surface)?),
+        };
+        Ok(Replayed { frame, pieces })
+    }
+
+    /// AVC444 surface `surface`'s 4:4:4 picture as the store holds it after
+    /// every operation pushed: a read-back (task 4.2), counted as one,
+    /// which fails and leaves the GPU as a read-back of pixels does.
+    fn read_back_avc444(&mut self, surface: SurfaceId) -> Result<Yuv444Frame, ReplayFailure> {
+        let asked = match (self.reach, self.sink.store.upgrade()) {
+            (Reach::Stuck(failure), _) => Err((failure, None)),
+            (Reach::Answers, None) => {
+                Err((ReadBackFailure::NoRenderer, Some(GpuExit::FrameStoreGone)))
+            }
+            (Reach::Answers, Some(store)) => {
+                #[cfg(test)]
+                {
+                    self.asked += 1;
+                }
+                store
+                    .read_back_avc444(surface, READ_BACK_WAIT)
+                    .map_err(|error| {
+                        log::warn!(
+                            "The 4:4:4 picture of surface {} was not read back: {error}",
+                            surface.0
+                        );
+                        let failure = ReadBackFailure::from(&error);
+                        (failure, Some(GpuExit::ReadBack(failure)))
+                    })
+            }
+        };
+        match asked {
+            Ok(texels) => {
+                self.sink.policy.note_read_back();
+                self.held.count_read_back();
+                if self.held.read_backs() > MAX_READ_BACKS {
+                    self.ask_exit(GpuExit::TooManyReadBacks);
+                }
+                crate::renderer::avc444::upstream_frame(&texels).map_err(|error| {
+                    log::warn!(
+                        "The 4:4:4 picture of surface {} read back did not convert: {error}",
+                        surface.0
+                    );
+                    ReplayFailure::ReadBack(ReadBackFailure::Gpu)
+                })
+            }
+            Err((failure, exit)) => {
+                if let ReadBackFailure::TimedOut | ReadBackFailure::Gpu = failure {
+                    self.reach = Reach::Stuck(failure);
+                }
+                if let Some(exit) = exit {
+                    self.ask_exit(exit);
+                }
+                Err(ReplayFailure::ReadBack(failure))
+            }
+        }
     }
 
     /// The rectangles held over the output: every surface's and the orphans.
@@ -654,6 +1147,20 @@ impl GpuMode {
         placed_rect(origin, bounds)
     }
 
+    /// Whether what forwarding `pdu` needs can depend on commands of the
+    /// message not followed yet: a mapping while pixels are held may show a
+    /// surface created earlier in the message over them, whose size the
+    /// bookkeeping learns only once the creation is followed.
+    pub(super) fn needs_the_run_followed(&self, pdu: &GfxPdu) -> bool {
+        matches!(
+            pdu,
+            GfxPdu::MapSurfaceToOutput(_)
+                | GfxPdu::MapSurfaceToScaledOutput(_)
+                | GfxPdu::MapSurfaceToWindow(_)
+                | GfxPdu::MapSurfaceToScaledWindow(_)
+        ) && self.held.held().next().is_some()
+    }
+
     /// What forwarding `pdu` needs: the surfaces whose held pixels it reads
     /// (or whose output area a mapping takes over) are paid back first, and
     /// so is a surface whose held pixels a write would cut too finely (more
@@ -721,7 +1228,13 @@ impl GpuMode {
                 self.committed.clear();
                 self.pending.clear();
                 self.left_pixels.clear();
-                self.ready = Some(Commit::default());
+                // Upstream's 4:4:4 pictures went with the reset; so do the
+                // GPU's, in the section that writes the reset.
+                self.end_every_avc444();
+                self.ready = Some(Commit {
+                    accepted: std::mem::take(&mut self.pending),
+                    held: OutputRegion::default(),
+                });
             }
             // A mapping upstream takes; one it refuses leaves the surface
             // where it is.
@@ -744,7 +1257,10 @@ impl GpuMode {
     /// progress are never shown (upstream drops its pending output with it),
     /// and its committed held pixels stay in the image as orphans.
     fn surface_gone(&mut self, surface: SurfaceId) {
-        self.pending.retain(|accepted| accepted.surface != surface);
+        // Its AVC444 updates go too: its 4:4:4 picture ends with it, and
+        // the end that follows them stays.
+        self.pending
+            .retain(|accepted| accepted.surface != Some(surface));
         self.orphan(surface);
     }
 
@@ -1099,9 +1615,14 @@ impl GpuMode {
     /// paid back into upstream's surfaces (into `channel_id`), and every
     /// later picture is converted on the CPU. The details give the reason.
     /// Leaving again changes nothing.
+    ///
+    /// The AVC444 surfaces' 4:4:4 pictures come back too (task 4.2), into
+    /// `frames`, the tap's CPU mode's ([`Self::take_back_avc444`]), and the
+    /// GPU's end.
     pub(super) fn leave(
         &mut self,
         upstream: &mut Upstream,
+        frames: &mut avc444::Frames,
         channel_id: u32,
         why: GpuExit,
         replies: &mut Vec<DvcMessage>,
@@ -1127,7 +1648,25 @@ impl GpuMode {
         let paid = surfaces
             .into_iter()
             .try_for_each(|surface| self.pay_back(upstream, channel_id, surface, replies));
-        self.refused.clear();
+        // The 4:4:4 pictures after the pay-backs, which may have read them
+        // too; refused operations are still part of them.
+        let on_gpu: Vec<SurfaceId> = self.avc444.keys().copied().collect();
+        for surface in on_gpu {
+            self.take_back_avc444(surface, frames);
+        }
+        // Refused AVC444 operations go to the store after all, before those
+        // not pushed yet, which build on them: the GPU's 4:4:4 pictures stay
+        // whole until they end. What they paint was paid back. (A refusal
+        // comes right after a take, so no frame is ready meanwhile.)
+        let refused = std::mem::take(&mut self.refused);
+        let mut kept: Vec<Accepted> = refused
+            .into_iter()
+            .filter(|accepted| !matches!(accepted.op, PictureOp::Avc420(_)))
+            .collect();
+        if !kept.is_empty() {
+            kept.append(&mut self.pending);
+            self.pending = kept;
+        }
         // What only the store has stays there; upstream's image never gets it.
         let lost = self.unreported();
         if !lost.is_empty() {
@@ -1165,13 +1704,22 @@ impl GpuMode {
             return Ok(());
         };
         // Newest first: each pixel takes the newest picture that covers it.
+        // An AVC444 update's pixels come from the surface's 4:4:4 picture as
+        // that update left it, which a replay gives (task 4.2).
         let mut conversions: Vec<(Arc<Picture>, Vec<SurfaceRect>)> = Vec::new();
-        for accepted in self.unpushed().collect::<Vec<_>>().into_iter().rev() {
-            if accepted.surface != surface {
+        let mut avc444_parts: BTreeMap<usize, Vec<SurfaceRect>> = BTreeMap::new();
+        let unpushed: Vec<&Accepted> = self.unpushed().collect();
+        for (index, accepted) in unpushed.into_iter().enumerate().rev() {
+            if accepted.surface != Some(surface) {
                 continue;
             }
+            let (painted, picture) = match &accepted.op {
+                PictureOp::Avc420(op) => (op.rects.clone(), Some(&op.picture)),
+                PictureOp::Avc444(op) => (avc444::op_painted(op), None),
+                PictureOp::Avc444Dropped(_) => continue,
+            };
             let mut parts = Vec::new();
-            for &rect in &accepted.op.rects {
+            for &rect in &painted {
                 parts.extend(
                     remaining
                         .rects()
@@ -1180,9 +1728,16 @@ impl GpuMode {
                 );
                 remaining.subtract(rect);
             }
-            if !parts.is_empty() {
-                conversions.push((Arc::clone(&accepted.op.picture), parts));
+            match (parts.is_empty(), picture) {
+                (true, _) => {}
+                (false, Some(picture)) => conversions.push((Arc::clone(picture), parts)),
+                (false, None) => {
+                    avc444_parts.insert(index, parts);
+                }
             }
+        }
+        if !avc444_parts.is_empty() {
+            self.pay_back_avc444(upstream, channel_id, surface, &avc444_parts, replies)?;
         }
         for (picture, parts) in conversions {
             // Planes were checked when the picture was taken
@@ -1224,9 +1779,63 @@ impl GpuMode {
         }
         upstream.flush(channel_id, Codec1Type::Uncompressed, replies)?;
         self.held.paid_back(surface);
-        self.pending.retain(|accepted| accepted.surface != surface);
+        // Its AVC420 pictures of the frame in progress go; its AVC444
+        // updates stay, since its 4:4:4 picture needs them (they paint what
+        // was paid back).
+        self.pending
+            .retain(|accepted| !accepted.is_avc420_of(surface));
         if self.held.read_backs() > MAX_READ_BACKS {
             self.ask_exit(GpuExit::TooManyReadBacks);
+        }
+        Ok(())
+    }
+
+    /// Writes `parts` of `surface` that AVC444 updates not in the store yet
+    /// painted last (keyed by their place among [`Self::unpushed`]) into
+    /// upstream's surface: each part as the 4:4:4 picture was right after
+    /// its update, replayed on the CPU ([`Self::replay_avc444`]). Parts that
+    /// cannot be had are reported.
+    fn pay_back_avc444(
+        &mut self,
+        upstream: &mut Upstream,
+        channel_id: u32,
+        surface: SurfaceId,
+        parts: &BTreeMap<usize, Vec<SurfaceRect>>,
+        replies: &mut Vec<DvcMessage>,
+    ) -> PduResult<()> {
+        let pieces = match self.replay_avc444(surface, parts) {
+            Ok(replayed) => replayed.pieces,
+            Err(failed) => {
+                let rects = parts.values().flatten().copied().collect();
+                self.report(failed.unpaid(surface, rects));
+                return Ok(());
+            }
+        };
+        for (part, rgba) in pieces {
+            if let (Mode::Left(_), Some(rect)) = (
+                self.mode,
+                self.held
+                    .origin(surface)
+                    .and_then(|origin| placed_rect(origin, part)),
+            ) {
+                self.left_pixels.push(RectPixels {
+                    rect,
+                    rgba: rgba.clone(),
+                });
+            }
+            let frame = DecodedFrame::new(rgba, u32::from(part.width()), u32::from(part.height()));
+            let piece = Piece {
+                destination: wire_rect(part),
+                source: Source::PictureOrigin { first_row: 0 },
+            };
+            upstream.write(
+                channel_id,
+                surface.0,
+                &piece,
+                &frame,
+                Codec1Type::Uncompressed,
+                replies,
+            )?;
         }
         Ok(())
     }
@@ -1454,6 +2063,28 @@ impl GpuMode {
     pub(super) fn read_backs_asked(&self) -> u32 {
         self.asked
     }
+}
+
+/// Whether upstream's `Yuv444Frame` takes `picture` as an AVC444 view as the
+/// GPU takes it (task 4.2): planes `upstream_frame` takes, or a hardware
+/// decoder's surface of a size upstream takes. Upstream combines and
+/// converts AVC444 with MS-RDPEGFX's own transform whatever the decoder's
+/// matrix, and so does the GPU, so the matrix is not read.
+fn view_converts_as_upstream(picture: &Picture) -> bool {
+    match picture {
+        Picture::Planes(planes) => cpu::check_planes(planes).is_ok(),
+        Picture::Surface(surface) => {
+            let size = surface.visible_size();
+            let fits = |side: u32| u16::try_from(side).is_ok();
+            fits(size.width) && fits(size.height)
+        }
+    }
+}
+
+/// The bytes a `surface` sized surface's 4:4:4 picture takes on the GPU.
+fn avc444_charge(surface: (u16, u16)) -> usize {
+    let padded = |side: u16| usize::from(side).next_multiple_of(MACROBLOCK as usize);
+    padded(surface.0) * padded(surface.1) * AVC444_TEXEL_BYTES
 }
 
 /// Whether the GPU converts `picture` exactly as upstream's CPU conversion:

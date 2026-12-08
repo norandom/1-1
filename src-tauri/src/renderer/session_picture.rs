@@ -23,17 +23,31 @@
 //! the picture again; the layer goes on for every session (requirement
 //! 5.2). A surface none of whose rectangles lands in the picture is neither
 //! imported nor downloaded.
+//!
+//! AVC444 (task 4.2): the picture keeps a 4:4:4 picture per AVC444 surface
+//! (`avc444::Avc444State`), made, restored from the CPU's and dropped by the
+//! tap's operations in their order, and applies each AVC444 update's views
+//! to it together before it paints the update's rectangles. A view that is
+//! a decoder surface is imported, or drawn from its download; one that
+//! gives no planes at all is left out, and the update's area is reported
+//! as lost pixels.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::import::{ImportError, Importer};
+use super::avc444::{
+    AuxiliaryUpdate, Avc444Converter, Avc444State, Avc444Update, RestoreError, StateSizeError,
+    ViewPlanes, ViewUpdate,
+};
+use super::import::{ImportError, ImportedPlanes, Importer};
 use super::picture::{
-    DecoderSurface, OutputRect, Picture, PictureError, PictureOp, View, checked_download,
+    Avc420Op, Avc444Op, Avc444Release, Avc444Start, DecoderSurface, OutputRect, Picture,
+    PictureError, PictureOp, PictureSize, SurfaceId, SurfaceRect, checked_download,
 };
 use super::region::OutputRegion;
-use super::shared_frame::{Damage, Recorded, SharedFrame, Update};
-use super::yuv::{self, PlaneError, YuvConverter};
+use super::shared_frame::{Avc444Texels, Damage, Recorded, SharedFrame, Update};
+use super::yuv::{self, PlaneError, YuvConverter, YuvFrame};
 
 /// The format of every session picture, and so the target format of the
 /// converter that draws into it.
@@ -61,10 +75,13 @@ pub enum SessionPictureError {
         damage_width: u32,
         damage_height: u32,
     },
-    /// A view not drawn on the GPU yet: AVC444 comes with tasks 4.1 and 4.2,
-    /// and the tap must not send it before.
-    #[error("{0:?} pictures are not drawn on the GPU yet")]
-    View(View),
+    /// An AVC444 surface's 4:4:4 picture cannot start as the tap's
+    /// operation says (task 4.2): it cannot be made at the surface's size,
+    /// the CPU's picture does not restore, or the surface has none to keep.
+    /// The tap sends AVC444 to the GPU only for surfaces whose picture fits
+    /// the session's, so this is a broken contract upstream of the renderer.
+    #[error("the 4:4:4 picture of surface {surface} did not start: {why}")]
+    Avc444 { surface: u16, why: String },
     /// The planes of a picture cannot be converted.
     #[error("an H.264 picture was not converted: {0}")]
     Planes(#[from] PlaneError),
@@ -87,11 +104,39 @@ pub(super) struct Imports<'a> {
     pub store: &'a SharedFrame,
 }
 
+/// The converters of a device, shared by every session (each conversion
+/// submits before the next one rewrites a converter's uniforms and
+/// planes), each made on the first picture that needs it, so a layer
+/// without H.264 never builds a shader and one without AVC444 never builds
+/// the 4:4:4 passes.
+#[derive(Default)]
+pub(super) struct Converters {
+    yuv: Option<YuvConverter>,
+    avc444: Option<Avc444Converter>,
+}
+
+impl Converters {
+    /// The converter of 4:2:0 pictures (AVC420).
+    pub fn yuv(&mut self, device: &wgpu::Device) -> &mut YuvConverter {
+        self.yuv
+            .get_or_insert_with(|| YuvConverter::new(device, FORMAT))
+    }
+
+    /// The converter of AVC444 updates (task 4.2).
+    pub fn avc444(&mut self, device: &wgpu::Device) -> &mut Avc444Converter {
+        self.avc444
+            .get_or_insert_with(|| Avc444Converter::new(device, FORMAT))
+    }
+}
+
 /// The complete picture of one H.264 session on the GPU: RGBA at the
 /// session's frame size. Its texture can be drawn, rendered into and copied
 /// from (the read-back of task 3.5).
 pub struct SessionPicture {
     texture: wgpu::Texture,
+    /// The 4:4:4 picture of each AVC444 surface (task 4.2), as the tap's
+    /// operations left it; independent of the session picture's size.
+    states: HashMap<SurfaceId, Avc444State>,
 }
 
 impl SessionPicture {
@@ -120,20 +165,20 @@ impl SessionPicture {
     pub(super) fn start(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        converter: &mut YuvConverter,
+        converters: &mut Converters,
         imports: Imports<'_>,
         full: &Damage,
         update: &Update,
     ) -> Result<Self, SessionPictureError> {
-        check_views(&update.pictures)?;
         let size = match &update.damage {
             Some(damage) if damage.full => frame_size(damage),
             _ => frame_size(full),
         };
         let mut picture = Self {
             texture: create_texture(device, size)?,
+            states: HashMap::new(),
         };
-        picture.apply_with(device, queue, converter, imports, update, Some(full))?;
+        picture.apply_with(device, queue, converters, imports, update, Some(full))?;
         Ok(picture)
     }
 
@@ -146,21 +191,49 @@ impl SessionPicture {
     ///
     /// # Errors
     ///
-    /// An AVC444 view, before anything is drawn; damage of another frame
-    /// size without the whole frame, or a frame no texture can hold, before
-    /// anything is drawn; planes the converter refuses, after the pictures
-    /// before them were drawn. Each ends the native layer, which shows the
-    /// session on the canvas instead. A decoder surface neither imported nor
-    /// downloaded is no error: its pixels are lost and reported to the store.
+    /// Damage of another frame size without the whole frame, or a frame no
+    /// texture can hold, before anything is drawn; planes the converter
+    /// refuses, or an AVC444 surface's 4:4:4 picture that cannot start as
+    /// the operation says, after the operations before them were done. Each
+    /// ends the native layer, which shows the session on the canvas instead.
+    /// A decoder surface neither imported nor downloaded is no error: its
+    /// pixels are lost and reported to the store.
     pub(super) fn apply(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        converter: &mut YuvConverter,
+        converters: &mut Converters,
         imports: Imports<'_>,
         update: &Update,
     ) -> Result<(), SessionPictureError> {
-        self.apply_with(device, queue, converter, imports, update, None)
+        self.apply_with(device, queue, converters, imports, update, None)
+    }
+
+    /// The texels of AVC444 surface `surface`'s 4:4:4 picture as it is
+    /// now (task 4.2); `None` when the picture has none for it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read`].
+    pub(in crate::renderer) fn read_avc444(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface: SurfaceId,
+        wait: GpuWait,
+    ) -> Result<Option<Avc444Texels>, ReadFailure> {
+        self.states
+            .get(&surface)
+            .map(|state| state.read(device, queue, wait))
+            .transpose()
+    }
+
+    /// The AVC444 surfaces with a 4:4:4 picture, for tests.
+    #[cfg(test)]
+    pub(super) fn avc444_surfaces(&self) -> Vec<SurfaceId> {
+        let mut surfaces: Vec<SurfaceId> = self.states.keys().copied().collect();
+        surfaces.sort_unstable();
+        surfaces
     }
 
     /// The texture to present or read back.
@@ -180,12 +253,11 @@ impl SessionPicture {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        converter: &mut YuvConverter,
+        converters: &mut Converters,
         imports: Imports<'_>,
         update: &Update,
         base: Option<&Damage>,
     ) -> Result<(), SessionPictureError> {
-        check_views(&update.pictures)?;
         if let Some(damage) = &update.damage {
             let size = frame_size(damage);
             if size != self.size() {
@@ -205,7 +277,38 @@ impl SessionPicture {
         // converter's uniforms and planes; the uploads below are queue
         // writes, ordered after those submissions.
         for op in &update.pictures {
-            draw(device, queue, converter, imports, op, &self.texture)?;
+            match op {
+                PictureOp::Avc420(op) => {
+                    draw(
+                        device,
+                        queue,
+                        converters.yuv(device),
+                        imports,
+                        op,
+                        &self.texture,
+                    )?;
+                }
+                PictureOp::Avc444(op) => {
+                    let state = start_avc444(device, queue, converters, &mut self.states, op)?;
+                    draw_avc444(
+                        device,
+                        queue,
+                        converters.avc444(device),
+                        imports,
+                        op,
+                        state,
+                        &self.texture,
+                    )?;
+                }
+                PictureOp::Avc444Dropped(release) => match release {
+                    Avc444Release::Every => self.states.clear(),
+                    Avc444Release::Surfaces(surfaces) => {
+                        for surface in surfaces {
+                            self.states.remove(surface);
+                        }
+                    }
+                },
+            }
         }
         for damage in base.into_iter().chain(&update.damage) {
             if frame_size(damage) == self.size() {
@@ -263,14 +366,203 @@ impl SessionPicture {
     }
 }
 
-/// Fails on the first view the GPU does not draw yet.
-fn check_views(ops: &[PictureOp]) -> Result<(), SessionPictureError> {
-    ops.iter().try_for_each(|op| match op.view {
-        View::Avc420 => Ok(()),
-        view @ (View::Avc444Main | View::Avc444Auxiliary(_)) => {
-            Err(SessionPictureError::View(view))
+/// The 4:4:4 picture AVC444 update `op` applies to, as its start says
+/// (task 4.2): a new one, upstream's frame restored, or the one the
+/// surface's earlier operations left. A new or restored picture replaces
+/// any the surface had. Each is made and submitted before the update's
+/// pictures are imported, so an import's staged wait rides on the update's
+/// own submit.
+///
+/// # Errors
+///
+/// The picture cannot be made at the surface's size, the frame does not
+/// restore, or the surface has none to keep: the tap's contract is broken.
+fn start_avc444<'s>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    converters: &mut Converters,
+    states: &'s mut HashMap<SurfaceId, Avc444State>,
+    op: &Avc444Op,
+) -> Result<&'s mut Avc444State, SessionPictureError> {
+    let failed = |why: String| SessionPictureError::Avc444 {
+        surface: op.surface_id.0,
+        why,
+    };
+    let (width, height) = op.surface;
+    let fresh = || {
+        Avc444State::new(device, queue, width, height)
+            .map_err(|error: StateSizeError| failed(error.to_string()))
+    };
+    match &op.start {
+        Avc444Start::Kept => states
+            .get_mut(&op.surface_id)
+            .ok_or_else(|| failed("the GPU holds no 4:4:4 picture to keep".to_owned())),
+        Avc444Start::New => {
+            let state = fresh()?;
+            states.insert(op.surface_id, state);
+            states
+                .get_mut(&op.surface_id)
+                .ok_or_else(|| failed("not kept".to_owned()))
         }
-    })
+        Avc444Start::Restored(frame) => {
+            let mut state = fresh()?;
+            converters
+                .avc444(device)
+                .restore(device, queue, &mut state, frame)
+                .map_err(|error: RestoreError| failed(error.to_string()))?;
+            states.insert(op.surface_id, state);
+            states
+                .get_mut(&op.surface_id)
+                .ok_or_else(|| failed("not kept".to_owned()))
+        }
+    }
+}
+
+/// The planes of one view of an AVC444 update, as the render thread got
+/// them.
+enum Got<'p> {
+    /// Planes in main memory: the software decoder's, or a hardware
+    /// decoder's handed over as planes.
+    Planes(&'p YuvFrame),
+    /// A decoder surface, imported.
+    Imported(ImportedPlanes, &'p dyn DecoderSurface),
+    /// A decoder surface that was not imported, drawn from its download.
+    Downloaded(YuvFrame),
+    /// A decoder surface neither imported nor downloaded: the view is left
+    /// out of the update.
+    Missing(Undrawn),
+}
+
+impl<'p> Got<'p> {
+    /// `picture`'s planes: imported, or downloaded when the import fails
+    /// (the failure goes to the store).
+    fn of(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        imports: Imports<'_>,
+        picture: &'p Picture,
+    ) -> Self {
+        let surface = match picture {
+            Picture::Planes(frame) => return Self::Planes(frame),
+            Picture::Surface(surface) => surface.as_ref(),
+        };
+        match imports.importer.import(device, queue, surface) {
+            Ok(planes) => return Self::Imported(planes, surface),
+            Err(error) => record_import_failure(imports.store, error),
+        }
+        match checked_download(surface) {
+            Ok(frame) => Self::Downloaded(frame),
+            Err(error) => Self::Missing(Undrawn::Download(error)),
+        }
+    }
+
+    fn planes(&self) -> Option<ViewPlanes<'_>> {
+        match self {
+            Self::Planes(frame) => Some(ViewPlanes::Memory(frame)),
+            Self::Imported(planes, surface) => {
+                Some(ViewPlanes::Gpu(planes.views(surface.matrix())))
+            }
+            Self::Downloaded(frame) => Some(ViewPlanes::Memory(frame)),
+            Self::Missing(_) => None,
+        }
+    }
+}
+
+/// Applies AVC444 update `op` to `state` and paints its rectangles into
+/// `target` (task 4.2): both views' planes are got first (imported,
+/// downloaded or in memory, in any mix), then one `Avc444Converter::apply`
+/// takes both and submits, and the imported pictures are held until the GPU
+/// has read them. A view without planes is left out, the other one is still
+/// applied and the rectangles painted, and the update's area is reported as
+/// lost pixels: the host is asked to draw it again.
+///
+/// # Errors
+///
+/// Planes in memory the converter refuses; nothing is drawn then.
+fn draw_avc444(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    converter: &mut Avc444Converter,
+    imports: Imports<'_>,
+    op: &Avc444Op,
+    state: &mut Avc444State,
+    target: &wgpu::Texture,
+) -> Result<(), SessionPictureError> {
+    let main = op
+        .main
+        .as_ref()
+        .map(|view| (view, Got::of(device, queue, imports, &view.picture)));
+    let auxiliary = op.auxiliary.as_ref().map(|(layout, view)| {
+        (
+            *layout,
+            view,
+            Got::of(device, queue, imports, &view.picture),
+        )
+    });
+    let update = Avc444Update {
+        main: main.as_ref().and_then(|(view, got)| {
+            Some(ViewUpdate {
+                planes: got.planes()?,
+                rects: &view.rects,
+            })
+        }),
+        auxiliary: auxiliary.as_ref().and_then(|(layout, view, got)| {
+            Some(AuxiliaryUpdate {
+                layout: *layout,
+                view: ViewUpdate {
+                    planes: got.planes()?,
+                    rects: &view.rects,
+                },
+            })
+        }),
+    };
+    converter.apply(device, queue, state, update, op.surface_origin, target)?;
+    let gots = main
+        .iter()
+        .map(|(view, got)| (*view, got))
+        .chain(auxiliary.iter().map(|(_, view, got)| (*view, got)));
+    let mut lost = None;
+    for (view, got) in gots {
+        match got {
+            Got::Imported(..) => imports
+                .importer
+                .hold_until_read(queue, Arc::clone(&view.picture)),
+            Got::Missing(why) => lost = Some(why),
+            Got::Planes(_) | Got::Downloaded(_) => {}
+        }
+    }
+    if let Some(why) = lost
+        && let Some(area) = avc444_area(op, target)
+        && imports.store.note_lost_pixels(area) == Recorded::First
+    {
+        log::warn!(
+            "Session picture: a view of an AVC444 update was neither imported nor downloaded \
+             ({why}); its pixels are lost until the host draws them again"
+        );
+    }
+    Ok(())
+}
+
+/// The target pixels AVC444 update `op` paints: the rectangle around its
+/// views' rectangles, clipped to the surface and to `target`.
+fn avc444_area(op: &Avc444Op, target: &wgpu::Texture) -> Option<OutputRect> {
+    let rects: Vec<SurfaceRect> = op
+        .main
+        .iter()
+        .chain(op.auxiliary.iter().map(|(_, view)| view))
+        .flat_map(|view| view.rects.iter().copied())
+        .collect();
+    let (width, height) = op.surface;
+    let surface = PictureSize {
+        width: u32::from(width),
+        height: u32::from(height),
+    };
+    around(&yuv::drawn_rects(
+        &rects,
+        surface,
+        op.surface_origin,
+        target.size(),
+    ))
 }
 
 /// Draws `op` into `target` at the op's surface origin, clipped to its
@@ -280,7 +572,7 @@ fn draw(
     queue: &wgpu::Queue,
     converter: &mut YuvConverter,
     imports: Imports<'_>,
-    op: &PictureOp,
+    op: &Avc420Op,
     target: &wgpu::Texture,
 ) -> Result<(), SessionPictureError> {
     match &*op.picture {
@@ -315,7 +607,7 @@ fn draw_surface(
     converter: &mut YuvConverter,
     imports: Imports<'_>,
     surface: &dyn DecoderSurface,
-    op: &PictureOp,
+    op: &Avc420Op,
     target: &wgpu::Texture,
 ) {
     let drawn = yuv::drawn_rects(
@@ -486,7 +778,7 @@ fn piece_uploads(area: OutputRect, piece: OutputRect) -> Vec<TexelUpload> {
 
 mod read_back;
 
-pub(super) use read_back::{GpuWait, ReadFailure, wait_for_gpu};
+pub(super) use read_back::{GpuWait, ReadFailure, read_texture, wait_for_gpu};
 
 #[cfg(test)]
 pub(crate) mod model;

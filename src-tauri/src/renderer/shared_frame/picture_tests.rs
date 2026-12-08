@@ -6,9 +6,12 @@ use std::thread;
 
 use super::*;
 use crate::renderer::native_layer::Wake;
-use crate::renderer::picture::{OutputPoint, OutputRect, Picture, PictureOp, SurfaceRect, View};
+use crate::renderer::picture::{
+    Avc420Op, Avc444Op, Avc444Release, Avc444Start, Avc444View, OutputPoint, OutputRect, Picture,
+    PictureOp, SurfaceId, SurfaceRect,
+};
 use crate::renderer::region::{OutputRegion, Region};
-use crate::renderer::session_picture::testing::FakeSurface;
+use crate::renderer::session_picture::testing::{FakeSurface, avc420};
 use crate::renderer::yuv::{Chroma, YuvFrame, YuvMatrix};
 
 /// A picture of `width` x `height` pixels whose planes are not filled: the
@@ -41,12 +44,11 @@ fn empty_planes(width: u32, height: u32) -> YuvFrame {
 
 /// An operation tagged with `seq` (its one rectangle's left edge).
 fn op_with(seq: u16, picture: Arc<Picture>) -> PictureOp {
-    PictureOp {
+    PictureOp::Avc420(Avc420Op {
         picture,
-        view: View::Avc420,
         surface_origin: OutputPoint { x: 0, y: 0 },
         rects: vec![SurfaceRect::new(seq, 0, seq + 1, 1).expect("a valid rectangle")],
-    }
+    })
 }
 
 fn op(seq: u16) -> PictureOp {
@@ -57,8 +59,66 @@ fn seqs(update: &Update) -> Vec<u16> {
     update
         .pictures
         .iter()
-        .map(|op| op.rects[0].left())
+        .map(|op| avc420(op).rects[0].left())
         .collect()
+}
+
+/// An AVC444 update of surface 1 with a view of each picture given.
+fn avc444(main: Option<Arc<Picture>>, auxiliary: Option<Arc<Picture>>) -> PictureOp {
+    let view = |picture| Avc444View {
+        picture,
+        rects: Vec::new(),
+    };
+    PictureOp::Avc444(Avc444Op {
+        surface_id: SurfaceId(1),
+        surface: (2, 2),
+        surface_origin: OutputPoint { x: 0, y: 0 },
+        start: Avc444Start::Kept,
+        main: main.map(view),
+        auxiliary: auxiliary.map(|picture| (ironrdp_egfx::avc444::Avc444Layout::V2, view(picture))),
+    })
+}
+
+// The queue counts decoded pictures, not operations (task 4.2): an AVC444
+// update with both views counts two, one with one view one, and the end of
+// 4:4:4 pictures none; a 4:4:4 picture handed over from the CPU counts its
+// bytes.
+#[test]
+fn the_queue_counts_an_avc444_updates_views_and_handed_over_pictures() {
+    let both = || avc444(Some(picture(2, 2)), Some(picture(2, 2)));
+    let store = SharedFrame::new(4, 2);
+    let half = MAX_QUEUED_PICTURES / 2;
+    let ops: Vec<PictureOp> = (0..half).map(|_| both()).collect();
+    assert!(store.has_room_for(&ops), "{half} updates of two views fit");
+    let mut more = ops.clone();
+    more.push(avc444(Some(picture(2, 2)), None));
+    assert!(!store.has_room_for(&more), "one view more does not");
+    let mut ends = ops;
+    ends.extend((0..100).map(|_| PictureOp::Avc444Dropped(Avc444Release::Every)));
+    assert!(
+        store.has_room_for(&ends),
+        "ends of 4:4:4 pictures count none"
+    );
+
+    // A large 4:4:4 picture handed over from the CPU counts its planes: it
+    // goes into an empty queue, but not after anything else.
+    let restored = PictureOp::Avc444(Avc444Op {
+        start: Avc444Start::Restored(Arc::new(ironrdp_egfx::avc444::Yuv444Frame::new(4800, 4800))),
+        ..match avc444(Some(picture(2, 2)), None) {
+            PictureOp::Avc444(op) => op,
+            _ => unreachable!("an AVC444 operation"),
+        }
+    });
+    assert!(store.has_room_for(std::slice::from_ref(&restored)));
+    let mut guard = store.begin_write();
+    guard
+        .push_pictures(vec![op(0)], OutputRegion::default())
+        .expect("room");
+    drop(guard);
+    assert!(
+        !store.has_room_for(&[restored]),
+        "66 MiB of planes after another picture exceed the bytes"
+    );
 }
 
 /// The whole frame of a store made `width` x `height`. Not asked of the
@@ -286,7 +346,7 @@ fn the_writer_asks_before_pushing_and_the_queue_takes_more_after_a_take() {
         .push_pictures(vec![op(100)], held_pixel(small(), 3, 1))
         .expect_err("full");
     assert_eq!(refused.ops.len(), 1);
-    assert_eq!(refused.ops[0].rects[0].left(), 100);
+    assert_eq!(avc420(&refused.ops[0]).rects[0].left(), 100);
     assert!(holds(&refused.held, 3, 1));
     // An empty push still replaces the held region.
     guard
@@ -438,7 +498,7 @@ fn after_the_let_go_no_picture_stays_in_the_queue() {
     let sf = SharedFrame::new(4, 2);
     sf.set_wake(Arc::new(Wake::default()));
     let queued = op_with(1, surface(2, 2));
-    let released = Arc::downgrade(&queued.picture);
+    let released = Arc::downgrade(&avc420(&queued).picture);
     let mut guard = sf.begin_write();
     guard.note_received(Instant::now());
     guard
@@ -454,7 +514,7 @@ fn after_the_let_go_no_picture_stays_in_the_queue() {
     assert!(!sf.has_room_for(&[op(2)]), "no room once let go");
 
     let late = op_with(3, surface(2, 2));
-    let late_released = Arc::downgrade(&late.picture);
+    let late_released = Arc::downgrade(&avc420(&late).picture);
     let mut guard = sf.begin_write();
     guard
         .push_pictures(vec![late], held_pixel(small(), 1, 1))

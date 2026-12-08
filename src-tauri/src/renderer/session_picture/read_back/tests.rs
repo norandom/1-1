@@ -8,7 +8,6 @@ use crate::renderer::session_picture::testing::{
     Step, Writer, assert_read_back, gpu, i420, nv12, op, output_rect, read_back, surface_rect,
 };
 use crate::renderer::shared_frame::SharedFrame;
-use crate::renderer::yuv::YuvConverter;
 
 /// What the GPU writes for `plan` from a `width`-wide frame of tight RGBA
 /// `image`: each copy's rows, `pitch` apart from its offset; the rest of
@@ -143,7 +142,7 @@ fn shown() -> Option<Shown> {
         eprintln!("skipped: no GPU adapter or device");
         return None;
     };
-    let mut converter = YuvConverter::new(&device, super::super::FORMAT);
+    let mut converters = super::super::Converters::default();
     let store = SharedFrame::new(70, 45);
     let mut writer = Writer::new(70, 45);
     writer.section(
@@ -166,7 +165,7 @@ fn shown() -> Option<Shown> {
         importer: &importer,
         store: &store,
     };
-    let picture = SessionPicture::start(&device, &queue, &mut converter, imports, &full, &update)
+    let picture = SessionPicture::start(&device, &queue, &mut converters, imports, &full, &update)
         .expect("the GPU starts the picture");
     let model = PictureModel::start(&store, &full, &update).expect("the model starts");
     Some(Shown {

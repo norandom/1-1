@@ -74,7 +74,7 @@ pub(super) fn padded(width: u16, height: u16) -> (usize, usize) {
 /// row `16 m + k` carries U row `16 m + 2 k + 1` for `k` below 8 and V row
 /// `16 m + 2 (k - 8) + 1` above, and its chroma planes the odd columns of
 /// even rows.
-pub(super) fn texels(frame: &Yuv444Frame) -> Vec<u8> {
+pub(crate) fn texels(frame: &Yuv444Frame) -> Vec<u8> {
     let (main, auxiliary) = frame.split(Avc444Layout::V1).expect("a test picture");
     let (stride, rows) = padded(frame.width(), frame.height());
     fn row_of(view: &Yuv420Frame, row: usize) -> &[u8] {

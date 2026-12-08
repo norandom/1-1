@@ -12,23 +12,27 @@ use super::region::OutputRegion;
 
 mod read_back;
 
-#[cfg(test)]
-pub(super) use read_back::ReadBackAnswer;
 pub(super) use read_back::ReadBackRequest;
-pub use read_back::{ReadBackError, RectPixels};
+#[cfg(test)]
+pub(super) use read_back::{Avc444Answer, ReadBackAnswer};
+pub use read_back::{Avc444Texels, ReadBackError, RectPixels};
 
 /// At most this many pictures wait for the render thread. A minimized window
 /// or a stalled renderer takes nothing, and each picture holds megabytes of
 /// planes or a decoder surface. The writer asks
 /// ([`SharedFrame::has_room_for`]) before it chooses the GPU for an update.
+/// Counted in decoded pictures, not operations: an AVC444 update holds one
+/// per view (task 4.2), so 8 updates with both views fill the queue, and a
+/// decoder's pool needs no more textures for AVC444 than for AVC420.
 pub const MAX_QUEUED_PICTURES: usize = 16;
 
 /// And at most about this many bytes of them, estimated as 4:2:0 planes of
-/// each picture's size. An empty queue takes one push of any byte size
-/// (within [`MAX_QUEUED_PICTURES`]), so a session with very large pictures
-/// can still use the GPU. A decoder surface counts as the planes of its
-/// visible size: about that much of the decoder's memory waits with it, and
-/// that much main memory when the layer downloads it.
+/// each picture's size, and the planes of a 4:4:4 picture handed over from
+/// the CPU. An empty queue takes one push of any byte size (within
+/// [`MAX_QUEUED_PICTURES`]), so a session with very large pictures can
+/// still use the GPU. A decoder surface counts as the planes of its visible
+/// size: about that much of the decoder's memory waits with it, and that
+/// much main memory when the layer downloads it.
 pub const MAX_QUEUED_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Times to the presented picture kept per connection: the latest this
@@ -709,17 +713,28 @@ fn fits(queued: &[PictureOp], more: &[PictureOp]) -> bool {
     if more.is_empty() {
         return true;
     }
-    let count = queued.len().saturating_add(more.len());
+    let count = pictures(queued).saturating_add(pictures(more));
     let bytes = estimated_bytes(queued).saturating_add(estimated_bytes(more));
     count <= MAX_QUEUED_PICTURES && (queued.is_empty() || bytes <= MAX_QUEUED_BYTES)
 }
 
-/// The bytes of 4:2:0 planes of each picture's size.
+/// The decoded pictures `ops` hold: an AVC444 update holds one per view
+/// (task 4.2), the end of 4:4:4 pictures none.
+fn pictures(ops: &[PictureOp]) -> usize {
+    ops.iter().map(|op| op.pictures().count()).sum()
+}
+
+/// The bytes of 4:2:0 planes of each picture's size, and of the 4:4:4
+/// pictures handed over from the CPU.
 fn estimated_bytes(ops: &[PictureOp]) -> u64 {
     ops.iter().fold(0, |sum: u64, op| {
-        let size = op.picture.size();
-        let luma = u64::from(size.width) * u64::from(size.height);
-        sum.saturating_add(luma.saturating_add(luma / 2))
+        let planes = op.pictures().fold(0, |sum: u64, picture| {
+            let size = picture.size();
+            let luma = u64::from(size.width) * u64::from(size.height);
+            sum.saturating_add(luma.saturating_add(luma / 2))
+        });
+        sum.saturating_add(planes)
+            .saturating_add(op.restored_bytes())
     })
 }
 

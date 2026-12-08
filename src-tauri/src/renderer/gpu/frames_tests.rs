@@ -5,7 +5,6 @@
 //! and on wgpu's GL backend, which cannot build the present pipeline.
 
 use super::*;
-use crate::renderer::picture::View as PictureView;
 use crate::renderer::session_picture::model::ModelSession;
 use crate::renderer::session_picture::testing::{
     Step, Writer, i420, nv12, op, output_rect, present_gpu, read_back, surface_rect,
@@ -449,61 +448,126 @@ fn a_first_picture_that_arrives_while_minimized_shows_on_restore() {
     assert_eq!(layer.clock.presented(), None, "not timed");
 }
 
-/// An AVC444 view ends the layer with a reason and draws nothing: neither a
-/// first picture nor one more on an existing picture.
+/// AVC444 updates (task 4.2) through the render thread's passes: a first
+/// picture made of one, more of them with AVC420 between, each present
+/// showing what the model shows; the surface's 4:4:4 picture read back
+/// through the store, served by a pass, equal to the model's. An update
+/// that keeps a 4:4:4 picture the GPU does not hold ends the layer with a
+/// reason.
 #[test]
-fn an_avc444_view_fails_the_pass_and_draws_nothing() {
+fn avc444_updates_are_drawn_and_their_pictures_read_back() {
+    use ironrdp_egfx::avc444::Avc444Layout;
+
+    use crate::renderer::picture::{Avc444Start, Picture, SurfaceId};
+    use crate::renderer::session_picture::testing::{avc444_op, avc444_view};
+
     let Some(mut layer) = layer() else { return };
-    let (a, b) = (SharedFrame::new(8, 8), SharedFrame::new(8, 8));
+    let (a, model_store) = (SharedFrame::new(24, 20), SharedFrame::new(24, 20));
     layer.stores.register("a", &a);
-    let avc444 = |view| {
-        let mut avc444 = op(i420(4, 4, 1), (0, 0), &[surface_rect(0, 0, 4, 4)]);
-        avc444.view = view;
-        avc444
+    let mut model = ModelSession::default();
+    let mut writer = Writer::new(24, 20);
+    let update = |start, seed| {
+        avc444_op(
+            7,
+            (19, 15),
+            (3, 2),
+            start,
+            Some(avc444_view(
+                Picture::Planes(i420(32, 16, seed)),
+                &[surface_rect(0, 0, 19, 15)],
+            )),
+            Some((
+                Avc444Layout::V2,
+                avc444_view(
+                    Picture::Planes(nv12(&i420(19, 15, seed + 1))),
+                    &[surface_rect(3, 1, 15, 11), surface_rect(9, 9, 9, 13)],
+                ),
+            )),
+        )
     };
-    Writer::new(8, 8).section(&[&a], vec![Step::Picture(avc444(PictureView::Avc444Main))]);
+    writer.section(
+        &[&a, &model_store],
+        vec![
+            Step::Rgba(output_rect(0, 0, 24, 20), 1),
+            Step::Picture(update(Avc444Start::New, 2)),
+        ],
+    );
+    let pass = layer.pass("a");
+    model.take(&model_store).expect("the model takes AVC444");
+    let shown = |model: &ModelSession| model.picture().expect("started").rgba().to_vec();
+    assert_shows(
+        &layer.presented("a", (24, 20), &pass),
+        &shown(&model),
+        24,
+        "first",
+    );
+    writer.section(
+        &[&a, &model_store],
+        vec![
+            Step::Picture(op(i420(8, 8, 4), (0, 0), &[surface_rect(0, 0, 8, 8)])),
+            Step::Picture(update(Avc444Start::Kept, 5)),
+            Step::Rgba(output_rect(10, 10, 14, 12), 6),
+        ],
+    );
+    let pass = layer.pass("a");
+    model.take(&model_store).expect("the model takes AVC444");
+    assert_shows(
+        &layer.presented("a", (24, 20), &pass),
+        &shown(&model),
+        24,
+        "second",
+    );
+
+    // The 4:4:4 picture, read back as the tap does, served by a pass.
+    let reader = {
+        let a = Arc::clone(&a);
+        let seen = layer.stores.wake().wait(u64::MAX, Duration::ZERO);
+        let reader =
+            std::thread::spawn(move || a.read_back_avc444(SurfaceId(7), Duration::from_secs(30)));
+        assert_ne!(
+            layer.stores.wake().wait(seen, Duration::from_secs(30)),
+            seen,
+            "filed"
+        );
+        reader
+    };
+    let _ = layer.pass("a");
+    let texels = reader.join().expect("no panic").expect("read back");
+    assert_eq!(
+        Some(texels),
+        model
+            .picture()
+            .and_then(|picture| picture.avc444_texels(SurfaceId(7)))
+    );
+
+    // Keeping a picture the GPU does not hold.
+    writer.section(
+        &[&a],
+        vec![Step::Picture(avc444_op(
+            8,
+            (4, 4),
+            (0, 0),
+            Avc444Start::Kept,
+            None,
+            Some((
+                Avc444Layout::V1,
+                avc444_view(Picture::Planes(i420(4, 4, 9)), &[surface_rect(0, 0, 4, 4)]),
+            )),
+        ))],
+    );
     let failure = layer
         .frames
         .pass(&layer.stores, Some("a"), &mut layer.clock)
         .err()
-        .expect("an AVC444 view fails");
+        .expect("the pass fails");
     assert!(failure.to_string().contains("session a"), "{failure}");
-    assert_eq!(
-        failure.session_error(),
-        Some(&SessionPictureError::View(PictureView::Avc444Main))
+    assert!(
+        matches!(
+            failure.session_error(),
+            Some(SessionPictureError::Avc444 { surface: 8, .. })
+        ),
+        "{failure}"
     );
-    assert!(layer.frames.sessions.is_empty(), "no picture made");
-
-    layer.stores.register("b", &b);
-    let mut writer = Writer::new(8, 8);
-    writer.section(
-        &[&b],
-        vec![Step::Picture(op(
-            i420(8, 8, 2),
-            (0, 0),
-            &[surface_rect(0, 0, 8, 8)],
-        ))],
-    );
-    let pass = layer.pass("b");
-    let before = layer.presented("b", (8, 8), &pass);
-    let auxiliary = PictureView::Avc444Auxiliary(ironrdp_egfx::avc444::Avc444Layout::V1);
-    writer.section(
-        &[&b],
-        vec![
-            Step::Picture(op(i420(8, 8, 3), (0, 0), &[surface_rect(0, 0, 8, 8)])),
-            Step::Picture(avc444(auxiliary)),
-        ],
-    );
-    let failure = layer
-        .frames
-        .pass(&layer.stores, Some("b"), &mut layer.clock)
-        .err()
-        .expect("an AVC444 view fails");
-    assert_eq!(
-        failure.session_error(),
-        Some(&SessionPictureError::View(auxiliary))
-    );
-    assert_eq!(layer.presented("b", (8, 8), &pass), before, "nothing drawn");
 }
 
 mod read_backs;

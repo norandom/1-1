@@ -8,7 +8,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use ironrdp_egfx::avc444::Avc444Layout;
+use ironrdp_egfx::avc444::{Avc444Layout, Yuv444Frame};
 use serde::{Deserialize, Serialize};
 
 use super::yuv::{YuvFrame, YuvMatrix};
@@ -163,36 +163,121 @@ pub enum PictureError {
     },
 }
 
-/// What an H.264 picture is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum View {
+/// A graphics surface as the host numbers it (`surfaceId`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SurfaceId(pub u16);
+
+/// One operation on a session's GPU picture: what the frame store queues
+/// and the render thread carries out, in arrival order.
+#[derive(Debug, Clone)]
+pub enum PictureOp {
     /// The one picture of an AVC420 update.
-    Avc420,
-    /// The main view of an AVC444 update: luma and subsampled chroma.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the tap sends AVC444 views with task 4.2")
-    )]
-    Avc444Main,
-    /// The auxiliary view of an AVC444 update: the chroma the main view
-    /// leaves out. Upstream's layout, so the GPU pass mirrors upstream's
-    /// `Yuv444Frame::apply_auxiliary_view` without a mapping.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the tap sends AVC444 views with task 4.2")
-    )]
-    Avc444Auxiliary(Avc444Layout),
+    Avc420(Avc420Op),
+    /// The views of one AVC444 or AVC444v2 update of a surface (task 4.2):
+    /// applied to the surface's 4:4:4 picture together, then painted.
+    Avc444(Avc444Op),
+    /// The 4:4:4 pictures of surfaces end, where upstream drops its own
+    /// (a surface created again or deleted, a graphics or protocol reset),
+    /// or where the CPU takes a surface's picture over.
+    Avc444Dropped(Avc444Release),
 }
 
-/// One picture for some rectangles of the session's output.
+impl PictureOp {
+    /// The decoded pictures the operation holds: one for AVC420, one or two
+    /// for AVC444, none for the end of 4:4:4 pictures.
+    pub fn pictures(&self) -> impl Iterator<Item = &Arc<Picture>> {
+        let (first, second) = match self {
+            Self::Avc420(op) => (Some(&op.picture), None),
+            Self::Avc444(op) => (
+                op.main.as_ref().map(|view| &view.picture),
+                op.auxiliary.as_ref().map(|(_, view)| &view.picture),
+            ),
+            Self::Avc444Dropped(_) => (None, None),
+        };
+        first.into_iter().chain(second)
+    }
+
+    /// The bytes of main memory a 4:4:4 picture handed over from the CPU
+    /// holds ([`Avc444Start::Restored`]); zero for everything else.
+    pub fn restored_bytes(&self) -> u64 {
+        match self {
+            Self::Avc444(Avc444Op {
+                start: Avc444Start::Restored(frame),
+                ..
+            }) => u64::try_from(frame.allocated_bytes()).unwrap_or(u64::MAX),
+            Self::Avc420(_) | Self::Avc444(_) | Self::Avc444Dropped(_) => 0,
+        }
+    }
+}
+
+/// An AVC420 picture for some rectangles of the session's output.
 #[derive(Debug, Clone)]
-pub struct PictureOp {
+pub struct Avc420Op {
     pub picture: Arc<Picture>,
-    pub view: View,
     /// Where the picture's surface sits in the output.
     pub surface_origin: OutputPoint,
     /// The update's region rectangles, in surface coordinates.
     pub rects: Vec<SurfaceRect>,
+}
+
+/// One AVC444 or AVC444v2 update of a surface, as upstream's
+/// `decode_avc444` takes it: its views, each with its region rectangles,
+/// combined into the surface's 4:4:4 picture, the main view first, then
+/// every rectangle of both views painted at the surface's origin.
+#[derive(Debug, Clone)]
+pub struct Avc444Op {
+    pub surface_id: SurfaceId,
+    /// The surface's width and height, which its 4:4:4 picture has.
+    pub surface: (u16, u16),
+    /// Where the surface sits in the output.
+    pub surface_origin: OutputPoint,
+    /// What the surface's 4:4:4 picture is before this update.
+    pub start: Avc444Start,
+    /// Luma and subsampled chroma; absent in a chroma-only update.
+    pub main: Option<Avc444View>,
+    /// The chroma samples the main view leaves out, packed as the layout
+    /// says (AVC444: `V1`, AVC444v2: `V2`); absent in a luma-only update.
+    pub auxiliary: Option<(Avc444Layout, Avc444View)>,
+}
+
+/// One view of an AVC444 update: its decoded picture, of the size the
+/// decoder gave (the same in every mode, so the GPU combines exactly what
+/// upstream combines), and its region rectangles in surface coordinates as
+/// the wire has them, empty ones kept, inverted ones dropped.
+#[derive(Debug, Clone)]
+pub struct Avc444View {
+    pub picture: Arc<Picture>,
+    pub rects: Vec<SurfaceRect>,
+}
+
+/// What a surface's 4:4:4 picture is before an AVC444 update.
+#[derive(Debug, Clone)]
+pub enum Avc444Start {
+    /// What the earlier operations of the surface left.
+    Kept,
+    /// A new picture, as upstream's `Yuv444Frame::new` makes it: upstream
+    /// had none for the surface.
+    New,
+    /// The picture the tap's CPU mode held, upstream's frame, which the GPU
+    /// takes over.
+    Restored(Arc<Yuv444Frame>),
+}
+
+/// Which surfaces' 4:4:4 pictures end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Avc444Release {
+    Surfaces(Vec<SurfaceId>),
+    Every,
+}
+
+impl Avc444Release {
+    /// Whether `surface`'s picture is among those that end.
+    pub fn includes(&self, surface: SurfaceId) -> bool {
+        match self {
+            Self::Surfaces(surfaces) => surfaces.contains(&surface),
+            Self::Every => true,
+        }
+    }
 }
 
 /// A rectangle in a surface's coordinates, right and bottom exclusive, as
@@ -215,6 +300,17 @@ impl SurfaceRect {
             right,
             bottom,
         })
+    }
+
+    /// From the corner to the farthest pixel a surface can have: every
+    /// pixel of any surface.
+    pub const fn whole() -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            right: u16::MAX,
+            bottom: u16::MAX,
+        }
     }
 
     pub fn left(self) -> u16 {
