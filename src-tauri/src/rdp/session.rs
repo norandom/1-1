@@ -585,7 +585,9 @@ mod share_source_tests {
     // passed on, from the session's connect function to the connection and
     // from there to the decoder search, which decides on it. The lines before
     // the search only hand an argument on; what the search got is read in it
-    // (`picture::search_told`).
+    // (`picture::search_told`). The search keeps that per thread, and this
+    // runtime runs on one thread: with `flavor = "multi_thread"` the read
+    // below could miss.
     #[tokio::test]
     async fn the_answer_of_the_marks_reaches_the_decoders_search() {
         use crate::rdp::h264::hardware::{FailedHosts, HostKey, Marked};

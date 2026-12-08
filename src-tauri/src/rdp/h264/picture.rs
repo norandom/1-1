@@ -1185,6 +1185,9 @@ mod tests {
             (Some("\u{a0}nocopy"), PictureOverride::Cpu),
             (Some("\u{feff}convert"), PictureOverride::Cpu),
             (Some("сpu"), PictureOverride::Cpu),
+            // ASCII whitespace around a word is trimmed, for each word.
+            (Some(" convert "), PictureOverride::Convert),
+            (Some("\tnocopy\n"), PictureOverride::NoCopy),
         ];
         for (value, expected) in cases {
             assert_eq!(PictureOverride::parse(value), expected, "{value:?}");
