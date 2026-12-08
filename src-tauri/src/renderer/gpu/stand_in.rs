@@ -10,19 +10,32 @@ use std::time::Duration;
 
 use super::Frames;
 use crate::renderer::display_path::{DisplayPathState, Path, Reason};
+use crate::renderer::import::{Importer, Opened};
 use crate::renderer::session_picture::testing::{import_by_upload, present_gpu};
 use crate::renderer::shared_frame::SharedFrame;
 
-/// How the stand-in imports a decoder's surface (task 7.2).
+/// How the stand-in imports a decoder's surface (tasks 7.2 and 8.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GpuImports {
-    /// The platform's import, which fails on every platform until tasks
-    /// 8.3, 9.3 and 10.2: the surface is drawn from its download.
+    /// The platform's import: on Windows it opens a decoder's shared NV12
+    /// texture (task 8.3) and fails for any other handle; on macOS and Linux
+    /// it fails until tasks 9.3 and 10.2. A surface whose import fails is
+    /// drawn from its download.
     AsThePlatform,
-    /// An import that works, standing in for those tasks: the surface's
-    /// NV12 download uploaded into two plane textures
-    /// (`testing::import_by_upload`).
+    /// An import that works for any surface, standing in where the
+    /// platform's cannot: the surface's NV12 download uploaded into two
+    /// plane textures (`testing::import_by_upload`).
     ByUpload,
+}
+
+impl GpuImports {
+    /// The render thread's importer for this.
+    fn importer(self) -> Importer {
+        Importer::new(match self {
+            Self::AsThePlatform => Opened::import,
+            Self::ByUpload => import_by_upload,
+        })
+    }
 }
 
 /// One store served by the render thread's passes (`Frames::drain`, as
@@ -42,6 +55,17 @@ impl GpuServer {
     /// GL).
     pub(crate) fn importing(store: &Arc<SharedFrame>, imports: GpuImports) -> Option<Self> {
         let (device, queue) = present_gpu()?;
+        Some(Self::on_device(store, imports, device, queue))
+    }
+
+    /// [`Self::importing`] on `device`, which must be able to build the
+    /// layer's present pipeline (not GL).
+    pub(crate) fn on_device(
+        store: &Arc<SharedFrame>,
+        imports: GpuImports,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    ) -> Self {
         let stores = DisplayPathState::new(Path::Native, Reason::Available);
         stores.register("session", store);
         let stop = Arc::new(AtomicBool::new(false));
@@ -49,10 +73,7 @@ impl GpuServer {
             let (stores, stop) = (Arc::clone(&stores), Arc::clone(&stop));
             thread::spawn(move || {
                 let mut frames = Frames::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
-                frames.import = match imports {
-                    GpuImports::AsThePlatform => crate::renderer::import::import,
-                    GpuImports::ByUpload => import_by_upload,
-                };
+                frames.importer = imports.importer();
                 let wake = stores.wake();
                 let mut seen = 0;
                 while !stop.load(Ordering::Acquire) {
@@ -65,11 +86,11 @@ impl GpuServer {
                 stores.renderer_ended();
             })
         };
-        Some(Self {
+        Self {
             stores,
             stop,
             thread: Some(thread),
-        })
+        }
     }
 }
 

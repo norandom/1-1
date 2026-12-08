@@ -4,8 +4,8 @@
 //! A pool serves one picture size. A texture is taken for a picture by a
 //! [`Lease`] and given back when the lease, held by the picture's
 //! [`Surface`], is dropped: "the surface is dropped" is the pool's one
-//! signal that nothing reads the texture any more (see the module of the
-//! decoder for what that means once the layer imports, task 8.3). A pool
+//! signal that nothing reads the texture any more (the layer drops an
+//! imported surface only once its GPU has read it, task 8.3). A pool
 //! grows on demand up to [`MAX_TEXTURES`]; past that the decoder hands
 //! the picture over as planes instead of waiting. Surfaces keep their pool,
 //! and through it the device, alive: a pool replaced after a resolution

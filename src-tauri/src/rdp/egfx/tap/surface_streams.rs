@@ -117,7 +117,7 @@ fn on_every_render_side(stream: fn(Render)) {
 
 // Task 7.2, done-when: the hardware decoder's surfaces go to the store
 // without a copy ("no copy" in effect and counted). The layer cannot import
-// them (every platform's import is a stub until tasks 8.3, 9.3 and 10.2):
+// them (these stand-in surfaces have no handle, which no import opens):
 // the render side records the failure in the store and draws each surface
 // from its download. The tap reads the failure at the next graphics frame's
 // end, which is the end of the frame whose update it decoded meanwhile: from
@@ -282,6 +282,70 @@ fn with_a_working_import_every_surface_goes_without_a_copy() {
             None
         );
     });
+}
+
+// Task 8.3, Windows: the platform's import opens a decoder's shared texture
+// now; a handle that opens on no device (a file's NT handle) fails there.
+// On the render thread's real passes (the model cannot fail such an import)
+// the failure goes to the store, the surface is drawn from its download,
+// and from the access unit after the frame end at which the tap reads the
+// failure the decoder hands over planes, converted on the GPU, the details
+// giving the import's reason. Every step shows upstream alone's image.
+#[cfg(windows)]
+#[test]
+fn a_handle_that_does_not_open_takes_the_session_to_planes() {
+    let Some((mut three, mut server)) = opened(Render::Gpu, SurfaceImports::Unopenable) else {
+        return;
+    };
+    assert_eq!(
+        three.policy().observation().picture_path,
+        Some(PicturePath::NoCopy)
+    );
+    let step = send_frame(
+        &mut three,
+        &mut server,
+        1,
+        vec![avc420(&[region(0, 0, W, H)], &unit(1))],
+    );
+    assert_eq!(on_cpu(&step.gpu), 0, "the surface went to the GPU");
+    let failure = three.store().expect("the store").import_failure();
+    assert!(
+        matches!(
+            failure,
+            Some(ImportError::NotOpened {
+                what: "texture",
+                ..
+            })
+        ),
+        "{failure:?}"
+    );
+    for frame_id in 2..=4 {
+        let step = send_frame(
+            &mut three,
+            &mut server,
+            frame_id,
+            vec![avc420(&[region(0, 0, W, H)], &unit(frame_id as u8))],
+        );
+        assert_eq!(on_cpu(&step.gpu), 0, "frame {frame_id} on the GPU");
+    }
+    assert_eq!(three.handed_over(), [Surfaces, Surfaces, Planes, Planes]);
+    let observation = three.policy().observation();
+    assert_eq!(observation.picture_path, Some(PicturePath::GpuConversion));
+    let reason = observation.picture_path_reason.unwrap_or_default();
+    assert!(
+        reason.starts_with(
+            "the layer could not import the decoder's pictures (the decoder's texture did not \
+             open on the layer's GPU device (HRESULT 0x"
+        ),
+        "{reason}"
+    );
+    assert_eq!(frames(&three), [2, 2, 0], "no copy, GPU, CPU");
+    assert_eq!(
+        three.store().and_then(|store| store.take_lost_pixels()),
+        None
+    );
+    three.leave_gpu();
+    three.assert_surfaces_equal(&server.uncompressed(&refresh(9)));
 }
 
 // Task 7.2: a connection made after the layer failed to import a surface of

@@ -9,21 +9,25 @@
 //! switches of the visible session, because a picture's pixels exist only
 //! there.
 //!
-//! A hardware decoder's surface (task 7.1) is imported, converted and
-//! released in one pass: its plane views live for the conversion's call,
-//! and the update that holds it is dropped by the render thread after the
-//! pass. When the import fails, the failure is recorded in the session's
-//! frame store (`SharedFrame::record_import_failure`) and the surface's
-//! download is converted instead. When the download fails too, the picture
-//! is not drawn: its area keeps the pixels it had, the store hears of the
-//! lost pixels (`SharedFrame::note_lost_pixels`), and the session asks the
-//! host to draw the picture again; the layer goes on for every session
-//! (requirement 5.2). A surface none of whose rectangles lands in the
-//! picture is neither imported nor downloaded.
+//! A hardware decoder's surface (task 7.1) is imported and converted in one
+//! pass: its plane views live for the conversion's call, which submits.
+//! The importer then holds the picture until the GPU has done that submit
+//! (task 8.3), since the decoder writes into a surface's memory again once
+//! it is dropped; the update that carried it is dropped by the render
+//! thread after the pass. When the import fails, the failure is recorded in
+//! the session's frame store (`SharedFrame::record_import_failure`) and the
+//! surface's download is converted instead; such a surface is let go of
+//! with the update. When the download fails too, the picture is not drawn:
+//! its area keeps the pixels it had, the store hears of the lost pixels
+//! (`SharedFrame::note_lost_pixels`), and the session asks the host to draw
+//! the picture again; the layer goes on for every session (requirement
+//! 5.2). A surface none of whose rectangles lands in the picture is neither
+//! imported nor downloaded.
 
 use std::ops::Range;
+use std::sync::Arc;
 
-use super::import::{Import, ImportError};
+use super::import::{ImportError, Importer};
 use super::picture::{
     DecoderSurface, OutputRect, Picture, PictureError, PictureOp, View, checked_download,
 };
@@ -70,13 +74,14 @@ pub enum SessionPictureError {
     DeviceLost(String),
 }
 
-/// How an update's decoder surfaces are drawn, besides the converter (task
-/// 7.1).
+/// How an update's decoder surfaces are drawn, besides the converter (tasks
+/// 7.1 and 8.3).
 #[derive(Clone, Copy)]
 pub(super) struct Imports<'a> {
-    /// Opens a surface on the layer's device: [`super::import::import`], or
-    /// a stand-in in tests.
-    pub import: Import,
+    /// Opens a surface on the layer's device and holds what it imported
+    /// until the GPU has read it: the layer's, whose import is the
+    /// platform's or a test's stand-in.
+    pub importer: &'a Importer,
     /// The session's frame store, told of every import that fails and of
     /// pixels lost.
     pub store: &'a SharedFrame,
@@ -295,14 +300,15 @@ fn draw(
     Ok(())
 }
 
-/// Draws the decoder surface of `op` from its imported planes, which are
-/// released when this returns. When the import fails, the failure goes to
-/// the store and the surface's download is converted instead (design
-/// "Error Handling", requirement 3.5); when no planes come of that either,
-/// the picture's area is lost pixels for the store, and nothing is drawn.
-/// A surface none of whose rectangles lands in `target` is neither imported
-/// nor downloaded: an import could stage work (a fence wait, task 8.3) for
-/// a submit that never comes.
+/// Draws the decoder surface of `op` from its imported planes, whose views
+/// are released when this returns; the importer holds the picture until the
+/// GPU has done the conversion's submit (task 8.3). When the import fails,
+/// the failure goes to the store and the surface's download is converted
+/// instead (design "Error Handling", requirement 3.5); when no planes come
+/// of that either, the picture's area is lost pixels for the store, and
+/// nothing is drawn. A surface none of whose rectangles lands in `target` is
+/// neither imported nor downloaded: an import stages work (a fence wait on
+/// Windows) for the conversion's submit, which would then never come.
 fn draw_surface(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -321,10 +327,13 @@ fn draw_surface(
     let Some(area) = around(&drawn) else {
         return;
     };
-    let error = match (imports.import)(device, queue, surface) {
+    let error = match imports.importer.import(device, queue, surface) {
         Ok(planes) => {
             let views = planes.views(surface.matrix());
             converter.convert_views(device, queue, &views, &op.rects, op.surface_origin, target);
+            imports
+                .importer
+                .hold_until_read(queue, Arc::clone(&op.picture));
             return;
         }
         Err(error) => error,

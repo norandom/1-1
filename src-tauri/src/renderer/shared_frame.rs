@@ -541,8 +541,9 @@ impl SharedFrame {
     /// served fails with [`ReadBackError::NoRenderer`], and so does every
     /// later one; the queued pictures are dropped, so a decoder surface among
     /// them goes back to its decoder now and not when the session ends (the
-    /// layer never keeps a decoder surface); pictures pushed from now on are
-    /// dropped as they come, and [`Self::has_room_for`] says no.
+    /// layer keeps a decoder surface only while its GPU reads it, task 8.3);
+    /// pictures pushed from now on are dropped as they come, and
+    /// [`Self::has_room_for`] says no.
     ///
     /// The held region stays: its pixels existed only on the GPU. The
     /// graphics tap reads them back when it leaves the GPU or meets a

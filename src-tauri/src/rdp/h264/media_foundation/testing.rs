@@ -15,6 +15,24 @@ use windows::Win32::Graphics::Dxgi::{
 
 use super::{Decoder, Unavailable};
 use crate::renderer::display_path::AdapterLuid;
+use crate::renderer::picture::PictureSize;
+
+/// A fixture made with Cisco's OpenH264 2.7.0 encoder (see the decoder's
+/// tests): 8 access units, IDR pictures at 0 and 4, coded 144x96 and
+/// cropped to 136x88.
+pub(crate) const TINY: &[u8] = include_bytes!("fixtures/tiny-136x88.264");
+pub(crate) const TINY_SIZE: PictureSize = PictureSize {
+    width: 136,
+    height: 88,
+};
+
+/// A fixture as [`TINY`]: 4 access units, an IDR picture at 0, coded and
+/// shown at 96x64.
+pub(crate) const SMALL: &[u8] = include_bytes!("fixtures/tiny-96x64.264");
+pub(crate) const SMALL_SIZE: PictureSize = PictureSize {
+    width: 96,
+    height: 64,
+};
 
 /// Set to `1`: a hardware test that would skip for want of a hardware H.264
 /// decoder fails instead, so a machine that should have one proves it.

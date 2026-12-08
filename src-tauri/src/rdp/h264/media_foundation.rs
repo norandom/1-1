@@ -48,16 +48,16 @@
 //! surface.
 //!
 //! The reverse direction: a dropped surface means its texture can be
-//! written again. Today that holds, because nothing samples a pool texture
-//! on the layer's D3D12 device (the import of task 8.3 answers "not
-//! supported"): every picture is read through its download on the D3D11
-//! device, which keeps the order of its own work. The pool is shaped for the
-//! second option the review of 7.1 named: task 8.3 must keep each picture it
-//! imports alive until `wgpu::Queue::on_submitted_work_done` reports the
-//! submit that sampled it, and drop it then (also when the device is lost);
-//! the pool then needs no change. (The other option, a second shared fence
-//! signalled by the reading submit and waited for here before the next copy,
-//! would need every release to signal it, imported or not.)
+//! written again. A picture drawn from its download is read on the D3D11
+//! device, which keeps the order of its own work. One the layer imports
+//! (task 8.3) is sampled on the layer's D3D12 device, and the layer keeps it
+//! alive until `wgpu::Queue::on_submitted_work_done` reports that the
+//! submit that sampled it is done, also when the device is lost or the
+//! layer ends (`renderer::import::Importer`; the argument is in
+//! `renderer::import::dx12`): so the pool needs no fence of its own. (The
+//! other option, a second shared fence signalled by the reading submit and
+//! waited for here before the next copy, would need every release to signal
+//! it, imported or not.)
 //!
 //! Planes: after [`PictureDecoder::use_planes`] the decoder downloads every
 //! picture itself, from its own texture through a staging texture, and
@@ -276,7 +276,7 @@ impl Decoder {
 
     /// The textures the current pool made and how many are lent out.
     #[cfg(test)]
-    fn pool_counts(&self) -> Option<(usize, usize)> {
+    pub(crate) fn pool_counts(&self) -> Option<(usize, usize)> {
         self.pool.as_ref().map(|pool| pool.counts())
     }
 }

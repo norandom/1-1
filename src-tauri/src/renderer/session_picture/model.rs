@@ -15,10 +15,15 @@
 //! store as the render thread records it; a surface whose download fails is
 //! lost pixels, reported to the store, and a surface that reaches no pixel
 //! of the frame is left alone, as on the render thread. The model has no
-//! device, so it imports nothing: it stands for a layer on which every
-//! import fails, which every platform is until tasks 8.3, 9.3 and 10.2, or,
-//! asked to ([`ModelImports::Working`], task 7.2), for one on which every
-//! import works, drawing what the download converts to.
+//! device, so it opens nothing: an imported surface is drawn as its download
+//! converts, which is what its import converts to (the done-when of tasks
+//! 8.3, 9.3 and 10.2). As the platform ([`ModelImports::AsThePlatform`]) it
+//! answers what the platform's import answers for a decoder's handle: on
+//! Windows it imports (task 8.3; a handle that opens nowhere, which only
+//! tests make, is for the render thread's tests alone), on macOS and Linux
+//! it fails until tasks 9.3 and 10.2, and a surface without a handle fails
+//! everywhere. Asked to ([`ModelImports::Working`], task 7.2), every import
+//! works.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -32,7 +37,8 @@ use ironrdp_egfx::decode::Yuv420Frame;
 use crate::renderer::import::ImportError;
 use crate::renderer::native_layer::Wake;
 use crate::renderer::picture::{
-    DecoderSurface, OutputRect, Picture, PictureOp, PictureSize, View, checked_download,
+    DecoderSurface, OutputRect, Picture, PictureOp, PictureSize, SurfaceHandle, View,
+    checked_download,
 };
 use crate::renderer::region::OutputRegion;
 use crate::renderer::shared_frame::{
@@ -217,7 +223,9 @@ impl PictureModel {
                 };
                 match imports {
                     ModelImports::AsThePlatform => {
-                        store.record_import_failure(import_failure(surface.as_ref()));
+                        if let Some(failure) = import_failure(surface.as_ref()) {
+                            store.record_import_failure(failure);
+                        }
                     }
                     ModelImports::Working => {}
                 }
@@ -342,12 +350,12 @@ pub(crate) struct ModelSession {
     imports: ModelImports,
 }
 
-/// How the model's layer imports a decoder's surface (task 7.2).
+/// How the model's layer imports a decoder's surface (tasks 7.2 and 8.3).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModelImports {
-    /// As every platform's import does until tasks 8.3, 9.3 and 10.2: it
-    /// fails ([`import_failure`]), the failure is recorded in the store and
-    /// the surface is drawn from its download.
+    /// As the platform's import does ([`import_failure`]): a failure is
+    /// recorded in the store; the surface is drawn from its download either
+    /// way.
     #[default]
     AsThePlatform,
     /// As an import that works: nothing is recorded, and the surface is
@@ -516,19 +524,29 @@ impl Drop for ModelServer {
     }
 }
 
-/// What the render thread reports when it cannot import `surface`, on a
-/// layer whose import is the platform's stub: every one is until tasks 8.3,
-/// 9.3 and 10.2 ([`crate::renderer::import::import`]).
-fn import_failure(surface: &dyn DecoderSurface) -> ImportError {
-    match surface.handle() {
-        None => ImportError::NoHandle,
-        Some(_) => ImportError::NotSupported,
+/// What the render thread reports when the platform's import
+/// ([`crate::renderer::import::Opened::import`]) does not take `surface`;
+/// `None` where it does. A surface without a handle is not imported
+/// anywhere. Windows imports a decoder's shared NV12 texture (task 8.3) on
+/// the adapter of the decoder, which the decoder search makes on the
+/// layer's; macOS and Linux import nothing until tasks 9.3 and 10.2.
+fn import_failure(surface: &dyn DecoderSurface) -> Option<ImportError> {
+    let Some(handle) = surface.handle() else {
+        return Some(ImportError::NoHandle);
+    };
+    match handle {
+        #[cfg(windows)]
+        SurfaceHandle::SharedNv12(_) => None,
+        #[cfg(target_os = "macos")]
+        SurfaceHandle::IoSurface(_) => Some(ImportError::NotSupported),
+        #[cfg(target_os = "linux")]
+        SurfaceHandle::DmaBuf(_) => Some(ImportError::NotSupported),
     }
 }
 
 /// Upstream's conversion of `frame`'s visible picture, tight RGBA rows. NV12
 /// chroma is split into its two planes, which changes no sample.
-fn upstream_rgba(frame: &YuvFrame) -> Result<Vec<u8>, ModelError> {
+pub(crate) fn upstream_rgba(frame: &YuvFrame) -> Result<Vec<u8>, ModelError> {
     let refused = |error: &dyn fmt::Display| ModelError::Planes(error.to_string());
     let size = |value: u32| u16::try_from(value).map_err(|error| refused(&error));
     let (width, height) = (size(frame.width)?, size(frame.height)?);

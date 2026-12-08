@@ -20,10 +20,14 @@
 //! it. When this thread ends, by any path, the stores' read-backs end too
 //! (`RendererEnd`).
 //!
-//! A hardware decoder's surface (task 7.1) is imported, converted and
-//! released in the pass that takes it, hidden sessions included, so no
-//! decoder waits for a session to come on screen; one whose import fails is
-//! drawn from its download, and the session's store hears of the failure.
+//! A hardware decoder's surface (task 7.1) is imported and converted in the
+//! pass that takes it, hidden sessions included, so no decoder waits for a
+//! session to come on screen; one whose import fails is drawn from its
+//! download, and the session's store hears of the failure. An imported
+//! surface is held until the GPU has read it (task 8.3,
+//! `import::Importer`): every pass first polls the device while such
+//! surfaces are held, so they go back to their decoders even when nothing
+//! else is submitted.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -33,7 +37,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use super::display_path::*;
-use super::import::Import;
+use super::import::Importer;
 use super::native_layer::{Geometry, LayerTarget, SurfaceSource, Wake};
 use super::session_picture::{
     self, GpuWait, Imports, ReadFailure, SessionPicture, SessionPictureError,
@@ -366,6 +370,43 @@ impl fmt::Display for SessionFailure {
     }
 }
 
+/// Why a pass failed. It ends the native layer, as a session's failure does.
+#[derive(Debug)]
+enum PassFailure {
+    /// A session's picture could not take its update.
+    Session(SessionFailure),
+    /// Polling the device for the imported pictures it finished reading
+    /// panicked: the device is taken as lost (task 8.3,
+    /// `Importer::release`).
+    Release(String),
+}
+
+impl From<SessionFailure> for PassFailure {
+    fn from(failure: SessionFailure) -> Self {
+        Self::Session(failure)
+    }
+}
+
+#[cfg(test)]
+impl PassFailure {
+    /// The session picture's error, for a failure of a session.
+    fn session_error(&self) -> Option<&SessionPictureError> {
+        match self {
+            Self::Session(failure) => Some(&failure.error),
+            Self::Release(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for PassFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Session(failure) => failure.fmt(f),
+            Self::Release(why) => write!(f, "the GPU device failed: {why}"),
+        }
+    }
+}
+
 /// What the render thread draws, apart from the window's surface: the shared
 /// texture for sessions without pictures, one picture per session with H.264
 /// pictures, and the pipeline that draws either into a target. It needs no
@@ -399,9 +440,14 @@ struct Frames {
     /// How a read-back waits for the GPU: [`session_picture::wait_for_gpu`];
     /// a seam for tests, which make it panic as a lost device does.
     wait_for_gpu: GpuWait,
-    /// How a decoder's surface is imported: [`super::import::import`]; a
-    /// seam for tests, which import by upload where no platform can yet.
-    import: Import,
+    /// How decoders' surfaces are imported on this device, what was opened
+    /// for them, and the imported ones the GPU may still read (task 8.3).
+    /// The import is the platform's (`import::Opened::import`); a seam for
+    /// tests, which import by upload where no platform can yet. The last
+    /// field, so dropped after `queue`, whose drop waits for the GPU and runs
+    /// the callbacks that drop the held pictures; what it opened keeps the
+    /// device until it is closed (`import::dx12`).
+    importer: Importer,
 }
 
 struct Renderer {
@@ -464,8 +510,12 @@ impl Renderer {
             ..Default::default()
         }))
         .map_err(|_| "no GPU adapter for the layer")?;
+        // On Windows NV12 textures, which the import of a hardware decoder's
+        // pictures wraps (spec rdp-h264-zero-copy, task 8.3), where the
+        // adapter has them; nothing else uses them.
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("native-layer"),
+            required_features: super::import::features(&adapter),
             ..Default::default()
         }))
         .map_err(|e| format!("device: {e}"))?;
@@ -792,7 +842,7 @@ impl Frames {
             converter: None,
             sessions: HashMap::new(),
             wait_for_gpu: session_picture::wait_for_gpu,
-            import: super::import::import,
+            importer: Importer::new(super::import::Opened::import),
         }
     }
 
@@ -809,13 +859,14 @@ impl Frames {
     ///
     /// # Errors
     ///
-    /// A session's picture that cannot take its update.
+    /// A session's picture that cannot take its update, or a device lost
+    /// while the pass let go of imported pictures.
     fn pass(
         &mut self,
         stores: &DisplayPathState,
         visible: Option<&str>,
         clock: &mut PresentClock,
-    ) -> Result<Pass, SessionFailure> {
+    ) -> Result<Pass, PassFailure> {
         let mut content = Content::Unchanged;
         let switched = self.visible.as_deref() != visible;
         if switched {
@@ -879,8 +930,8 @@ impl Frames {
     ///
     /// # Errors
     ///
-    /// A session's picture that cannot take its update.
-    fn drain(&mut self, stores: &DisplayPathState) -> Result<(), SessionFailure> {
+    /// As [`Self::pass`].
+    fn drain(&mut self, stores: &DisplayPathState) -> Result<(), PassFailure> {
         if let Some(taken) = self.take_pictures(stores)?
             && taken.content == Content::Changed
         {
@@ -908,10 +959,15 @@ impl Frames {
     /// picture pushed before the request. Serving one blocks this thread
     /// for the copy; a device lost meanwhile fails the pass at once
     /// ([`Self::serve`]).
-    fn take_pictures(
-        &mut self,
-        stores: &DisplayPathState,
-    ) -> Result<Option<Taken>, SessionFailure> {
+    ///
+    /// First the imported pictures the GPU has finished reading go back to
+    /// their decoders, and what was opened for decoder objects that are gone
+    /// is forgotten (task 8.3, [`Importer::release`]); a device lost then
+    /// fails the pass.
+    fn take_pictures(&mut self, stores: &DisplayPathState) -> Result<Option<Taken>, PassFailure> {
+        self.importer
+            .release(&self.device)
+            .map_err(PassFailure::Release)?;
         let live = stores.stores();
         self.sessions.retain(|id, session| {
             let kept = live
@@ -933,12 +989,13 @@ impl Frames {
                 error,
             };
             let imports = Imports {
-                import: self.import,
+                importer: &self.importer,
                 store: &store,
             };
             // The update's pictures, decoder surfaces among them, are dropped
-            // at the end of each arm: a surface goes back to its decoder in
-            // the pass that drew it.
+            // at the end of each arm: a surface drawn from its download goes
+            // back to its decoder in the pass that drew it, an imported one
+            // once the GPU has read it (the importer holds it until then).
             let taken = match self.sessions.get_mut(&id) {
                 Some(session) => {
                     let update = store.take_update();

@@ -2,6 +2,7 @@
 //! on a real GPU (skipped with a note on machines without one).
 
 use super::*;
+use crate::renderer::import::{Importer, Opened};
 use crate::renderer::session_picture::model::PictureModel;
 use crate::renderer::session_picture::testing::{
     Step, Writer, assert_read_back, gpu, i420, nv12, op, output_rect, read_back, surface_rect,
@@ -160,8 +161,9 @@ fn shown() -> Option<Shown> {
     );
     let full = store.take_full();
     let update = store.take_update();
+    let importer = Importer::new(Opened::import);
     let imports = super::super::Imports {
-        import: crate::renderer::import::import,
+        importer: &importer,
         store: &store,
     };
     let picture = SessionPicture::start(&device, &queue, &mut converter, imports, &full, &update)

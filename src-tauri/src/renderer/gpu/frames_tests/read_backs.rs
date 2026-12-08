@@ -320,7 +320,7 @@ fn a_device_lost_during_a_read_back_ends_the_layer() {
         };
         let failure = failed.unwrap_or_else(|| panic!("{window:?}: the pass fails"));
         assert!(
-            matches!(&failure.error, SessionPictureError::DeviceLost(reason)
+            matches!(failure.session_error(), Some(SessionPictureError::DeviceLost(reason))
                 if reason.contains("Parent device is lost")),
             "{window:?}: {failure}"
         );

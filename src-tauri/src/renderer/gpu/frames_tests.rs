@@ -469,8 +469,8 @@ fn an_avc444_view_fails_the_pass_and_draws_nothing() {
         .expect("an AVC444 view fails");
     assert!(failure.to_string().contains("session a"), "{failure}");
     assert_eq!(
-        failure.error,
-        SessionPictureError::View(PictureView::Avc444Main)
+        failure.session_error(),
+        Some(&SessionPictureError::View(PictureView::Avc444Main))
     );
     assert!(layer.frames.sessions.is_empty(), "no picture made");
 
@@ -499,10 +499,16 @@ fn an_avc444_view_fails_the_pass_and_draws_nothing() {
         .pass(&layer.stores, Some("b"), &mut layer.clock)
         .err()
         .expect("an AVC444 view fails");
-    assert_eq!(failure.error, SessionPictureError::View(auxiliary));
+    assert_eq!(
+        failure.session_error(),
+        Some(&SessionPictureError::View(auxiliary))
+    );
     assert_eq!(layer.presented("b", (8, 8), &pass), before, "nothing drawn");
 }
 
 mod read_backs;
 
 mod surfaces;
+
+#[cfg(windows)]
+mod imports;

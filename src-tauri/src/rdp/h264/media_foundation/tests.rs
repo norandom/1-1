@@ -35,11 +35,8 @@ use crate::rdp::h264::connection::tests::access_units;
 use crate::renderer::picture::{DecoderSurface, SurfaceHandle, checked_download};
 use crate::renderer::yuv::{Chroma, YuvFrame, YuvMatrix};
 
-const TINY: &[u8] = include_bytes!("fixtures/tiny-136x88.264");
-const TINY_SIZE: PictureSize = PictureSize {
-    width: 136,
-    height: 88,
-};
+use testing::{SMALL, SMALL_SIZE, TINY, TINY_SIZE};
+
 const TINY_HASHES: [u64; 8] = [
     0x9697_dec2_5530_61b3,
     0xc767_6344_4914_f8f4,
@@ -51,11 +48,6 @@ const TINY_HASHES: [u64; 8] = [
     0xb361_a3d6_ff1b_9ca8,
 ];
 
-const SMALL: &[u8] = include_bytes!("fixtures/tiny-96x64.264");
-const SMALL_SIZE: PictureSize = PictureSize {
-    width: 96,
-    height: 64,
-};
 const SMALL_HASHES: [u64; 4] = [
     0x9534_ec8f_1bb3_5535,
     0xadcc_1a02_18b5_5118,

@@ -1,15 +1,17 @@
 //! Hardware decoders' surfaces on the render thread (spec
-//! rdp-h264-zero-copy, task 7.1), on a real GPU without a window (skipped
-//! with a note without one, and on GL): imported, converted and released in
-//! one pass, or, when the import fails, drawn from the download with the
-//! failure recorded once; lost pixels when the download fails too; and
-//! released when the render thread ends without taking them.
+//! rdp-h264-zero-copy, tasks 7.1 and 8.3), on a real GPU without a window
+//! (skipped with a note without one, and on GL): imported, converted and
+//! held until the GPU has read them, or, when the import fails, drawn from
+//! the download with the failure recorded once and released in the pass;
+//! lost pixels when the download fails too; and released when the render
+//! thread ends without taking them, or when the device goes while they are
+//! held.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::read_backs::{answered, filed};
 use super::*;
-use crate::renderer::import::ImportError;
+use crate::renderer::import::{ImportError, Importer};
 use crate::renderer::picture::{OutputRect, Picture, PictureOp, SurfaceRect};
 use crate::renderer::session_picture::testing::{
     Download, FakeSurface, assert_read_back, import_by_upload, pattern_pixel, surface_op,
@@ -115,8 +117,8 @@ impl SurfaceSession {
     }
 }
 
-/// The task's "done when": surfaces whose import fails (no handle, as on
-/// every platform until tasks 8.3, 9.3 and 10.2) are drawn from their
+/// The task's "done when": surfaces whose import fails (no handle, as a
+/// stand-in surface has) are drawn from their
 /// downloads, pixel for pixel as the same planes, and the session's first
 /// failure stays recorded, read as often as asked, logged once, over two
 /// passes and three surfaces. A read-back filed before the second pass shows
@@ -195,14 +197,66 @@ fn a_surface_that_is_not_imported_is_drawn_from_its_download_and_recorded_once()
     a.assert_each(1, "the second take");
 }
 
-/// Where an import works (a stand-in here: no platform's does yet), the
-/// surface is drawn from its imported planes, at an odd visible size in a
-/// larger texture, nothing is recorded, and the surface is released in the
-/// pass that drew it.
+/// Task 8.3, Windows: the platform's import tries a surface's handle; one
+/// that opens on no device (a file's NT handle) fails there. The failure is
+/// recorded once, the surface is drawn from its download (as the model
+/// draws it, which takes any decoder's handle as imported) and goes back to
+/// its decoder in the pass, not held.
+#[cfg(windows)]
 #[test]
-fn an_imported_surface_is_drawn_and_released_in_its_pass() {
+fn a_surface_whose_handle_does_not_open_is_drawn_from_its_download() {
+    use crate::renderer::import::dx12::test_handle;
+
     let Some(mut layer) = layer() else { return };
-    layer.frames.import = import_by_upload;
+    let mut a = SurfaceSession::new(&layer);
+    a.section(output_rect(0, 0, A.0, A.1), 1, &[]);
+    let unopenable = |seed| FakeSurface::new(nv12(&i420(18, 14, seed))).with_handle(test_handle());
+    a.surfaces(vec![(unopenable(1), (4, 3), surface_rect(0, 0, 18, 14))]);
+    let pass = layer.pass("a");
+    assert_eq!(layer.frames.importer.held(), 0, "nothing imported");
+    let shown = a.shown().to_vec();
+    assert_shows(&layer.presented("a", A, &pass), &shown, A.0, "the download");
+    let failure = a.store.import_failure();
+    assert!(
+        matches!(
+            failure,
+            Some(ImportError::NotOpened {
+                what: "texture",
+                ..
+            })
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(a.model_store.import_failure(), None, "the model imports it");
+    // Downloaded twice: by the layer, once, and by the model, which gets
+    // the same surface.
+    a.assert_each(2, "the first");
+
+    a.surfaces(vec![(unopenable(2), (20, 10), surface_rect(2, 2, 18, 14))]);
+    let pass = layer.pass("a");
+    let shown = a.shown().to_vec();
+    assert_shows(&layer.presented("a", A, &pass), &shown, A.0, "the second");
+    assert_eq!(a.store.import_failure(), failure, "the first stays");
+    assert_eq!(
+        a.store.record_import_failure(ImportError::NoHandle),
+        Recorded::Again,
+        "recorded once"
+    );
+    a.assert_each(2, "the second");
+}
+
+/// Where an import works (a stand-in here, which any GPU runs), the surface
+/// is drawn from its imported planes, at an odd visible size in a larger
+/// texture, and nothing is recorded. Task 8.3: an imported surface is not
+/// let go of with the pass's update; the importer holds it until the GPU has
+/// done the submit that read it. The last one's callback can only come after
+/// the pass (nothing submits after its conversion), so it is still held
+/// then; once the GPU has done everything (the read-back of the present
+/// waits for that), every surface is back with its decoder.
+#[test]
+fn an_imported_surface_is_held_until_the_gpu_read_it() {
+    let Some(mut layer) = layer() else { return };
+    layer.frames.importer = Importer::new(import_by_upload);
     let mut a = SurfaceSession::new(&layer);
     a.section(
         output_rect(0, 0, A.0, A.1),
@@ -213,11 +267,73 @@ fn an_imported_surface_is_drawn_and_released_in_its_pass() {
         ],
     );
     let pass = layer.pass("a");
+    assert!(
+        layer.frames.importer.held() >= 1,
+        "the last imported surface waits for the GPU"
+    );
+    assert!(
+        a.surfaces
+            .last()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some(),
+        "held after the pass"
+    );
     let shown = a.shown().to_vec();
     assert_shows(&layer.presented("a", A, &pass), &shown, A.0, "imported");
     assert_eq!(a.store.import_failure(), None, "nothing to record");
+    assert_eq!(layer.frames.importer.held(), 0, "the GPU is done");
     // The stand-in import reads the download; no fallback downloads again.
     a.assert_each(1, "imported");
+}
+
+/// Task 8.3, the poll: a held surface goes back to its decoder in the passes
+/// that follow once the GPU is done, though nothing is submitted any more
+/// (no new picture, no present): every pass polls the device while
+/// surfaces are held.
+#[test]
+fn held_surfaces_go_back_in_later_passes_without_another_submit() {
+    let Some(mut layer) = layer() else { return };
+    layer.frames.importer = Importer::new(import_by_upload);
+    let mut a = SurfaceSession::new(&layer);
+    a.section(
+        output_rect(0, 0, A.0, A.1),
+        5,
+        &[(nv12(&i420(17, 13, 4)), (5, 3), surface_rect(0, 0, 17, 13))],
+    );
+    let _ = layer.pass("a");
+    assert_eq!(layer.frames.importer.held(), 1, "held after its pass");
+    let started = std::time::Instant::now();
+    while layer.frames.importer.held() > 0 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the passes did not let go of the surface"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let _ = layer.pass("a");
+    }
+    a.assert_released("let go of by a pass");
+}
+
+/// Task 8.3: the surfaces the importer holds go back to their decoders when
+/// the layer's device goes, as when the layer ends or its device is lost
+/// (dropping the queue waits for the GPU and runs every callback); nothing
+/// keeps a decoder's pool texture for ever.
+#[test]
+fn held_surfaces_go_back_when_the_device_goes() {
+    let Some(mut layer) = layer() else { return };
+    layer.frames.importer = Importer::new(import_by_upload);
+    let mut a = SurfaceSession::new(&layer);
+    a.section(
+        output_rect(0, 0, A.0, A.1),
+        5,
+        &[(nv12(&i420(17, 13, 4)), (5, 3), surface_rect(0, 0, 17, 13))],
+    );
+    let _ = layer.pass("a");
+    assert_eq!(layer.frames.importer.held(), 1, "held after its pass");
+    // As a lost device: wgpu takes it as lost, and the layer ends.
+    layer.frames.device.destroy();
+    drop(layer);
+    a.assert_released("the device went");
 }
 
 /// Task 7.1 review: a surface that is neither imported nor downloaded, or

@@ -1541,6 +1541,167 @@ fn unit(n: u8) -> Vec<u8> {
     vec![0, 0, 0, 1, 0x65, n]
 }
 
+// Spec rdp-h264-zero-copy, task 8.3, Windows, the highest level short of a
+// host: a session on the native layer whose host is set to AVC420, started
+// with `ONE_ONE_H264_PICTURE=nocopy`, on a machine with a hardware H.264
+// decoder. The connection's search makes the system's decoder on the
+// layer's adapter (`graphics_in_force`, as the connection does), the tap
+// owns it and sends its surfaces to the session's frame store, and the
+// render thread's passes, on a device of that adapter, import them. After
+// every frame the details say "no copy" and name the hardware decoder, no
+// import failed, the frames count under no copy, and the session's picture,
+// read back from the GPU, is what the decoder's planes convert to on the
+// CPU (upstream's conversion). Skipped only where the machine has no
+// hardware decoder (`ONE_ONE_REQUIRE_HW_H264=1` fails then).
+#[cfg(windows)]
+#[test]
+fn a_hardware_decoders_pictures_go_without_a_copy_and_the_details_say_so() {
+    use crate::rdp::h264::connection::tests::access_units;
+    use crate::rdp::h264::connection::{H264Details, NotOffered};
+    use crate::rdp::h264::media_foundation::testing::{TINY, TINY_SIZE, hardware_decoder_or_skip};
+    use crate::rdp::h264::picture::{FrameStore, PictureDecoder};
+    use crate::renderer::display_path::{Path, RenderAdapter};
+    use crate::renderer::gpu::stand_in::{GpuImports, GpuServer};
+    use crate::renderer::picture::Picture;
+    use crate::renderer::session_picture::model::upstream_rgba;
+    use crate::renderer::session_picture::testing::{
+        assert_read_back, gpu_on, output_rect, output_region,
+    };
+    use ironrdp_egfx::pdu::Avc420Region;
+
+    let Some((adapter, mut reference)) = hardware_decoder_or_skip() else {
+        return;
+    };
+    let name = reference.name().to_owned();
+    reference.use_planes();
+    let graphics = graphics_in_force(
+        GraphicsChoice::Avc420,
+        || Err(NotOffered::NotInstalled),
+        PictureConditions {
+            display: Path::Native,
+            requested: PictureOverride::NoCopy,
+            adapter: RenderAdapter::Luid(adapter.luid),
+            store: FrameStore::Present,
+            ..PictureConditions::canvas()
+        },
+    );
+    assert_eq!(
+        graphics.h264,
+        Some(H264Details::Decoder(name.clone())),
+        "the search made the hardware decoder"
+    );
+    // The store at the size the host resets the output to: the tap sends a
+    // picture to it only when the two agree.
+    let store = SharedFrame::new(TINY_SIZE.width, TINY_SIZE.height);
+    let (device, queue) = gpu_on(adapter.luid);
+    let render = GpuServer::on_device(&store, GpuImports::AsThePlatform, device, queue);
+    let mut connection = Connection::on_store(graphics, &store);
+    let observation = connection.policy.observation();
+    assert_eq!(observation.picture_path, Some(PicturePath::NoCopy));
+    assert_eq!(observation.decoder.as_deref(), Some(name.as_str()));
+
+    let mut compressor = Compressor::new();
+    let mut send = |connection: &mut Connection, pdus: &[GfxPdu]| -> Step {
+        let mut buf = WriteBuf::new();
+        for pdu in pdus {
+            encode_buf(pdu, &mut buf).expect("GfxPdu encodes");
+        }
+        let wrapped = compress_and_wrap_egfx(buf.filled(), &mut compressor, CompressionMode::Auto)
+            .expect("zgfx wrap");
+        let frame = dvc_frame(&DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(
+            GFX_DVC_CHANNEL_ID,
+            wrapped,
+        ))));
+        let step = connection.process(Action::X224, &frame);
+        connection.present(&store, step.plan.as_ref());
+        step
+    };
+    connection.process(
+        Action::X224,
+        &dvc_frame(&DrdynvcServerPdu::Create(CreateRequestPdu::new(
+            GFX_DVC_CHANNEL_ID,
+            CHANNEL_NAME.to_owned(),
+        ))),
+    );
+    send(
+        &mut connection,
+        &[GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu(
+            RawCapabilitySet::from(&ironrdp_egfx::pdu::CapabilitySet::V8_1 {
+                flags: ironrdp_egfx::pdu::CapabilitiesV81Flags::AVC420_ENABLED
+                    | ironrdp_egfx::pdu::CapabilitiesV81Flags::SMALL_CACHE,
+            }),
+        ))],
+    );
+    let (width, height) = (
+        u16::try_from(TINY_SIZE.width).expect("16 bits"),
+        u16::try_from(TINY_SIZE.height).expect("16 bits"),
+    );
+    send(
+        &mut connection,
+        &[
+            reset(width, height),
+            create_surface(1, width, height),
+            map_to_output(1),
+        ],
+    );
+
+    let whole = [output_rect(0, 0, TINY_SIZE.width, TINY_SIZE.height)];
+    let units = access_units(TINY);
+    for (index, access_unit) in units.iter().enumerate() {
+        let frame_id = u32::try_from(index).expect("a few frames") + 1;
+        let wire = GfxPdu::WireToSurface1(WireToSurface1Pdu {
+            surface_id: 1,
+            codec_id: Codec1Type::Avc420,
+            pixel_format: PixelFormat::XRgb,
+            destination_rectangle: rect(0, 0, width, height),
+            bitmap_data: ironrdp_egfx::pdu::encode_avc420_bitmap_stream(
+                &[Avc420Region::full_frame(width, height, 22)],
+                access_unit,
+            ),
+        });
+        let step = send(&mut connection, &framed(frame_id, vec![wire]));
+        let step_name = format!("frame {frame_id}");
+        assert_eq!(
+            step.observation.picture_path,
+            Some(PicturePath::NoCopy),
+            "{step_name}"
+        );
+        assert_eq!(
+            step.observation.decoder.as_deref(),
+            Some(name.as_str()),
+            "{step_name}"
+        );
+        assert_eq!(
+            step.h264.frames(PicturePath::NoCopy),
+            u64::from(frame_id),
+            "{step_name}"
+        );
+        let Picture::Planes(planes) = reference.decode(access_unit).expect("a picture") else {
+            panic!("{step_name}: the reference hands over planes");
+        };
+        let expected = upstream_rgba(&planes).expect("upstream converts the planes");
+        let shown = store
+            .read_back(&output_region(&whole), std::time::Duration::from_secs(10))
+            .unwrap_or_else(|error| panic!("{step_name}: read back: {error}"));
+        assert_read_back(
+            &shown,
+            &whole,
+            (TINY_SIZE.width, TINY_SIZE.height),
+            &expected,
+            &step_name,
+        );
+        assert_eq!(store.import_failure(), None, "{step_name}: imported");
+    }
+    let observation = connection.policy.observation();
+    assert_eq!(observation.picture_path, Some(PicturePath::NoCopy));
+    assert_eq!(
+        observation.picture_path_reason.as_deref(),
+        Some("chosen with ONE_ONE_H264_PICTURE")
+    );
+    assert_eq!(connection.policy.h264_counts().read_backs(), 0);
+    drop(render);
+}
+
 /// A session on the native layer whose host is set to AVC420 and asks for
 /// conversion on the GPU, run by the session loop over an in-memory
 /// connection (task 3.8): the test is the host, sending graphics messages

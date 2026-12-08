@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use crate::renderer::import::{ImportError, ImportedPlanes};
+use crate::renderer::import::{ImportError, ImportedPlanes, Opened};
 use crate::renderer::picture::{
     DecoderSurface, OutputPoint, OutputRect, Picture, PictureError, PictureOp, PictureSize,
     SurfaceHandle, SurfaceRect, View,
@@ -63,9 +63,79 @@ fn adapter() -> Option<wgpu::Adapter> {
     Some(adapter)
 }
 
+/// A device on `adapter` with the features the layer's device asks for
+/// (`import::features`).
 fn device(adapter: &wgpu::Adapter) -> Option<(wgpu::Device, wgpu::Queue)> {
-    pollster::block_on(adapter.request_device(&Default::default())).ok()
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: crate::renderer::import::features(adapter),
+        ..Default::default()
+    }))
+    .ok()
 }
+
+/// Windows: a device made as the layer makes its own, on the DX12 adapter
+/// whose LUID is `luid`, such as the adapter a hardware decoder was made on
+/// (task 8.3: a decoder's picture opens only on its own adapter). Chosen by
+/// LUID, never the default adapter, which a parallel run can make the
+/// software one (tasks.md, "GPU tests under a parallel run"). While other
+/// tests make their devices, wgpu was seen to list the software adapter
+/// alone, the AMD one missing: the adapters are listed and the device asked
+/// for up to [`GPU_ON_ATTEMPTS`] times, 200 ms apart.
+///
+/// # Panics
+///
+/// When wgpu lists no DX12 adapter of that LUID, or makes no device on it.
+#[cfg(windows)]
+pub(crate) fn gpu_on(
+    luid: crate::renderer::display_path::AdapterLuid,
+) -> (wgpu::Device, wgpu::Queue) {
+    gpu_with(luid, crate::renderer::import::features)
+}
+
+/// [`gpu_on`] with the features `features` gives for the adapter.
+#[cfg(windows)]
+pub(crate) fn gpu_with(
+    luid: crate::renderer::display_path::AdapterLuid,
+    features: fn(&wgpu::Adapter) -> wgpu::Features,
+) -> (wgpu::Device, wgpu::Queue) {
+    use crate::renderer::display_path::instance_descriptor;
+    use crate::renderer::import::dx12::adapter_luid;
+
+    let mut refusals = Vec::new();
+    for _ in 0..GPU_ON_ATTEMPTS {
+        let instance = wgpu::Instance::new(instance_descriptor(wgpu::Backends::DX12));
+        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+        let listed: Vec<String> = adapters
+            .iter()
+            .map(|adapter| format!("{} ({:?})", adapter.get_info().name, adapter_luid(adapter)))
+            .collect();
+        match adapters
+            .into_iter()
+            .find(|adapter| adapter_luid(adapter) == Some(luid))
+        {
+            Some(adapter) => {
+                let info = adapter.get_info();
+                match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    required_features: features(&adapter),
+                    ..Default::default()
+                })) {
+                    Ok(made) => {
+                        eprintln!("GPU: {} ({:?}), chosen by LUID", info.name, info.backend);
+                        return made;
+                    }
+                    Err(error) => refusals.push(format!("{}: {error}", info.name)),
+                }
+            }
+            None => refusals.push(format!("not listed, wgpu lists {listed:?}")),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    panic!("no device on the DX12 adapter with LUID {luid:?}: {refusals:?}")
+}
+
+/// How often [`gpu_on`] lists the adapters and asks for the device.
+#[cfg(windows)]
+const GPU_ON_ATTEMPTS: usize = 10;
 
 /// An RGBA8 texture read back as tight rows. The texture must allow
 /// `COPY_SRC`.
@@ -273,12 +343,13 @@ pub(crate) fn surface_op(
     }
 }
 
-/// A stand-in for a platform's import where none works yet: the surface's
+/// A stand-in for a platform's import where none works: the surface's
 /// download, which must be NV12, uploaded into an `R8Unorm` and an
 /// `Rg8Unorm` texture of the even size above its visible size, as a
 /// decoder's NV12 texture is. The extra column or row stays zero; nothing
-/// reads it.
+/// reads it. Nothing is opened or kept.
 pub(crate) fn import_by_upload(
+    _opened: &Opened,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     surface: &dyn DecoderSurface,

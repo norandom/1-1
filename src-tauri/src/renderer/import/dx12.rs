@@ -1,39 +1,101 @@
 //! A decoder's picture on DX12 (Windows): the handle the Windows decoder
-//! hands over (task 8.2) and its import (task 8.3, a stub until then).
+//! hands over (task 8.2) and its import on the layer's device (task 8.3).
 //!
-//! Known from the probe of task 8.1 (`probes/windows-mf-h264/
+//! From the probe of task 8.1 (`probes/windows-mf-h264/
 //! results-2026-12-07.md`, "For 8.2 and 8.3"; the D3D11 route, the one
 //! chosen): the decoder copies each picture on the GPU, both planes with one
 //! `CopySubresourceRegion`, into a texture of its pool (NV12, `SHARED |
 //! SHARED_NTHANDLE`, an NT handle from `IDXGIResource1::CreateSharedHandle`),
-//! signals a shared fence and flushes. The import opens each pool texture
-//! once on wgpu's device (`OpenSharedHandle`, `texture_from_raw` as NV12,
-//! `create_texture_from_hal` with `UNINITIALIZED` and `cleared: true`, views
-//! `R8Unorm`/`Plane0` and `Rg8Unorm`/`Plane1`) and, before the submit that
-//! samples a picture, makes it wait for the picture's fence value
-//! (`wgpu::hal::dx12::Queue::add_wait_fence`). Without that wait wgpu read
-//! stale content in every picture; a flush alone was not enough.
+//! signals a shared fence and flushes. Without the layer waiting for that
+//! fence wgpu read stale content in every picture; a flush alone was not
+//! enough.
 //!
-//! For the import (task 8.3): the decoder (`rdp::h264::media_foundation`,
-//! task 8.2) writes into a pool texture again as soon as the surface that
-//! carried it is dropped. The render thread drops a picture right after the
-//! submit that reads it, so the drop says the read was submitted, not done:
-//! the import must keep each picture it imported alive until
-//! `wgpu::Queue::on_submitted_work_done` reports that submit, and drop it
-//! then (on device loss too). The decoder's pool is shaped for that. The
-//! other candidate, not tested by the probe, was a second shared fence the
-//! import signals on the reading submit (`Queue::add_signal_fence`) and the
-//! decoder waits for on the GPU (`ID3D11DeviceContext4::Wait`) before the
-//! next copy; every surface dropped unread would then have to signal it
-//! itself, or the decoder would wait for ever.
+//! The import ([`Opened::import`]) opens each pool texture once on the
+//! layer's D3D12 device (`ID3D12Device::OpenSharedHandle`), checks that it is
+//! a shareable NV12 texture of the size the decoder announced, wraps it
+//! (`texture_from_raw` as NV12, `create_texture_from_hal` with
+//! `UNINITIALIZED` and `cleared: true`) and makes its plane views
+//! (`R8Unorm`/`Plane0` for luma, `Rg8Unorm`/`Plane1` for chroma); it opens
+//! each fence once too. The opened texture is a simultaneous-access resource
+//! on a shared heap (`D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS`, checked):
+//! such a resource decays to `COMMON` after every `ExecuteCommandLists` and is
+//! promoted to a read state by its first use in the next, so the texture
+//! wrapped once serves every picture the decoder copies into it, whatever
+//! wgpu's tracker last recorded for it.
+//!
+//! What is opened is kept ([`Opened`]) by the decoder object's [`SharedId`],
+//! with the decoder's object held weakly: the cache never keeps a pool
+//! texture alive, and an entry whose texture or fence the decoder side
+//! dropped (a pool replaced after a new size, a decoder gone) is forgotten in
+//! the next pass, so the device lets go of its memory. At most
+//! [`MAX_TEXTURES`] textures stay open; past that the one used longest ago
+//! is closed (wgpu keeps it alive while a submit still uses it) and opened
+//! again if its pictures come back. A fence stays open while its decoder
+//! object lives, one per decoder alive (wgpu does not know of it, so it is
+//! never closed while a submit may wait for it), and keeps wgpu's device
+//! alive until it is closed (see `Fence`).
+//!
+//! The wait: `wgpu::hal::dx12::Queue::add_wait_fence(fence, value)`
+//! (wgpu-hal 31.0.1) pushes the pair on the hal queue's list of pending
+//! waits; the next hal submit on that queue drains the list and enqueues
+//! `ID3D12CommandQueue::Wait` for each before its `ExecuteCommandLists`.
+//! Its limits: it applies to the next hal submit only, whatever that submit
+//! carries; and wgpu-core submits on the queue not only for `Queue::submit`
+//! but also on its own (a surface's transition to present, a flush of
+//! pending writes when a buffer is mapped or `on_submitted_work_done` is
+//! called). The import stages the wait last, after every check that can
+//! fail, and the render thread converts the picture right after, in a call
+//! that submits before it returns, with nothing between that submits (the
+//! render thread alone uses the layer's queue; an import is never called for
+//! a surface whose rectangles clip to nothing, so the conversion always
+//! submits). Should anything submit first, the wait rides on that submit,
+//! and the conversion still comes after it on the same queue, which D3D12
+//! runs in order. A wait for a value never signalled would stop the layer's
+//! queue for good: the decoder enqueues the signal and flushes before it
+//! hands the picture over, so only a D3D11 device lost between that and the
+//! GPU's reaching the signal could leave it unsignalled (not seen, and not
+//! handled).
+//!
+//! The reverse direction, without a fence: the decoder writes into a pool
+//! texture only after the surface that carried it is dropped (the pool lends
+//! a texture again only when its lease comes back, and the copy is recorded
+//! after that), and the render thread drops an imported picture only in the
+//! callback of `wgpu::Queue::on_submitted_work_done` registered after the
+//! submit that sampled it (`Importer::hold_until_read`), which wgpu runs
+//! once the GPU has executed that submit, not merely received it. So every
+//! D3D12 read of a texture has finished on the GPU before the D3D11 copy
+//! that overwrites it is even recorded: the order is made on the CPU, and no
+//! D3D12-to-D3D11 signal (`add_signal_fence` and `ID3D11DeviceContext4::Wait`)
+//! is needed. Its cost is a texture lent a little longer, until the next
+//! poll or submit sees the GPU done; the pool's 20 textures cover that. The
+//! other direction is the fence above: the render side samples a picture
+//! only on the GPU after the decoder's copy into it. A surface drawn from
+//! its download instead is read on the decoder's own device, which keeps
+//! the order of its work, and is not held.
 
-use std::os::windows::io::OwnedHandle;
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+
+use windows::Win32::Foundation::{E_POINTER, HANDLE};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, ID3D12Device, ID3D12Fence, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+use windows::core::Interface;
 
 use super::{ImportError, ImportedPlanes};
 use crate::renderer::display_path::AdapterLuid;
 use crate::renderer::picture::PictureSize;
+
+/// The most pool textures kept open on one device. A decoder's pool makes
+/// at most 20 (`rdp::h264::media_foundation`), so three full pools stay
+/// open at once; past that a texture is opened again when its pictures come
+/// back, which costs time, not a picture.
+const MAX_TEXTURES: usize = 64;
 
 /// A picture of the Windows decoder: a texture of its pool and the point of
 /// the shared fence after which the decoder's copy into it is complete. Its
@@ -41,12 +103,8 @@ use crate::renderer::picture::PictureSize;
 ///
 /// Dropping it drops its share of the pool texture, which the decoder's pool
 /// holds too: the pool takes the texture back when the surface that carries
-/// this handle is dropped (task 8.2), which is not yet when the layer's GPU
-/// is done with it (see the module's note for task 8.3).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the import of task 8.3 reads them")
-)]
+/// this handle is dropped (task 8.2), which the render thread does only
+/// once the GPU is done with it (task 8.3).
 #[derive(Debug)]
 pub struct SharedNv12 {
     texture: Arc<SharedTexture>,
@@ -61,16 +119,12 @@ impl SharedNv12 {
 
 /// A texture of the decoder's pool: NV12 with even sides, shared by an NT
 /// handle that is closed when the last holder drops it. The import opens it
-/// on wgpu's device once and recognises it again by [`Self::id`].
+/// on wgpu's device once and recognises it again by its id.
 ///
 /// The decoder copies the box of the texture's size: a picture with an odd
 /// visible side gets the even side above it, whose last column or row holds
 /// the decoder's padding, which the converter never reads (it reads the
 /// visible size only).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the import of task 8.3 reads them")
-)]
 #[derive(Debug)]
 pub struct SharedTexture {
     handle: OwnedHandle,
@@ -96,10 +150,6 @@ impl SharedTexture {
 /// `ID3D11Fence::CreateSharedHandle`), closed when the last holder drops it.
 /// The import opens it once (as an `ID3D12Fence`) and recognises it again by
 /// its id.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the import of task 8.3 reads them")
-)]
 #[derive(Debug)]
 pub struct SharedFence {
     handle: OwnedHandle,
@@ -117,10 +167,6 @@ impl SharedFence {
 
 /// A value of a shared fence: the decoder signals it after its copy, and the
 /// layer's submit that samples the picture waits for it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the import of task 8.3 reads them")
-)]
 #[derive(Debug)]
 pub struct FencePoint {
     fence: Arc<SharedFence>,
@@ -133,12 +179,15 @@ impl FencePoint {
     }
 }
 
-/// What the decoder's tests read of a picture's handle (task 8.2); the
-/// import of task 8.3 reads the same.
+/// What the decoder's tests read of a picture's handle (task 8.2).
 #[cfg(test)]
 impl SharedNv12 {
     pub(crate) fn ready(&self) -> &FencePoint {
         &self.ready
+    }
+
+    pub(crate) fn texture(&self) -> &Arc<SharedTexture> {
+        &self.texture
     }
 }
 
@@ -190,18 +239,377 @@ pub(in crate::renderer) fn adapter_luid(adapter: &wgpu::Adapter) -> Option<Adapt
     })
 }
 
-/// Not supported until task 8.3.
-pub(super) fn import(
-    _device: &wgpu::Device,
-    _queue: &wgpu::Queue,
-    _shared: &SharedNv12,
-    _visible: PictureSize,
-) -> Result<ImportedPlanes, ImportError> {
-    Err(ImportError::NotSupported)
+/// What the import opened on one device: each pool texture as its two plane
+/// views and each fence, by the decoder object's id (see the module's
+/// notes). Used on the render thread only.
+#[derive(Debug)]
+pub struct Opened {
+    textures: RefCell<Kept<SharedTexture, Planes>>,
+    fences: RefCell<Kept<SharedFence, Fence>>,
 }
 
-/// A handle for tests: any NT handle stands in for the texture's and the
-/// fence's, since nothing opens them yet.
+impl Default for Opened {
+    fn default() -> Self {
+        Self {
+            textures: RefCell::new(Kept::new(Bound::LeastRecentlyUsedPast(MAX_TEXTURES))),
+            fences: RefCell::new(Kept::new(Bound::WhileAlive)),
+        }
+    }
+}
+
+/// A pool texture's planes as views of the texture wrapped once; each view
+/// keeps the texture alive, and wgpu keeps it while a submit uses it.
+#[derive(Debug, Clone)]
+struct Planes {
+    luma: wgpu::TextureView,
+    chroma: wgpu::TextureView,
+}
+
+/// A decoder's fence opened on the layer's device, and that device. An
+/// `ID3D12Fence` is a D3D12 object wgpu does not know of, and it holds a
+/// reference to its `ID3D12Device`: released after wgpu had dropped the
+/// device, its release was the one that destroyed the D3D12 device, and the
+/// process ended with an access violation (3 runs of 3 with the fields in
+/// the other order; none in this order). The fields drop in order, so
+/// wgpu's device outlives every fence opened on it.
+#[derive(Debug, Clone)]
+struct Fence {
+    raw: ID3D12Fence,
+    _device: wgpu::Device,
+}
+
+impl Opened {
+    /// The planes of `shared` as views on `device`, for a picture of
+    /// `visible` size, and the next submit on `queue` made to wait for the
+    /// decoder's copy into them. The texture and the fence are opened the
+    /// first time and kept; the wait is staged after every check, so a
+    /// failed import stages nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ImportError::NotDx12`] for a device or queue on another backend;
+    /// [`ImportError::NotOpened`] when the texture or the fence does not
+    /// open on the device (another adapter's, a handle of another kind);
+    /// [`ImportError::WrongTexture`] when the handle opens as another
+    /// texture than announced; [`ImportError::NoNv12`] for a device made
+    /// without NV12 textures; [`ImportError::Refused`] when wgpu refuses the
+    /// texture or its views; [`ImportError::TooSmall`] when the texture is
+    /// smaller than the picture.
+    pub(super) fn import(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared: &SharedNv12,
+        visible: PictureSize,
+    ) -> Result<ImportedPlanes, ImportError> {
+        let texture = &shared.texture;
+        let planes = self
+            .textures
+            .borrow_mut()
+            .get_or_open(texture.id, texture, || open_texture(device, texture))?;
+        let planes = ImportedPlanes::new(planes.luma, planes.chroma, visible)?;
+        let fence = &shared.ready.fence;
+        let opened_fence = self
+            .fences
+            .borrow_mut()
+            .get_or_open(fence.id, fence, || open_fence(device, fence))?;
+        wait_before_next_submit(queue, &opened_fence, shared.ready.value)?;
+        Ok(planes)
+    }
+
+    /// Forgets the textures and fences the decoder side dropped.
+    pub(super) fn forget_gone(&self) {
+        self.textures.borrow_mut().forget_gone();
+        self.fences.borrow_mut().forget_gone();
+    }
+
+    /// How many textures and fences are open.
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.textures.borrow().len(), self.fences.borrow().len())
+    }
+}
+
+/// What was opened from the decoder's shared objects of one kind, by their
+/// id, each with its object held weakly, within `bound`.
+#[derive(Debug)]
+struct Kept<S, T> {
+    entries: HashMap<SharedId, Entry<S, T>>,
+    bound: Bound,
+    /// Counts the lookups, to find the entry used longest ago.
+    clock: u64,
+}
+
+/// How many entries a [`Kept`] keeps.
+#[derive(Debug, Clone, Copy)]
+enum Bound {
+    /// At most this many: past it, the entry used longest ago is dropped.
+    /// For textures, which wgpu keeps alive while a submit uses them.
+    LeastRecentlyUsedPast(usize),
+    /// Each for as long as its decoder object lives, never fewer. For
+    /// fences, which wgpu does not know of: a submit may still wait for one
+    /// while a picture that waits for it is held, and a fence lives as long
+    /// as its decoder or one of its pictures, so this keeps one per decoder
+    /// alive (at most 8, `rdp::h264::media_foundation`).
+    WhileAlive,
+}
+
+#[derive(Debug)]
+struct Entry<S, T> {
+    shared: Weak<S>,
+    opened: T,
+    used: u64,
+}
+
+impl<S, T: Clone> Kept<S, T> {
+    fn new(bound: Bound) -> Self {
+        Self {
+            entries: HashMap::new(),
+            bound,
+            clock: 0,
+        }
+    }
+
+    /// What was opened for `shared`, whose id is `id`; opened by `open` the
+    /// first time, and kept unless that failed. Before a new entry, those
+    /// whose object is gone are forgotten, and at the bound the one used
+    /// longest ago too.
+    fn get_or_open<E>(
+        &mut self,
+        id: SharedId,
+        shared: &Arc<S>,
+        open: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.clock += 1;
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.used = self.clock;
+            return Ok(entry.opened.clone());
+        }
+        let opened = open()?;
+        self.forget_gone();
+        if let Bound::LeastRecentlyUsedPast(max) = self.bound
+            && self.entries.len() >= max
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(id, _)| *id)
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(
+            id,
+            Entry {
+                shared: Arc::downgrade(shared),
+                opened: opened.clone(),
+                used: self.clock,
+            },
+        );
+        Ok(opened)
+    }
+
+    /// Forgets the entries whose object is gone.
+    fn forget_gone(&mut self) {
+        self.entries
+            .retain(|_, entry| entry.shared.strong_count() > 0);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// A new reference to the `ID3D12Device` behind `device`.
+fn raw_device(device: &wgpu::Device) -> Result<ID3D12Device, ImportError> {
+    // SAFETY: the guard is used only to take a new reference to wgpu's
+    // `ID3D12Device` (an `AddRef`); nothing is created, changed or destroyed
+    // through it, and it is dropped before this returns, before the device.
+    let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }.ok_or(ImportError::NotDx12)?;
+    Ok(hal.raw_device().clone())
+}
+
+/// The object behind the shared NT `handle`, opened on `device` as a `T`;
+/// the HRESULT when it does not open.
+fn open_shared<T: Interface>(device: &ID3D12Device, handle: &OwnedHandle) -> Result<T, i32> {
+    let mut opened: Option<T> = None;
+    // SAFETY: `handle` is a live NT handle, borrowed from its owner for the
+    // call; `OpenSharedHandle` does not take it over (its owner closes it)
+    // and writes a new reference to `opened`, a valid local, only on
+    // success. The runtime checks the handle: one of another kind or of
+    // another adapter's object is refused with an error (another adapter's
+    // texture in the probe of task 8.1, a file's handle in this module's
+    // tests), never used as a resource.
+    unsafe { device.OpenSharedHandle(HANDLE(handle.as_raw_handle()), &raw mut opened) }
+        .map_err(|error| error.code().0)?;
+    opened.ok_or(E_POINTER.0)
+}
+
+/// The decoder's pool texture `texture` opened on `device`, checked and
+/// wrapped as its plane views.
+fn open_texture(device: &wgpu::Device, texture: &SharedTexture) -> Result<Planes, ImportError> {
+    let raw = raw_device(device)?;
+    let resource: ID3D12Resource =
+        open_shared(&raw, &texture.handle).map_err(|code| ImportError::NotOpened {
+            what: "texture",
+            code,
+        })?;
+    // SAFETY: reads the description of a live resource into a value it
+    // returns.
+    let description = unsafe { resource.GetDesc() };
+    if !is_shared_nv12(&description, texture.size) {
+        log::warn!(
+            "Native layer: a decoder's texture opened as dimension {}, {}x{}, {} layers, {} \
+             mips, {} samples, format {}, flags {:#x}; expected a {}x{} NV12 texture with \
+             simultaneous access",
+            description.Dimension.0,
+            description.Width,
+            description.Height,
+            description.DepthOrArraySize,
+            description.MipLevels,
+            description.SampleDesc.Count,
+            description.Format.0,
+            description.Flags.0,
+            texture.size.width,
+            texture.size.height,
+        );
+        return Err(ImportError::WrongTexture { size: texture.size });
+    }
+    if !device
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_NV12)
+    {
+        return Err(ImportError::NoNv12);
+    }
+    wrap(device, resource, texture.size)
+}
+
+/// Whether `description` is a texture the import may wrap as the decoder's
+/// NV12 picture of `size`: 2D, NV12, exactly `size`, one layer, one mip, one
+/// sample, and shareable between queues and devices (simultaneous access,
+/// which makes `UNINITIALIZED`, `COMMON` on DX12, its state between command
+/// lists).
+fn is_shared_nv12(description: &D3D12_RESOURCE_DESC, size: PictureSize) -> bool {
+    description.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && description.Format == DXGI_FORMAT_NV12
+        && description.Width == u64::from(size.width)
+        && description.Height == size.height
+        && description.DepthOrArraySize == 1
+        && description.MipLevels == 1
+        && description.SampleDesc.Count == 1
+        && description
+            .Flags
+            .contains(D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)
+}
+
+/// `resource`, the decoder's NV12 texture of `size` opened on `device` and
+/// checked ([`is_shared_nv12`]), as a wgpu texture and its plane views.
+fn wrap(
+    device: &wgpu::Device,
+    resource: ID3D12Resource,
+    size: PictureSize,
+) -> Result<Planes, ImportError> {
+    let extent = wgpu::Extent3d {
+        width: size.width,
+        height: size.height,
+        depth_or_array_layers: 1,
+    };
+    // SAFETY: `resource` is a 2D NV12 texture of exactly `extent`, one layer,
+    // one mip level and one sample (`is_shared_nv12`); no drop callback.
+    let hal_texture = unsafe {
+        wgpu::hal::dx12::Device::texture_from_raw(
+            resource,
+            wgpu::TextureFormat::NV12,
+            wgpu::TextureDimension::D2,
+            extent,
+            1,
+            1,
+            None,
+        )
+    };
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    // SAFETY: the texture was opened on this device's own `ID3D12Device`
+    // (`raw_device`) and matches the descriptor below (`is_shared_nv12`). Its
+    // contents are defined: the decoder copied a picture into the whole
+    // texture before the fence point every sampling submit waits for, so
+    // `cleared: true` exposes no undefined memory. `UNINITIALIZED` claims no
+    // driver state; on DX12 it is `COMMON`, the state of a simultaneous-access
+    // resource between command lists, which this one is (checked).
+    let texture = unsafe {
+        device.create_texture_from_hal::<wgpu::hal::api::Dx12>(
+            hal_texture,
+            &wgpu::TextureDescriptor {
+                label: Some("decoder-nv12"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::NV12,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            },
+            wgpu::TextureUses::UNINITIALIZED,
+            true,
+        )
+    };
+    let plane = |label, format, aspect| {
+        texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some(label),
+            format: Some(format),
+            aspect,
+            ..Default::default()
+        })
+    };
+    let luma = plane(
+        "decoder-luma",
+        wgpu::TextureFormat::R8Unorm,
+        wgpu::TextureAspect::Plane0,
+    );
+    let chroma = plane(
+        "decoder-chroma",
+        wgpu::TextureFormat::Rg8Unorm,
+        wgpu::TextureAspect::Plane1,
+    );
+    // Errors are captured as they happen; the future is ready at once.
+    if let Some(error) = pollster::block_on(scope.pop()) {
+        log::warn!("Native layer: wgpu refused a decoder's texture: {error}");
+        return Err(ImportError::Refused);
+    }
+    Ok(Planes { luma, chroma })
+}
+
+/// The decoder's shared fence `fence` opened on `device`.
+fn open_fence(device: &wgpu::Device, fence: &SharedFence) -> Result<Fence, ImportError> {
+    let raw = raw_device(device)?;
+    let opened = open_shared(&raw, &fence.handle).map_err(|code| ImportError::NotOpened {
+        what: "fence",
+        code,
+    })?;
+    Ok(Fence {
+        raw: opened,
+        _device: device.clone(),
+    })
+}
+
+/// Makes the next submit on `queue` wait on the GPU until `fence` reaches
+/// `value` (`add_wait_fence`; its limits are in the module's notes). The
+/// hal queue keeps its own reference to the fence until that submit.
+fn wait_before_next_submit(
+    queue: &wgpu::Queue,
+    fence: &Fence,
+    value: u64,
+) -> Result<(), ImportError> {
+    // SAFETY: the guard is used only to stage a wait for the queue's next
+    // submit, a safe call of the hal queue; nothing is created, changed or
+    // destroyed through it, and it is dropped before this returns.
+    let hal = unsafe { queue.as_hal::<wgpu::hal::api::Dx12>() }.ok_or(ImportError::NotDx12)?;
+    hal.add_wait_fence(fence.raw.clone(), value);
+    Ok(())
+}
+
+/// A handle for tests whose texture and fence handles are NT handles of a
+/// file: it opens on no device.
 #[cfg(test)]
 pub(crate) fn test_handle() -> crate::renderer::picture::SurfaceHandle {
     let texture = SharedTexture::new(
@@ -227,51 +635,4 @@ fn test_nt_handle() -> OwnedHandle {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_pool_texture_has_even_sides_and_an_id_of_its_own() {
-        let size = |width, height| PictureSize { width, height };
-        for refused in [size(17, 14), size(18, 13), size(0, 14), size(18, 0)] {
-            assert!(
-                SharedTexture::new(test_nt_handle(), refused).is_none(),
-                "{refused:?}"
-            );
-        }
-        let first = SharedTexture::new(test_nt_handle(), size(18, 14)).expect("even sides");
-        let second = SharedTexture::new(test_nt_handle(), size(18, 14)).expect("even sides");
-        let fence = SharedFence::new(test_nt_handle());
-        assert_eq!(first.size, size(18, 14));
-        assert_ne!(first.id, second.id);
-        assert_ne!(fence.id, first.id);
-        assert_ne!(fence.id, second.id);
-        assert_ne!(
-            std::os::windows::io::AsRawHandle::as_raw_handle(&first.handle),
-            std::os::windows::io::AsRawHandle::as_raw_handle(&fence.handle),
-        );
-    }
-
-    #[test]
-    fn a_picture_shares_its_pool_texture_and_fence() {
-        let texture = Arc::new(
-            SharedTexture::new(
-                test_nt_handle(),
-                PictureSize {
-                    width: 4,
-                    height: 2,
-                },
-            )
-            .expect("even sides"),
-        );
-        let fence = Arc::new(SharedFence::new(test_nt_handle()));
-        let picture = SharedNv12::new(Arc::clone(&texture), FencePoint::new(Arc::clone(&fence), 3));
-        assert_eq!(picture.texture.id, texture.id);
-        assert_eq!(picture.ready.fence.id, fence.id);
-        assert_eq!(picture.ready.value, 3);
-        assert_eq!(Arc::strong_count(&texture), 2, "the pool and the picture");
-        drop(picture);
-        assert_eq!(Arc::strong_count(&texture), 1, "the pool alone again");
-        assert_eq!(Arc::strong_count(&fence), 1);
-    }
-}
+mod tests;

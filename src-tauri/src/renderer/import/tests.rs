@@ -20,7 +20,7 @@ fn a_surface_without_a_handle_is_not_imported() {
     };
     let surface = FakeSurface::new(nv12(&i420(6, 4, 1)));
     assert_eq!(
-        import(&device, &queue, &surface).err(),
+        Opened::default().import(&device, &queue, &surface).err(),
         Some(ImportError::NoHandle)
     );
     assert_eq!(
@@ -32,14 +32,12 @@ fn a_surface_without_a_handle_is_not_imported() {
     );
 }
 
-/// The platforms whose tests can make a handle without a decoder; macOS
-/// would need an IOSurface.
-#[cfg(any(windows, target_os = "linux"))]
+/// The platform whose tests can make a handle without a decoder and whose
+/// import is a stub; macOS would need an IOSurface, and Windows imports
+/// (`dx12::tests`).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_platform_handle_is_not_imported_yet() {
-    #[cfg(windows)]
-    use super::dx12::test_handle;
-    #[cfg(target_os = "linux")]
     use super::vulkan::test_handle;
 
     let Some((device, queue)) = device() else {
@@ -47,7 +45,7 @@ fn a_platform_handle_is_not_imported_yet() {
     };
     let surface = FakeSurface::new(nv12(&i420(18, 14, 1))).with_handle(test_handle());
     assert_eq!(
-        import(&device, &queue, &surface).err(),
+        Opened::default().import(&device, &queue, &surface).err(),
         Some(ImportError::NotSupported)
     );
 }
@@ -146,4 +144,44 @@ fn the_reasons_read_as_the_details_will_show_them() {
         .to_string(),
         "the decoder's chroma texture is 8x5 texels, the picture needs 9x5"
     );
+}
+
+/// The Windows import's own reasons.
+#[cfg(windows)]
+#[test]
+fn the_windows_reasons_read_as_the_details_will_show_them() {
+    use windows::Win32::Foundation::E_INVALIDARG;
+
+    for (error, text) in [
+        (
+            ImportError::NotDx12,
+            "the layer's GPU device does not run on DX12",
+        ),
+        (
+            ImportError::NotOpened {
+                what: "texture",
+                code: E_INVALIDARG.0,
+            },
+            "the decoder's texture did not open on the layer's GPU device (HRESULT 0x80070057)",
+        ),
+        (
+            ImportError::WrongTexture {
+                size: PictureSize {
+                    width: 136,
+                    height: 88,
+                },
+            },
+            "the decoder's texture did not open as a shareable 136x88 NV12 texture",
+        ),
+        (
+            ImportError::NoNv12,
+            "the layer's GPU device was made without NV12 textures",
+        ),
+        (
+            ImportError::Refused,
+            "wgpu refused the decoder's texture (the log has its reason)",
+        ),
+    ] {
+        assert_eq!(error.to_string(), text);
+    }
 }

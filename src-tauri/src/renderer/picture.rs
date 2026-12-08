@@ -22,8 +22,9 @@ pub enum Picture {
     Planes(YuvFrame),
     /// A hardware decoder's picture on the GPU (step 2). The render thread
     /// imports it, or converts its download when it cannot; it goes back to
-    /// its decoder when the last operation that holds it is dropped, at the
-    /// end of the render thread's pass that drew it.
+    /// its decoder when the last operation that holds it is dropped: at the
+    /// end of the render thread's pass that drew it from its download, or,
+    /// imported, once the GPU has done the submit that read it (task 8.3).
     #[cfg_attr(
         not(any(test, windows)),
         expect(

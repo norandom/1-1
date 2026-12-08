@@ -138,16 +138,22 @@ enum RenderSide {
 }
 
 /// How the render side imports the surfaces of (c)'s hardware decoder
-/// (task 7.2).
+/// (tasks 7.2 and 8.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SurfaceImports {
-    /// As every platform does until tasks 8.3, 9.3 and 10.2: the import
-    /// fails (the surfaces have no handle), the store records it, and the
-    /// surfaces are drawn from their downloads.
+    /// As the platform does with a surface without a handle: the import
+    /// fails, the store records it, and the surfaces are drawn from their
+    /// downloads.
     AsThePlatform,
     /// As a working import: the model draws what the download converts to,
     /// the render thread's passes import by upload.
     Working,
+    /// Windows, the render thread's passes only: the surfaces carry a
+    /// handle that opens on no device (a file's NT handle), which the
+    /// platform's import tries and fails on (task 8.3). The model cannot
+    /// tell such a handle from a decoder's, which it takes as imported.
+    #[cfg(windows)]
+    Unopenable,
 }
 
 /// What (c)'s decoder hands over.
@@ -161,20 +167,36 @@ enum Decoding {
 
 /// A hardware decoder that hands over surfaces, standing in for a
 /// platform's (task 7.2): the planes of the decoder it wraps, as NV12, in a
-/// surface without a handle whose download gives them back; asked for
+/// surface whose download gives them back, without a handle or, for
+/// [`SurfaceImports::Unopenable`], with one that opens nowhere; asked for
 /// planes, it hands over those planes from the next access unit on. It logs
 /// what it handed over for each access unit it decoded.
 struct SurfaceDecoder {
     planes: Box<dyn PictureDecoder>,
     output: PictureOutput,
+    imports: SurfaceImports,
     handed_over: Arc<Mutex<Vec<PictureOutput>>>,
+}
+
+impl SurfaceDecoder {
+    /// A surface of `frame`'s planes, with a handle as `self.imports` says.
+    fn surface(&self, frame: &crate::renderer::yuv::YuvFrame) -> FakeSurface {
+        let surface = FakeSurface::new(nv12(frame));
+        match self.imports {
+            SurfaceImports::AsThePlatform | SurfaceImports::Working => surface,
+            #[cfg(windows)]
+            SurfaceImports::Unopenable => {
+                surface.with_handle(crate::renderer::import::dx12::test_handle())
+            }
+        }
+    }
 }
 
 impl PictureDecoder for SurfaceDecoder {
     fn decode(&mut self, access_unit: &[u8]) -> DecoderResult<Picture> {
         let picture = match (self.output, self.planes.decode(access_unit)?) {
             (PictureOutput::Surfaces, Picture::Planes(frame)) => {
-                Picture::Surface(Box::new(FakeSurface::new(nv12(&frame))))
+                Picture::Surface(Box::new(self.surface(&frame)))
             }
             (_, picture) => picture,
         };
@@ -294,6 +316,11 @@ impl ThreeWay {
             Decoding::Surfaces(SurfaceImports::Working) => {
                 (ModelImports::Working, GpuImports::ByUpload)
             }
+            #[cfg(windows)]
+            Decoding::Surfaces(SurfaceImports::Unopenable) => {
+                assert_eq!(render, Render::Gpu, "the model cannot fail such an import");
+                (ModelImports::AsThePlatform, GpuImports::AsThePlatform)
+            }
         };
         let render = match render {
             Render::Model | Render::Silent => RenderSide::Model(ModelSide::start(
@@ -307,10 +334,11 @@ impl ThreeWay {
         let handed_over = Arc::new(Mutex::new(Vec::new()));
         let (gpu_decoder, path) = match decoding {
             Decoding::Planes => (planes, PicturePath::GpuConversion),
-            Decoding::Surfaces(_) => (
+            Decoding::Surfaces(imports) => (
                 Box::new(SurfaceDecoder {
                     planes,
                     output: PictureOutput::Surfaces,
+                    imports,
                     handed_over: Arc::clone(&handed_over),
                 }) as Box<dyn PictureDecoder>,
                 PicturePath::NoCopy,

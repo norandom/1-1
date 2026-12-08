@@ -7,6 +7,7 @@ use super::testing::{
     Step, Writer, gpu, i420, nv12, op, output_rect, pattern_pixel, read_back, surface_rect,
 };
 use super::*;
+use crate::renderer::import::Opened;
 use crate::renderer::shared_frame::SharedFrame;
 use crate::renderer::yuv::YuvConverter;
 
@@ -64,6 +65,8 @@ struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     converter: YuvConverter,
+    /// The platform's import on the device.
+    importer: Importer,
 }
 
 fn setup() -> Option<Gpu> {
@@ -76,15 +79,13 @@ fn setup() -> Option<Gpu> {
         device,
         queue,
         converter,
+        importer: Importer::new(Opened::import),
     })
 }
 
-/// The platform's import, reporting to `store`.
-fn imports(store: &SharedFrame) -> Imports<'_> {
-    Imports {
-        import: crate::renderer::import::import,
-        store,
-    }
+/// `importer`'s imports, reporting to `store`.
+fn imports<'a>(importer: &'a Importer, store: &'a SharedFrame) -> Imports<'a> {
+    Imports { importer, store }
 }
 
 /// The picture's texture equals the model, pixel for pixel.
@@ -121,7 +122,7 @@ fn take_and_apply(
             &gpu.device,
             &gpu.queue,
             &mut gpu.converter,
-            imports(store),
+            imports(&gpu.importer, store),
             &update,
         )
         .expect("the GPU takes the update");
@@ -186,7 +187,7 @@ fn a_session_picture_equals_the_model_over_a_scripted_sequence() {
         &gpu.device,
         &gpu.queue,
         &mut gpu.converter,
-        imports(&store),
+        imports(&gpu.importer, &store),
         &full,
         &update,
     )
@@ -303,7 +304,7 @@ fn an_avc444_view_fails_and_nothing_is_drawn() {
         &gpu.device,
         &gpu.queue,
         &mut gpu.converter,
-        imports(&store),
+        imports(&gpu.importer, &store),
         &full,
         &update,
     )
@@ -329,7 +330,7 @@ fn an_avc444_view_fails_and_nothing_is_drawn() {
                 &gpu.device,
                 &gpu.queue,
                 &mut gpu.converter,
-                imports(&store),
+                imports(&gpu.importer, &store),
                 &update
             ),
             Err(SessionPictureError::View(view))
@@ -360,7 +361,7 @@ fn frames_and_planes_no_texture_takes_fail_without_a_panic() {
         &gpu.device,
         &gpu.queue,
         &mut gpu.converter,
-        imports(&empty),
+        imports(&gpu.importer, &empty),
         &full,
         &update,
     );
@@ -395,7 +396,7 @@ fn frames_and_planes_no_texture_takes_fail_without_a_panic() {
             &gpu.device,
             &gpu.queue,
             &mut gpu.converter,
-            imports(&store),
+            imports(&gpu.importer, &store),
             &full,
             &update
         )
@@ -418,7 +419,7 @@ fn frames_and_planes_no_texture_takes_fail_without_a_panic() {
         &gpu.device,
         &gpu.queue,
         &mut gpu.converter,
-        imports(&store),
+        imports(&gpu.importer, &store),
         &full,
         &update,
     )
@@ -443,7 +444,7 @@ fn frames_and_planes_no_texture_takes_fail_without_a_panic() {
             &gpu.device,
             &gpu.queue,
             &mut gpu.converter,
-            imports(&store),
+            imports(&gpu.importer, &store),
             &resized
         ),
         Err(SessionPictureError::PartialResize {
