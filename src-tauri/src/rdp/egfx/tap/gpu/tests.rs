@@ -354,16 +354,25 @@ fn updates_the_gpu_cannot_show_as_upstream_take_the_cpu_mode() {
         CpuBecause::Ineligible(Ineligible::UnknownSurface)
     );
 
-    // The store at another size than the output: before the first present
-    // after a reset.
-    let mut resized = mode(&store);
-    resized.output_reset(u32::from(W) * 2, u32::from(H));
+    // No graphics reset on the channel yet: the output's size is unknown.
+    let mut unknown = mode(&store);
+    unknown.output_unknown();
     assert_eq!(
-        declined(&mut resized, &pieces, picture(1)),
+        declined(&mut unknown, &pieces, picture(1)),
         CpuBecause::FrameSize
     );
+    // The store at another size than the output, before the first present
+    // after a reset: taken (task 4.2 fix round), since the section that
+    // writes the picture gives the store the output's size first.
+    let mut resized = mode(&store);
+    resized.output_reset(u32::from(W) * 2, u32::from(H));
+    assert!(matches!(
+        resized.offer(1, (W, H), &pieces, picture(1)),
+        Offer::Taken
+    ));
 
-    // Another surface on part of this one's area.
+    // Another surface on part of this one's area: an update that paints
+    // under it takes the CPU mode; one beside it goes (task 4.2 fix round).
     let mut shared = mode(&store);
     for pdu in [
         GfxPdu::CreateSurface(CreateSurfacePdu {
@@ -380,10 +389,15 @@ fn updates_the_gpu_cannot_show_as_upstream_take_the_cpu_mode() {
     ] {
         shared.after_forward(&pdu);
     }
+    let under = region_pieces(&[wire(56, 32, 64, 48)]);
     assert_eq!(
-        declined(&mut shared, &pieces, picture(1)),
+        declined(&mut shared, &under, picture(1)),
         CpuBecause::SharedOutput
     );
+    assert!(matches!(
+        shared.offer(1, (W, H), &pieces, picture(2)),
+        Offer::Taken
+    ));
 
     // The store is gone: leave the GPU.
     let gone = SharedFrame::new(u32::from(W), u32::from(H));

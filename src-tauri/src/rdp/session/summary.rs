@@ -187,13 +187,29 @@ impl ConnectionSummary<'_> {
                 PicturePath::GpuConversion,
                 PicturePath::CpuConversion,
             ]
-            .map(|path| format!("{path} {}", self.h264.frames(path)));
+            .map(|path| {
+                let frames = self.h264.frames(path);
+                let reasons = self.h264.cpu_reasons();
+                if path != PicturePath::CpuConversion || reasons.is_empty() {
+                    return format!("{path} {frames}");
+                }
+                // Each reason with its frames (task 4.2 fix round).
+                let reasons: Vec<String> = reasons
+                    .into_iter()
+                    .map(|(reason, frames)| format!("{frames}: {reason}"))
+                    .collect();
+                format!("{path} {frames} ({})", reasons.join(", "))
+            });
             let _ = write!(
                 line,
                 "; H.264 frames {}; read-backs {}",
                 frames.join(", "),
                 self.h264.read_backs()
             );
+            let full_queue = self.h264.full_queue_read_backs();
+            if full_queue > 0 {
+                let _ = write!(line, " ({full_queue} for a full picture queue)");
+            }
         }
         line.push_str("; received to presented ");
         match &self.screen {
@@ -335,6 +351,79 @@ mod tests {
              channels [egfx]; H.264 frames no copy 0, conversion on the GPU 0, \
              conversion on the CPU 3; read-backs 0; received to presented median 10.0 ms, \
              p95 19.0 ms over 20 of 25 presents; ended UserDisconnect"
+        );
+    }
+
+    // Task 4.2 fix round: the frames converted on the CPU name their
+    // reasons, the most frames first, and the read-backs a full picture
+    // queue cost are named among the read-backs.
+    #[test]
+    fn frames_converted_on_the_cpu_name_their_reasons() {
+        let graphics = GraphicsObservation {
+            channels: vec!["egfx".into()],
+            codecs: vec!["avc444v2".into()],
+            choice: Some(GraphicsChoice::Avc444),
+            decoder: Some("MFT".into()),
+            picture_path: Some(PicturePath::NoCopy),
+            picture_path_reason: Some("chosen with ONE_ONE_H264_PICTURE".into()),
+            ..GraphicsObservation::default()
+        };
+        let mut h264 = H264Counts::default();
+        h264.add_frame(PicturePath::NoCopy);
+        h264.add_cpu_frame("surface not mapped");
+        for _ in 0..3 {
+            h264.add_cpu_frame("surface mapped scaled");
+        }
+        let line = |h264: H264Counts| {
+            ConnectionSummary {
+                session: "s4",
+                graphics: &graphics,
+                totals: None,
+                elapsed: Duration::from_secs(1),
+                width: 3150,
+                height: 1305,
+                start: None,
+                end: None,
+                h264,
+                screen: Screen::Canvas,
+                ended: "UserDisconnect",
+            }
+            .line()
+        };
+        assert!(
+            line(H264Counts::default()).contains("conversion on the CPU 0; read-backs 0;"),
+            "no reasons without frames on the CPU"
+        );
+        // Read-backs a full queue cost, as the codec policy counts them.
+        let policy = crate::rdp::codec_policy::CodecErrorPolicy::new();
+        policy.note_read_back();
+        policy.note_read_back();
+        policy.note_full_queue_read_back();
+        assert!(
+            line(policy.h264_counts()).contains("read-backs 2 (1 for a full picture queue);"),
+            "{}",
+            line(policy.h264_counts())
+        );
+        let summary = ConnectionSummary {
+            session: "s4",
+            graphics: &graphics,
+            totals: None,
+            elapsed: Duration::from_secs(1),
+            width: 3150,
+            height: 1305,
+            start: None,
+            end: None,
+            h264,
+            screen: Screen::Canvas,
+            ended: "UserDisconnect",
+        };
+        assert_eq!(
+            summary.line(),
+            "Session s4 graphics avc444 decoder MFT: received n/a, sent n/a over 1.0 s at \
+             3150x1305; process CPU n/a, RSS n/a; codecs [avc444v2]; channels [egfx]; \
+             H.264 frames no copy 1, conversion on the GPU 0, conversion on the CPU 4 \
+             (3: surface mapped scaled, 1: surface not mapped); read-backs 0; received to \
+             presented n/a on the canvas; ended UserDisconnect"
         );
     }
 

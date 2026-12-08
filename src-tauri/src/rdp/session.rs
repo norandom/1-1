@@ -162,7 +162,9 @@ pub(crate) type DisplaySource =
 
 /// Writes one section of a session's frame store (spec rdp-native-renderer;
 /// rdp-h264-zero-copy, task 3.7): the damage `plan` gives, from `image` (none
-/// without a plan), with the H.264 pictures and the held region of the same
+/// without a plan, except the whole image when pictures come with it and the
+/// store has another size: the pictures are placed on the image's output),
+/// with the H.264 pictures and the held region of the same
 /// graphics frames (`pictures`) and the receipt time `received`, then rings
 /// the render thread once. The render thread therefore never sees one
 /// without the others (the frame store's contract (e)).
@@ -189,11 +191,9 @@ pub(crate) fn write_store_section(
     use ironrdp_pdu::geometry::Rectangle as _;
     let surface = (image.width(), image.height());
     let mut guard = store.begin_write();
+    let resized = guard.width() != u32::from(surface.0) || guard.height() != u32::from(surface.1);
     if let Some(plan) = plan {
-        if plan.full_refresh
-            || guard.width() != u32::from(surface.0)
-            || guard.height() != u32::from(surface.1)
-        {
+        if plan.full_refresh || resized {
             guard.update_full(u32::from(surface.0), u32::from(surface.1), image.data());
         } else {
             guard.update_rect(
@@ -205,6 +205,15 @@ pub(crate) fn write_store_section(
                 image.stride(),
             );
         }
+    } else if resized && pictures.is_some() {
+        // Pictures without damage after a graphics reset to another size:
+        // the store takes the image's size, the reset's, before them, as
+        // damage would give it (the graphics tap places pictures on that
+        // output; task 4.2 fix round). The tap's section for a reset in a
+        // message that ends no frame comes here: upstream's reset drops its
+        // output, and a mapping reaches the output at the next frame's end,
+        // with that frame's pictures.
+        guard.update_full(u32::from(surface.0), u32::from(surface.1), image.data());
     }
     let refused =
         pictures.and_then(|pictures| guard.push_pictures(pictures.ops, pictures.held).err());

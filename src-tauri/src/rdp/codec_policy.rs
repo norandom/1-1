@@ -695,7 +695,19 @@ struct PolicyState {
     /// The picture path of the graphics frame in progress once it carried
     /// H.264; counted when the frame completes.
     h264_frame: Option<PicturePath>,
+    /// Why the first H.264 update of the frame in progress that the
+    /// graphics tap converted on the CPU went there, as the tap noted it.
+    h264_frame_reason: Option<String>,
     h264: H264Counts,
+    /// Why the path in effect was chosen, as the details had it before any
+    /// frame went to the CPU against it.
+    chosen_reason: Option<String>,
+    /// The reasons noted so far why H.264 updates went to the CPU although
+    /// the path in effect sends them to the GPU, in the order first met.
+    cpu_noted: Vec<String>,
+    /// The reasons logged once for frames converted on the CPU without a
+    /// reason the tap noted.
+    cpu_logged: Vec<String>,
 }
 
 /// The H.264 work of one connection, for its summary line (spec
@@ -706,12 +718,22 @@ struct PolicyState {
 /// force. Upstream reports one update per region rectangle of a picture, so
 /// updates would overcount pictures; a frame normally carries one picture
 /// per surface.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// A frame converted on the CPU is counted with its reason: the first
+/// reason the graphics tap noted for an update of the frame it converted
+/// on the CPU, or else the reason of the path in effect.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct H264Counts {
     no_copy: u64,
     gpu_conversion: u64,
     cpu_conversion: u64,
+    /// The frames converted on the CPU for each reason, in the order first
+    /// met; they add up to `cpu_conversion`.
+    cpu_reasons: Vec<(String, u64)>,
     read_backs: u64,
+    /// Read-backs of an AVC444 surface's 4:4:4 picture that an update the
+    /// frame store's full picture queue sent to the CPU asked for.
+    full_queue_read_backs: u64,
 }
 
 impl H264Counts {
@@ -724,6 +746,8 @@ impl H264Counts {
         }
     }
 
+    /// Counts a frame shown through `path`; one converted on the CPU
+    /// without a reason.
     pub fn add_frame(&mut self, path: PicturePath) {
         let count = match path {
             PicturePath::NoCopy => &mut self.no_copy,
@@ -733,10 +757,69 @@ impl H264Counts {
         *count += 1;
     }
 
+    /// Counts a frame converted on the CPU for `reason`.
+    pub fn add_cpu_frame(&mut self, reason: &str) {
+        self.cpu_conversion += 1;
+        match self
+            .cpu_reasons
+            .iter_mut()
+            .find(|(known, _)| known == reason)
+        {
+            Some((_, frames)) => *frames += 1,
+            None => self.cpu_reasons.push((reason.to_owned(), 1)),
+        }
+    }
+
+    /// Why frames were converted on the CPU: each reason with its frames,
+    /// the most frames first (in the order first met among equals).
+    pub fn cpu_reasons(&self) -> Vec<(&str, u64)> {
+        let mut reasons: Vec<(&str, u64)> = self
+            .cpu_reasons
+            .iter()
+            .map(|(reason, frames)| (reason.as_str(), *frames))
+            .collect();
+        reasons.sort_by_key(|&(_, frames)| std::cmp::Reverse(frames));
+        reasons
+    }
+
     /// Pictures copied from the GPU back into main memory; none on today's
     /// path.
     pub fn read_backs(&self) -> u64 {
         self.read_backs
+    }
+
+    /// Of [`Self::read_backs`], those an AVC444 update asked for because
+    /// the frame store's picture queue was full (task 4.2; for task 4.3).
+    pub fn full_queue_read_backs(&self) -> u64 {
+        self.full_queue_read_backs
+    }
+}
+
+/// The details' reason of the picture path in effect: why it was chosen,
+/// and, while it sends pictures to the GPU, each reason why updates went to
+/// the CPU all the same (task 4.2 fix round).
+fn picture_reason(state: &PolicyState) -> Option<String> {
+    let chosen = state.chosen_reason.clone()?;
+    let on_gpu = state
+        .observation
+        .picture_path
+        .is_some_and(|path| path != PicturePath::CpuConversion);
+    if !on_gpu || state.cpu_noted.is_empty() {
+        return Some(chosen);
+    }
+    Some(format!(
+        "{chosen}; some on the CPU: {}",
+        state.cpu_noted.join(", ")
+    ))
+}
+
+/// Why a frame was converted on the CPU when the graphics tap noted no
+/// reason: the path in effect's own when it is conversion on the CPU (no
+/// GPU mode, upstream's client, or the tap left the GPU), else none known.
+fn unnoted_cpu_reason(observation: &GraphicsObservation) -> String {
+    match (observation.picture_path, &observation.picture_path_reason) {
+        (Some(PicturePath::CpuConversion), Some(reason)) => reason.clone(),
+        _ => "no reason recorded".to_owned(),
     }
 }
 
@@ -784,7 +867,11 @@ impl CodecErrorPolicy {
                 dropped_baseline: None,
                 consecutive_failures: 0,
                 h264_frame: None,
+                h264_frame_reason: None,
                 h264: H264Counts::default(),
+                chosen_reason: None,
+                cpu_noted: Vec::new(),
+                cpu_logged: Vec::new(),
             }),
         }
     }
@@ -820,7 +907,31 @@ impl CodecErrorPolicy {
     pub fn note_picture_path(&self, choice: PictureChoice) {
         let mut state = self.state.lock().unwrap();
         state.observation.picture_path = Some(choice.path);
-        state.observation.picture_path_reason = Some(choice.reason.to_string());
+        state.chosen_reason = Some(choice.reason.to_string());
+        state.observation.picture_path_reason = picture_reason(&state);
+    }
+
+    /// The graphics tap converted an H.264 update on the CPU for `reason`
+    /// although the path in effect would send it to the GPU (task 4.2 fix
+    /// round): its graphics frame, if it counts under conversion on the
+    /// CPU, counts with the first such reason, and the details name each
+    /// reason once after the path's own.
+    pub fn note_cpu_update(&self, reason: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.h264_frame_reason.is_none() {
+            state.h264_frame_reason = Some(reason.to_owned());
+        }
+        if !state.cpu_noted.iter().any(|noted| noted == reason) {
+            state.cpu_noted.push(reason.to_owned());
+            state.observation.picture_path_reason = picture_reason(&state);
+        }
+    }
+
+    /// A read-back of an AVC444 surface's 4:4:4 picture that an update the
+    /// frame store's full picture queue sent to the CPU asked for (counted
+    /// among the read-backs too, [`Self::note_read_back`]).
+    pub fn note_full_queue_read_back(&self) {
+        self.state.lock().unwrap().h264.full_queue_read_backs += 1;
     }
 
     /// What this connection advertises.
@@ -834,7 +945,7 @@ impl CodecErrorPolicy {
 
     /// The H.264 frames and read-backs of this connection so far.
     pub fn h264_counts(&self) -> H264Counts {
-        self.state.lock().unwrap().h264
+        self.state.lock().unwrap().h264.clone()
     }
 
     /// A picture was copied from the GPU back into main memory. Nothing
@@ -1072,8 +1183,23 @@ impl CodecErrorPolicy {
         let (painted, copy) = state.paints.end_frame();
         state.completed_paint |= painted;
         state.copy_damage = state.copy_damage.max(copy);
-        if let Some(path) = state.h264_frame.take() {
-            state.h264.add_frame(path);
+        let noted = state.h264_frame_reason.take();
+        match state.h264_frame.take() {
+            Some(PicturePath::CpuConversion) => {
+                // The tap logs the reasons it notes, with their facts; this
+                // one is logged here, once.
+                let reason = noted.unwrap_or_else(|| {
+                    let reason = unnoted_cpu_reason(&state.observation);
+                    if !state.cpu_logged.contains(&reason) {
+                        log::info!("H.264 frames are converted on the CPU: {reason}");
+                        state.cpu_logged.push(reason.clone());
+                    }
+                    reason
+                });
+                state.h264.add_cpu_frame(&reason);
+            }
+            Some(path) => state.h264.add_frame(path),
+            None => {}
         }
     }
 
@@ -1081,11 +1207,13 @@ impl CodecErrorPolicy {
         let mut state = self.state.lock().unwrap();
         state.paints.end_frame();
         state.h264_frame = None;
+        state.h264_frame_reason = None;
     }
 
     pub fn close_graphics(&self) {
         let mut state = self.state.lock().unwrap();
         state.h264_frame = None;
+        state.h264_frame_reason = None;
         state.paints = DesktopPaints::default();
         state.copy_damage = CopyDamage::None;
         state.completed_paint = false;
@@ -1095,6 +1223,7 @@ impl CodecErrorPolicy {
         let mut state = self.state.lock().unwrap();
         state.output_reset = true;
         state.h264_frame = None;
+        state.h264_frame_reason = None;
         state.copy_damage = CopyDamage::None;
         state.paints = DesktopPaints {
             bounds: Some((width, height)),
@@ -2359,6 +2488,96 @@ mod tests {
         assert_eq!(
             observation.picture_path_reason.as_deref(),
             Some("left the GPU: too many read-backs")
+        );
+    }
+
+    // Task 4.2 fix round: a frame converted on the CPU counts with the first
+    // reason the tap noted for one of its updates; a frame on the GPU drops
+    // the reasons its updates noted; without a noted reason a frame counts
+    // with the reason of the path in effect when that is conversion on the
+    // CPU, and as "no reason recorded" otherwise. While the path in effect
+    // sends pictures to the GPU, the details name each reason once after
+    // the path's own.
+    #[test]
+    fn frames_on_the_cpu_count_with_their_reasons_and_the_details_name_them() {
+        use crate::rdp::h264::picture::{GpuExit, PictureChoice, PictureReason};
+        use crate::renderer::picture::PicturePath;
+        let rect = ironrdp_pdu::geometry::ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 8,
+        };
+        let policy = CodecErrorPolicy::for_codecs(CodecPolicy::new(GraphicsChoice::Avc444))
+            .with_picture(Some(PictureChoice {
+                path: PicturePath::NoCopy,
+                reason: PictureReason::Requested,
+            }));
+        let chosen = policy.observation().picture_path_reason.expect("a reason");
+        let cpu = |reason: Option<&str>| {
+            if let Some(reason) = reason {
+                policy.note_cpu_update(reason);
+            }
+            policy.note_bitmap_delivered(Codec1Type::Avc444v2);
+        };
+        let gpu = || {
+            policy.note_gpu_picture(
+                Codec1Type::Avc444v2,
+                PicturePath::NoCopy,
+                1,
+                std::slice::from_ref(&rect),
+            );
+        };
+        // Two reasons in one frame: the first counts.
+        cpu(Some("surface mapped scaled"));
+        cpu(Some("surface not mapped"));
+        policy.note_frame_complete();
+        cpu(Some("surface mapped scaled"));
+        gpu();
+        policy.note_frame_complete();
+        // Noted, but the frame went to the GPU: nothing counts.
+        policy.note_cpu_update("frame store queue full");
+        gpu();
+        policy.note_frame_complete();
+        // Noted in a frame that never completed: forgotten.
+        cpu(Some("surface not mapped"));
+        policy.discard_incomplete_frame();
+        cpu(None);
+        policy.note_frame_complete();
+        let counts = policy.h264_counts();
+        assert_eq!(counts.frames(PicturePath::CpuConversion), 3);
+        assert_eq!(counts.frames(PicturePath::NoCopy), 1);
+        assert_eq!(
+            counts.cpu_reasons(),
+            [("surface mapped scaled", 2), ("no reason recorded", 1)]
+        );
+        assert_eq!(
+            policy.observation().picture_path_reason.as_deref(),
+            Some(
+                format!(
+                    "{chosen}; some on the CPU: surface mapped scaled, surface not mapped, \
+                     frame store queue full"
+                )
+                .as_str()
+            )
+        );
+
+        // Once the tap left the GPU, the path in effect gives the reason.
+        policy.note_picture_path(PictureChoice::left_gpu(GpuExit::TooManyReadBacks));
+        cpu(None);
+        policy.note_frame_complete();
+        assert_eq!(
+            policy.h264_counts().cpu_reasons(),
+            [
+                ("surface mapped scaled", 2),
+                ("no reason recorded", 1),
+                ("left the GPU: too many read-backs", 1)
+            ]
+        );
+        assert_eq!(
+            policy.observation().picture_path_reason.as_deref(),
+            Some("left the GPU: too many read-backs"),
+            "the path in effect is the CPU's: no reasons after it"
         );
     }
 

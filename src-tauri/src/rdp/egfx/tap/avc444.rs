@@ -138,6 +138,52 @@ impl Decoded {
             .map(|view| &view.picture)
     }
 
+    /// The main view's rectangles, as the GPU's operation has them (an
+    /// inverted one dropped); none without a main view.
+    pub(super) fn main_rects(&self) -> Vec<SurfaceRect> {
+        self.main
+            .as_ref()
+            .map(|view| surface_rects(&view.rectangles))
+            .unwrap_or_default()
+    }
+
+    /// What the update brought, for the log (task 4.2 fix round): its codec
+    /// and LC (0 both views, 1 the main view only, 2 the auxiliary view
+    /// only), the surface, the destination, and each view's picture and
+    /// region rectangles.
+    pub(super) fn facts(
+        &self,
+        codec: Codec1Type,
+        surface: (u16, u16),
+        destination: &ExclusiveRectangle,
+    ) -> String {
+        let lc = match (&self.main, &self.auxiliary) {
+            (Some(_), Some(_)) => "0",
+            (Some(_), None) => "1",
+            (None, Some(_)) => "2",
+            (None, None) => "none",
+        };
+        let view = |name: &str, view: &Option<DecodedView>| match view {
+            Some(view) => format!(
+                "{name} view {}, {} region rectangles within {}",
+                super::picture_facts(&view.picture),
+                view.rectangles.len(),
+                super::bounds_text(&view.rectangles)
+            ),
+            None => format!("no {name} view"),
+        };
+        format!(
+            "{codec:?} LC {lc} to a surface of {}x{}, destination {}, {}, {}, painting {} \
+             rectangles",
+            surface.0,
+            surface.1,
+            super::rect_text(destination),
+            view("main", &self.main),
+            view("auxiliary", &self.auxiliary),
+            self.painted(surface).len()
+        )
+    }
+
     /// The most region rectangles a view carries.
     pub(super) fn most_rectangles(&self) -> usize {
         self.main
@@ -221,6 +267,14 @@ impl Views {
         }
     }
 
+    /// The main view's rectangles ([`Decoded::main_rects`]).
+    pub(super) fn main_rects(&self) -> Vec<SurfaceRect> {
+        self.main
+            .as_ref()
+            .map(|view| surface_rects(&view.rectangles))
+            .unwrap_or_default()
+    }
+
     /// The rectangles upstream paints on a surface of `surface` size, in
     /// its order: the main view's rectangles, then the auxiliary view's,
     /// each clipped to the surface; one without area, or one painted
@@ -234,6 +288,14 @@ impl Views {
             surface,
         )
     }
+}
+
+/// `rectangles` as surface rectangles; an inverted one is dropped.
+fn surface_rects(rectangles: &[ExclusiveRectangle]) -> Vec<SurfaceRect> {
+    rectangles
+        .iter()
+        .filter_map(|rect| SurfaceRect::new(rect.left, rect.top, rect.right, rect.bottom))
+        .collect()
 }
 
 /// The rectangles upstream paints for views with `rectangles` (the main
@@ -439,10 +501,12 @@ impl Frames {
     }
 
     /// Takes surface `surface_id`'s picture back from the GPU (task 4.2),
-    /// within the budget; a picture the budget does not allow is not kept,
-    /// and the surface's next update is dropped as over budget, as upstream
-    /// drops one its compositor cannot hold.
-    pub(super) fn put(&mut self, surface_id: u16, frame: Yuv444Frame) {
+    /// within the budget: whether it is kept. A picture the budget does not
+    /// allow is not, and the surface's next update starts a new one (or is
+    /// dropped as over budget, as upstream drops one its compositor cannot
+    /// hold); the caller reports the surface for the host to draw again.
+    #[must_use]
+    pub(super) fn put(&mut self, surface_id: u16, frame: Yuv444Frame) -> bool {
         self.release(Releases::Surfaces(BTreeSet::from([surface_id])));
         let surface = (frame.width(), frame.height());
         let total = charge(surface).and_then(|charge| {
@@ -454,10 +518,11 @@ impl Frames {
                 "The 4:4:4 picture of surface {surface_id} taken back from the GPU exceeds the \
                  tap's budget; it is dropped"
             );
-            return;
+            return false;
         };
         self.held = total;
         self.frames.insert(surface_id, Held { frame, charge });
+        true
     }
 
     /// Drops the pictures upstream dropped.

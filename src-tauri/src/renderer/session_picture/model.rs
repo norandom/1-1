@@ -519,9 +519,31 @@ enum ReadBacks {
     /// Every one with [`ReadBackError::Gpu`], as a render thread whose GPU
     /// fails the copy (task 3.8 forces it).
     Failing,
+    /// Pixels from the picture; a 4:4:4 picture with
+    /// [`ReadBackError::NoPicture`], as a render side that lost it (task
+    /// 4.2 fix round).
+    Avc444Lost,
 }
 
 impl ModelSession {
+    /// From now on the model answers read-backs of 4:4:4 pictures as a
+    /// render side that lost them: [`ReadBackError::NoPicture`]. Pixels are
+    /// still read back.
+    pub(crate) fn lose_avc444_pictures(&mut self) {
+        self.read_backs = ReadBacks::Avc444Lost;
+    }
+
+    /// The surfaces whose 4:4:4 picture the model holds, in id order.
+    pub(crate) fn avc444_surfaces(&self) -> Vec<SurfaceId> {
+        let mut surfaces = self
+            .picture
+            .as_ref()
+            .map(PictureModel::avc444_surfaces)
+            .unwrap_or_default();
+        surfaces.sort_unstable();
+        surfaces
+    }
+
     /// A model that shows as usual but fails every read-back with
     /// [`ReadBackError::Gpu`].
     pub(crate) fn failing_read_backs() -> Self {
@@ -567,18 +589,24 @@ impl ModelSession {
             Some(surface) => {
                 let answer: Avc444Answer = match (&self.picture, self.read_backs) {
                     (_, ReadBacks::Failing) => Err(forced()),
+                    (_, ReadBacks::Avc444Lost) | (None, ReadBacks::Served) => {
+                        Err(ReadBackError::NoPicture)
+                    }
                     (Some(picture), ReadBacks::Served) => picture
                         .avc444_texels(surface)
                         .ok_or(ReadBackError::NoPicture),
-                    (None, ReadBacks::Served) => Err(ReadBackError::NoPicture),
                 };
                 request.answer_avc444(answer);
             }
             None => {
                 let answer = match (&self.picture, self.read_backs) {
                     (_, ReadBacks::Failing) => Err(forced()),
-                    (Some(picture), ReadBacks::Served) => picture.read(request.rects()),
-                    (None, ReadBacks::Served) => Err(ReadBackError::NoPicture),
+                    (Some(picture), ReadBacks::Served | ReadBacks::Avc444Lost) => {
+                        picture.read(request.rects())
+                    }
+                    (None, ReadBacks::Served | ReadBacks::Avc444Lost) => {
+                        Err(ReadBackError::NoPicture)
+                    }
                 };
                 request.answer(answer);
             }

@@ -1607,8 +1607,10 @@ fn an_avc444_stream_on_the_native_layer_is_shown_from_the_gpu_as_upstream_shows_
     assert_eq!(gpu.h264.frames(PicturePath::GpuConversion), 2);
 
     // An update the GPU declines: the 4:4:4 picture comes back (one more
-    // read-back), the frame counts under the CPU; the next goes back.
-    let many: Vec<ExclusiveRectangle> = (0..65)
+    // read-back), the frame counts under the CPU with its reason (task 4.2
+    // fix round), and the details name it; the next goes back.
+    let count = u16::try_from(crate::rdp::egfx::MAX_PICTURE_RECTS + 1).expect("small");
+    let many: Vec<ExclusiveRectangle> = (0..count)
         .map(|i| {
             let (x, y) = ((i % 8) * 8, (i / 8 % 8) * 8);
             rect(x, y, 5, 3)
@@ -1626,6 +1628,15 @@ fn an_avc444_stream_on_the_native_layer_is_shown_from_the_gpu_as_upstream_shows_
     );
     assert_eq!(gpu.h264.read_backs(), 2, "the 4:4:4 picture read back");
     assert_eq!(gpu.h264.frames(PicturePath::CpuConversion), 1);
+    assert_eq!(
+        gpu.h264.cpu_reasons(),
+        [("too many region rectangles", 1)],
+        "the frame counts with its reason"
+    );
+    assert_eq!(
+        gpu.observation.picture_path_reason.as_deref(),
+        Some("chosen with ONE_ONE_H264_PICTURE; some on the CPU: too many region rectangles")
+    );
     let (_, gpu) = pair.frame(
         5,
         vec![avc444_wire(
@@ -1874,6 +1885,7 @@ impl ironrdp_egfx::decode::H264Decoder for PlanesAsH264 {
 fn a_hardware_decoders_avc444_session_shows_upstreams_picture(
     stream: &crate::rdp::h264::media_foundation::avc444_streams::Stream,
     name: &str,
+    host: HostLayout,
 ) {
     use crate::rdp::codec_policy::CodecPolicy;
     use crate::rdp::h264::connection::{H264Details, NotOffered, ReadyDecoder};
@@ -1922,7 +1934,9 @@ fn a_hardware_decoders_avc444_session_shows_upstreams_picture(
         PictureConditions::canvas(),
     );
     let (width, height) = stream.surface;
-    let store = SharedFrame::new(u32::from(width), u32::from(height));
+    let name = &format!("{name}, {host:?}");
+    let (store_width, store_height) = host.store.unwrap_or(stream.surface);
+    let store = SharedFrame::new(u32::from(store_width), u32::from(store_height));
     let (device, queue) = gpu_on(adapter.luid);
     let render = GpuServer::on_device(&store, GpuImports::AsThePlatform, device, queue);
     let mut connection = Connection::on_store(graphics, &store);
@@ -2005,21 +2019,40 @@ fn a_hardware_decoders_avc444_session_shows_upstreams_picture(
             }),
         ))],
     );
+    let mapping = if host.scaled_map {
+        GfxPdu::MapSurfaceToScaledOutput(ironrdp_egfx::pdu::MapSurfaceToScaledOutputPdu {
+            surface_id: host.surface_id,
+            output_origin_x: 0,
+            output_origin_y: 0,
+            target_width: u32::from(width),
+            target_height: u32::from(height),
+        })
+    } else {
+        map_to_output(host.surface_id)
+    };
     send(
         &mut connection,
         &mut reference,
         &[
             reset(width, height),
-            create_surface(1, width, height),
-            map_to_output(1),
+            create_surface(host.surface_id, width, height),
+            mapping,
         ],
     );
 
     let whole = [output_rect(0, 0, u32::from(width), u32::from(height))];
     for (index, update) in stream.updates.iter().enumerate() {
         let frame_id = u32::try_from(index).expect("a few frames") + 1;
+        // The same access units; the region rectangles cut into tiles as
+        // the host's layout says, which paint the same pixels.
+        let mut update = update.clone();
+        if let Some(side) = host.tile {
+            for view in update.main.iter_mut().chain(update.auxiliary.iter_mut()) {
+                view.rects = view.rects.iter().flat_map(|r| tiles_of(r, side)).collect();
+            }
+        }
         let wire = GfxPdu::WireToSurface1(WireToSurface1Pdu {
-            surface_id: 1,
+            surface_id: host.surface_id,
             codec_id: stream.codec,
             pixel_format: PixelFormat::XRgb,
             destination_rectangle: rect(0, 0, width, height),
@@ -2078,22 +2111,83 @@ fn a_hardware_decoders_avc444_session_shows_upstreams_picture(
     drop(render);
 }
 
+/// How the host lays its surface out for
+/// [`a_hardware_decoders_avc444_session_shows_upstreams_picture`].
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+struct HostLayout {
+    surface_id: u16,
+    /// `MapSurfaceToScaledOutput` at the surface's own size, else
+    /// `MapSurfaceToOutput`.
+    scaled_map: bool,
+    /// Each view's region rectangles cut into tiles of this side.
+    tile: Option<u16>,
+    /// The store's size before the first picture (a window's), else the
+    /// surface's.
+    store: Option<(u16, u16)>,
+}
+
+/// The layout the fixtures were recorded with.
+#[cfg(windows)]
+const AS_RECORDED: HostLayout = HostLayout {
+    surface_id: 1,
+    scaled_map: false,
+    tile: None,
+    store: None,
+};
+
+/// A layout as a Windows host's is guessed to be (task 4.2 fix round,
+/// `tap::gpu_declines_streams`): surface 0, mapped scaled to its own size,
+/// a rectangle per 16x16 tile, and a store of the window's size until the
+/// first picture.
+#[cfg(windows)]
+const WINDOWS_LIKE: HostLayout = HostLayout {
+    surface_id: 0,
+    scaled_map: true,
+    tile: Some(16),
+    store: Some((64, 48)),
+};
+
+/// `rect` cut into `side` x `side` tiles, the edge ones clipped to it.
+#[cfg(windows)]
+fn tiles_of(rect: &ExclusiveRectangle, side: u16) -> Vec<ExclusiveRectangle> {
+    (rect.top..rect.bottom)
+        .step_by(usize::from(side))
+        .flat_map(|top| {
+            (rect.left..rect.right)
+                .step_by(usize::from(side))
+                .map(move |left| ExclusiveRectangle {
+                    left,
+                    top,
+                    right: left.saturating_add(side).min(rect.right),
+                    bottom: top.saturating_add(side).min(rect.bottom),
+                })
+        })
+        .collect()
+}
+
 // The two fixtures: AVC444 at 70x50 (views of the padded size) and AVC444v2
-// at 74x42 (views cropped to the surface).
+// at 74x42 (views cropped to the surface); each as recorded and laid out as
+// a Windows host's is guessed to be (task 4.2 fix round), whose first
+// picture comes before the store has the output's size.
 #[cfg(windows)]
 #[test]
 fn a_hardware_decoders_avc444_pictures_go_without_a_copy_and_the_details_say_so() {
     use crate::rdp::h264::media_foundation::avc444_streams::{
         AVC444_70X50, AVC444V2_74X42, Stream,
     };
-    a_hardware_decoders_avc444_session_shows_upstreams_picture(
-        &Stream::parse(AVC444_70X50),
-        "avc444-70x50",
-    );
-    a_hardware_decoders_avc444_session_shows_upstreams_picture(
-        &Stream::parse(AVC444V2_74X42),
-        "avc444v2-74x42",
-    );
+    for host in [AS_RECORDED, WINDOWS_LIKE] {
+        a_hardware_decoders_avc444_session_shows_upstreams_picture(
+            &Stream::parse(AVC444_70X50),
+            "avc444-70x50",
+            host,
+        );
+        a_hardware_decoders_avc444_session_shows_upstreams_picture(
+            &Stream::parse(AVC444V2_74X42),
+            "avc444v2-74x42",
+            host,
+        );
+    }
 }
 
 // The larger streams in `ONE_ONE_AVC444_STREAMS`: the user's session size
@@ -2111,10 +2205,19 @@ fn a_hardware_decoders_avc444_pictures_of_the_larger_streams_show_upstreams_pict
             continue;
         }
         let stream = Stream::parse(&std::fs::read(&path).expect("readable"));
-        a_hardware_decoders_avc444_session_shows_upstreams_picture(
-            &stream,
-            &path.display().to_string(),
-        );
+        for host in [
+            AS_RECORDED,
+            HostLayout {
+                tile: Some(64),
+                ..WINDOWS_LIKE
+            },
+        ] {
+            a_hardware_decoders_avc444_session_shows_upstreams_picture(
+                &stream,
+                &path.display().to_string(),
+                host,
+            );
+        }
         tested += 1;
     }
     assert!(tested > 0, "streams found");

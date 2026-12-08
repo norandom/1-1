@@ -3,8 +3,8 @@
 //! against the real session pictures and read-backs where a GPU can build
 //! them, as it runs against the CPU model everywhere.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -46,7 +46,14 @@ pub(crate) struct GpuServer {
     stores: Arc<DisplayPathState>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// After each pass: how many passes were done, and the surfaces whose
+    /// 4:4:4 picture the session's picture holds (task 4.2 fix round).
+    avc444: Arc<Passes>,
 }
+
+/// The passes of the render stand-in so far, and what the last left
+/// ([`GpuServer::avc444_surfaces`]), with a condition to wait for the next.
+type Passes = (Mutex<(u64, Vec<u16>)>, Condvar);
 
 impl GpuServer {
     /// Serves `store` on this machine's GPU, importing decoder surfaces as
@@ -67,10 +74,12 @@ impl GpuServer {
         queue: wgpu::Queue,
     ) -> Self {
         let stores = DisplayPathState::new(Path::Native, Reason::Available);
-        stores.register("session", store);
+        stores.register(SESSION, store);
         let stop = Arc::new(AtomicBool::new(false));
+        let avc444 = Arc::new((Mutex::new((0, Vec::new())), Condvar::new()));
         let thread = {
             let (stores, stop) = (Arc::clone(&stores), Arc::clone(&stop));
+            let avc444 = Arc::clone(&avc444);
             thread::spawn(move || {
                 let mut frames = Frames::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
                 frames.importer = imports.importer();
@@ -81,6 +90,23 @@ impl GpuServer {
                         eprintln!("the render stand-in ends: {failure:?}");
                         break;
                     }
+                    {
+                        let (passes, cvar) = &*avc444;
+                        let mut passes = passes.lock().unwrap_or_else(PoisonError::into_inner);
+                        passes.0 += 1;
+                        passes.1 = frames
+                            .sessions
+                            .get(SESSION)
+                            .map_or_else(Vec::new, |session| {
+                                session
+                                    .picture
+                                    .avc444_surfaces()
+                                    .into_iter()
+                                    .map(|surface| surface.0)
+                                    .collect()
+                            });
+                        cvar.notify_all();
+                    }
                     seen = wake.wait(seen, Duration::from_millis(50));
                 }
                 stores.renderer_ended();
@@ -90,9 +116,32 @@ impl GpuServer {
             stores,
             stop,
             thread: Some(thread),
+            avc444,
         }
     }
+
+    /// The surfaces whose 4:4:4 picture the session's picture holds after
+    /// a pass that started after this call (task 4.2 fix round).
+    pub(crate) fn avc444_surfaces(&self) -> Vec<u16> {
+        let (passes, cvar) = &*self.avc444;
+        let mut state = passes.lock().unwrap_or_else(PoisonError::into_inner);
+        let asked = state.0;
+        self.stores.wake().notify();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while state.0 < asked + 2 {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "the render stand-in made no pass");
+            state = cvar
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        state.1.clone()
+    }
 }
+
+/// The name the stand-in registers its store under.
+const SESSION: &str = "session";
 
 impl Drop for GpuServer {
     fn drop(&mut self) {

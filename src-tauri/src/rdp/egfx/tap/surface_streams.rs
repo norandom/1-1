@@ -251,8 +251,9 @@ fn with_a_working_import_every_surface_goes_without_a_copy() {
         assert_eq!(three.policy().h264_counts().read_backs(), 1);
         // More region rectangles than the GPU takes: the CPU mode, from the
         // surface's download.
-        let many: Vec<_> = (0..65u16)
-            .map(|n| region(n % 64, n / 8, n % 64 + 1, n / 8 + 1))
+        let count = u16::try_from(super::gpu::MAX_PICTURE_RECTS + 1).expect("small");
+        let many: Vec<_> = (0..count)
+            .map(|n| region(n % 64, n / 8 % 64, n % 64 + 1, n / 8 % 64 + 1))
             .collect();
         let step = send_frame(&mut three, &mut server, 4, vec![avc420(&many, &unit(4))]);
         assert!(on_cpu(&step.gpu) > 0, "taken on the CPU");

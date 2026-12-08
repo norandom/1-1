@@ -128,7 +128,11 @@ pub(super) fn paste(slot: u16, surface_id: u16, to: &[(u16, u16)]) -> GfxPdu {
 }
 
 /// An uncompressed update of `surface_id` filling `destination` with `value`.
-fn uncompressed_to(surface_id: u16, destination: ExclusiveRectangle, value: [u8; 3]) -> GfxPdu {
+pub(super) fn uncompressed_to(
+    surface_id: u16,
+    destination: ExclusiveRectangle,
+    value: [u8; 3],
+) -> GfxPdu {
     let GfxPdu::WireToSurface1(update) = uncompressed(destination, value) else {
         unreachable!("an uncompressed update");
     };
@@ -985,6 +989,25 @@ fn pixels_as_regions(first: u32, count: u32, width: u16) -> Vec<ironrdp_egfx::pd
         .collect()
 }
 
+/// Region rectangles of `count` pixels from the `first` on, every second
+/// pixel of every second row of a `width`-wide area: no two share an edge,
+/// so they are held as that many rectangles (a held region merges those
+/// that do, task 4.2 fix round).
+fn spaced_pixels_as_regions(
+    first: u32,
+    count: u32,
+    width: u16,
+) -> Vec<ironrdp_egfx::pdu::Avc420Region> {
+    let per_row = u32::from(width / 2);
+    (first..first + count)
+        .map(|n| {
+            let x = u16::try_from(2 * (n % per_row)).expect("a test surface");
+            let y = u16::try_from(2 * (n / per_row)).expect("a test surface");
+            region(x, y, x + 1, y + 1)
+        })
+        .collect()
+}
+
 /// A solid fill of surface 1 with one rectangle per pixel of `count`
 /// distinct pixels on a `width`-wide area.
 fn fill_pixels(count: u32, width: u16) -> GfxPdu {
@@ -1116,7 +1139,7 @@ fn held_regions_are_paid_back_at_their_caps() {
                 avc420_to(
                     surface,
                     rect(0, 0, side, side),
-                    &pixels_as_regions(n * per_update, per_update, side),
+                    &spaced_pixels_as_regions(n * per_update, per_update, side),
                     &unit(u8::try_from(n).expect("small")),
                 )
             })
@@ -1131,7 +1154,7 @@ fn held_regions_are_paid_back_at_their_caps() {
         vec![avc420_to(
             1,
             rect(0, 0, side, side),
-            &pixels_as_regions(updates_to_fill * per_update, 1, side),
+            &spaced_pixels_as_regions(updates_to_fill * per_update, 1, side),
             &unit(99),
         )],
     );
@@ -1214,7 +1237,7 @@ fn orphans_beyond_the_cap_are_given_up_and_reported() {
                 avc420_to(
                     surface,
                     rect(0, 0, side, side),
-                    &pixels_as_regions(n * per_update, per_update, side),
+                    &spaced_pixels_as_regions(n * per_update, per_update, side),
                     &unit(u8::try_from(n).expect("small")),
                 )
             })
@@ -1320,12 +1343,19 @@ fn another_surface_mapped_over_held_pixels_shows_over_them() {
             read_backs + 1,
             "surface 1 paid back"
         );
+        // Task 4.2 fix round: only an update that paints under surface 2
+        // takes the CPU mode; one beside it goes to the GPU.
+        let step = three.send(&server.uncompressed(&framed(
+            3,
+            vec![avc420(&[region(16, 16, 24, 24)], &unit(2))],
+        )));
+        assert_eq!(on_cpu(&step.gpu), 1, "under surface 2: the CPU mode");
         let step = three
-            .send(&server.uncompressed(&framed(3, vec![avc420(&[region(0, 0, 8, 8)], &unit(2))])));
-        assert_eq!(on_cpu(&step.gpu), 1, "overlapped: the CPU mode");
-        three.send(&server.uncompressed(&framed(4, vec![map(2, 80, 16)])));
+            .send(&server.uncompressed(&framed(4, vec![avc420(&[region(0, 0, 8, 8)], &unit(3))])));
+        assert_eq!(on_cpu(&step.gpu), 0, "beside it: the GPU");
+        three.send(&server.uncompressed(&framed(5, vec![map(2, 80, 16)])));
         three.leave_gpu();
-        three.assert_surfaces_equal(&server.uncompressed(&refresh(5)));
+        three.assert_surfaces_equal(&server.uncompressed(&refresh(6)));
     });
 }
 
@@ -1639,7 +1669,7 @@ fn reports_of_a_looping_host_stay_capped() {
             vec![avc420_to(
                 1,
                 rect(0, 0, side, side),
-                &pixels_as_regions(0, u32::from(side * side), side),
+                &spaced_pixels_as_regions(0, u32::from(side * side / 4), side),
                 &unit(u8::try_from(n % 256).expect("small")),
             )],
         ));

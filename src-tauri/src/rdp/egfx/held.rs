@@ -41,7 +41,7 @@ use ironrdp_pdu::geometry::ExclusiveRectangle;
 
 pub use crate::renderer::picture::SurfaceId;
 use crate::renderer::picture::{OutputPoint, OutputRect, SurfaceRect};
-use crate::renderer::region::Region;
+use crate::renderer::region::{Region, merge_touching};
 
 /// The most read-backs a connection makes and stays on the GPU; one more
 /// makes every surface ineligible ([`Ineligible::TooManyReadBacks`]).
@@ -408,7 +408,9 @@ impl HeldRegions {
     }
 
     /// Adds the rectangles of an H.264 update sent to the GPU, clipped to the
-    /// surface. An unknown surface holds nothing.
+    /// surface, as they are, for tests; the tap holds them merged
+    /// ([`Self::hold_merged`]). An unknown surface holds nothing.
+    #[cfg(test)]
     pub fn hold(&mut self, surface: SurfaceId, rects: &[SurfaceRect]) {
         let Some(state) = self.surfaces.get_mut(&surface) else {
             return;
@@ -424,6 +426,107 @@ impl HeldRegions {
                 state.held.add(clipped);
             }
         }
+    }
+
+    /// Holds the rectangles of an H.264 update sent to the GPU, merged:
+    /// what [`Self::with_held`] gives. An unknown surface holds nothing.
+    pub fn hold_merged(&mut self, surface: SurfaceId, rects: &[SurfaceRect]) {
+        if let Some(held) = self.with_held(surface, rects)
+            && let Some(state) = self.surfaces.get_mut(&surface)
+        {
+            state.held = held;
+        }
+    }
+
+    /// `surface`'s held region with `rects` of a picture held too, clipped
+    /// to the surface, and merged (task 4.2 fix round): the rectangles are
+    /// merged where they share a whole edge before they are added, and the
+    /// region after. The same pixels in fewer rectangles, so a picture
+    /// whose many region rectangles tile an area (a host's full-screen
+    /// update) stays within the caps, and costs about its merged count
+    /// times the region rather than its own. `None` for an unknown surface.
+    pub fn with_held(&self, surface: SurfaceId, rects: &[SurfaceRect]) -> Option<Region> {
+        let state = self.surfaces.get(&surface)?;
+        let mut clipped: Vec<SurfaceRect> = rects
+            .iter()
+            .filter_map(|rect| {
+                SurfaceRect::new(
+                    rect.left(),
+                    rect.top(),
+                    rect.right().min(state.size.width),
+                    rect.bottom().min(state.size.height),
+                )
+            })
+            .filter(|rect| !rect.is_empty())
+            .collect();
+        merge_touching(&mut clipped);
+        let mut held = state.held.clone();
+        for rect in clipped {
+            held.add(rect);
+        }
+        held.merge();
+        Some(held)
+    }
+
+    /// Where `surface` is and how it is shown, for the log: its size and
+    /// mapping (task 4.2 fix round).
+    pub fn describe(&self, surface: SurfaceId) -> String {
+        let Some(state) = self.surfaces.get(&surface) else {
+            return "unknown".to_owned();
+        };
+        let Size { width, height } = state.size;
+        let mapping = match state.mapping {
+            Mapping::Unmapped => "not mapped".to_owned(),
+            Mapping::Output(origin) => {
+                format!("mapped to the output at ({}, {})", origin.x, origin.y)
+            }
+            Mapping::ScaledOutput(area) => format!(
+                "mapped scaled to {}x{} at ({}, {})",
+                area.width(),
+                area.height(),
+                area.left(),
+                area.top()
+            ),
+            Mapping::Window => "mapped to a window".to_owned(),
+        };
+        format!("{width}x{height}, {mapping}")
+    }
+
+    /// The other surfaces shown on the output and their areas there, in id
+    /// order.
+    pub fn others_on_output(&self, surface: SurfaceId) -> Vec<(SurfaceId, OutputRect)> {
+        let mut others: Vec<(SurfaceId, OutputRect)> = self
+            .surfaces
+            .keys()
+            .filter(|&&other| other != surface)
+            .filter_map(|&other| Some((other, self.output_area(other)?)))
+            .collect();
+        others.sort_unstable_by_key(|(other, _)| *other);
+        others
+    }
+
+    /// Whether another surface on the output is shown on any of `rects` of
+    /// `surface` at `origin`. Upstream's compositor writes each surface's
+    /// dirty rectangles into the output in the order they were drawn, so
+    /// where two surfaces' areas meet the output's pixels follow an order a
+    /// held region in output coordinates cannot; elsewhere they come from
+    /// the one surface shown there. So only an update that paints where
+    /// another surface is shown takes the CPU mode (task 4.2 fix round;
+    /// before, any update of a surface whose area met another's). Held
+    /// pixels never lie in another surface's area: a mapping that shows a
+    /// surface over them pays them back first ([`Self::covered_by_mapping`]).
+    pub fn shown_over(
+        &self,
+        surface: SurfaceId,
+        origin: OutputPoint,
+        rects: &[SurfaceRect],
+    ) -> bool {
+        let others = self.others_on_output(surface);
+        !others.is_empty()
+            && rects
+                .iter()
+                .filter_map(|&rect| placed_rect(origin, rect))
+                .any(|placed| others.iter().any(|&(_, area)| meets(placed, area)))
     }
 
     /// The held region of `surface` in surface coordinates; `None` for an
@@ -485,10 +588,10 @@ impl HeldRegions {
     }
 
     /// Whether another surface on the output is shown on pixels of
-    /// `surface`'s area. The pixels of overlapping surfaces mix in the
-    /// output in the order upstream's compositor writes them, which a held
-    /// region in output coordinates cannot follow, so such a surface takes
-    /// the CPU mode (spec rdp-h264-zero-copy, task 3.7).
+    /// `surface`'s area, for tests: until the task 4.2 fix round such a
+    /// surface's updates all took the CPU mode; now only those that paint
+    /// where another surface is shown do ([`Self::shown_over`]).
+    #[cfg(test)]
     pub fn shares_output(&self, surface: SurfaceId) -> bool {
         let Some(area) = self.output_area(surface) else {
             return false;
@@ -643,6 +746,21 @@ impl HeldRegions {
                     y: map.output_origin_y,
                 }),
             ),
+            // Scaled to its own size, a surface is shown exactly as mapped
+            // unscaled: upstream's `MapSurfaceToOutput` is its scaled mapping
+            // with the surface's size as the target, and its compositor
+            // copies such a mapping's pixels unscaled (ironrdp-egfx 0.5.0
+            // `Compositor::map_surface` and `materialize`; task 4.2 fix
+            // round). A host that confirmed the 10.7 capabilities may map
+            // with this command, since 1-1 does not set their
+            // SCALEDMAP_DISABLE flag (MS-RDPEGFX 2.2.3.10).
+            GfxPdu::MapSurfaceToScaledOutput(map) if self.at_its_size(map) => self.map(
+                map.surface_id,
+                Mapping::Output(OutputPoint {
+                    x: map.output_origin_x,
+                    y: map.output_origin_y,
+                }),
+            ),
             GfxPdu::MapSurfaceToScaledOutput(map) => match scaled_area(map) {
                 Some(area) => self.map(map.surface_id, Mapping::ScaledOutput(area)),
                 None => self.map(map.surface_id, Mapping::Unmapped),
@@ -664,6 +782,13 @@ impl HeldRegions {
             }
             _ => {}
         }
+    }
+
+    /// Whether scaled mapping `map` shows a known surface at its own size.
+    fn at_its_size(&self, map: &MapSurfaceToScaledOutputPdu) -> bool {
+        self.size(map.surface_id).is_some_and(|size| {
+            map.target_width == u32::from(size.width) && map.target_height == u32::from(size.height)
+        })
     }
 
     fn map(&mut self, surface_id: u16, mapping: Mapping) {

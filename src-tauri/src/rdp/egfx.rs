@@ -68,6 +68,8 @@ mod tap;
 
 #[cfg(test)]
 pub(crate) use tap::Avc444Views;
+#[cfg(test)]
+pub(crate) use tap::MAX_PICTURE_RECTS;
 use tap::{GfxTap, PictureSink, UpdateCodec};
 pub use tap::{StorePictures, Unpaid};
 

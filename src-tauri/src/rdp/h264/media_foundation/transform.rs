@@ -372,6 +372,17 @@ impl Transform {
             unsafe { self.transform.SetOutputType(0, &candidate, 0) }
                 .map_err(|error| Failure::of("IMFTransform::SetOutputType", &error))?;
             self.area = picture_area(&candidate);
+            // Rare (the stream's first picture and each change of size):
+            // the coded size and the picture's area, for the log (task 4.2
+            // fix round).
+            // SAFETY: reads a UINT64 of the type.
+            let coded = unsafe { candidate.GetUINT64(&MF_MT_FRAME_SIZE) }
+                .ok()
+                .map(|packed| ((packed >> 32) as u32, packed as u32));
+            log::info!(
+                "Hardware H.264 decoder output: NV12, coded {coded:?}, picture {:?}",
+                self.area
+            );
             // SAFETY: fills a struct the call returns.
             let info = unsafe { self.transform.GetOutputStreamInfo(0) }
                 .map_err(|error| Failure::of("IMFTransform::GetOutputStreamInfo", &error))?;

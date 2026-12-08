@@ -38,12 +38,12 @@ use crate::renderer::picture::PicturePath;
 use crate::renderer::shared_frame::MAX_QUEUED_PICTURES;
 
 /// Both AVC444 codecs: the auxiliary view's layout differs.
-const CODECS: [Codec1Type; 2] = [Codec1Type::Avc444, Codec1Type::Avc444v2];
+pub(super) const CODECS: [Codec1Type; 2] = [Codec1Type::Avc444, Codec1Type::Avc444v2];
 
 /// The channel open on the three sides of a host set to AVC444, AVC444
 /// confirmed, surface 1 (`W` x `H`) mapped at the origin of a `W` x `H`
 /// output; `None` for a render side this machine cannot run.
-fn opened(three: Option<ThreeWay>) -> Option<(ThreeWay, ServerStream)> {
+pub(super) fn opened(three: Option<ThreeWay>) -> Option<(ThreeWay, ServerStream)> {
     let mut three = three?;
     let mut server = ServerStream::new();
     three.start();
@@ -57,7 +57,7 @@ fn opened(three: Option<ThreeWay>) -> Option<(ThreeWay, ServerStream)> {
 }
 
 /// [`opened`] with the fake's planes.
-fn opened_planes(fake: Fake, render: Render) -> Option<(ThreeWay, ServerStream)> {
+pub(super) fn opened_planes(fake: Fake, render: Render) -> Option<(ThreeWay, ServerStream)> {
     opened(ThreeWay::avc444(fake, render))
 }
 
@@ -76,7 +76,7 @@ fn opened_wide(render: Render) -> Option<(ThreeWay, ServerStream)> {
 
 /// The AVC444 updates the GPU tap converted on the CPU in a step: the
 /// rectangles its upstream client reported as AVC444 or AVC444v2.
-fn on_cpu(outcome: &Outcome) -> usize {
+pub(super) fn on_cpu(outcome: &Outcome) -> usize {
     outcome
         .calls
         .iter()
@@ -95,13 +95,13 @@ fn on_cpu(outcome: &Outcome) -> usize {
 /// Every AVC444 update of the step went to the GPU, and upstream alone
 /// painted some.
 #[track_caller]
-fn on_gpu(step: &ThreeStep, what: &str) {
+pub(super) fn on_gpu(step: &ThreeStep, what: &str) {
     assert_eq!(on_cpu(&step.gpu), 0, "{what}: on the GPU");
     assert!(on_cpu(&step.direct) > 0, "{what}: upstream alone painted");
 }
 
 /// An update of `codec` to surface 1 with both views.
-fn both_views(
+pub(super) fn both_views(
     codec: Codec1Type,
     main: &[ExclusiveRectangle],
     main_unit: u8,
@@ -115,24 +115,26 @@ fn both_views(
 }
 
 /// An update of `codec` to surface 1 with the main view alone.
-fn luma_only(codec: Codec1Type, rects: &[ExclusiveRectangle], n: u8) -> GfxPdu {
+pub(super) fn luma_only(codec: Codec1Type, rects: &[ExclusiveRectangle], n: u8) -> GfxPdu {
     avc444(codec, luma(rects, &unit(n)))
 }
 
 /// An update of `codec` to surface 1 with the auxiliary view alone.
-fn chroma_only(codec: Codec1Type, rects: &[ExclusiveRectangle], n: u8) -> GfxPdu {
+pub(super) fn chroma_only(codec: Codec1Type, rects: &[ExclusiveRectangle], n: u8) -> GfxPdu {
     avc444(codec, chroma(rects, &unit(n)))
 }
 
 /// The whole of surface 1.
-fn whole() -> [ExclusiveRectangle; 1] {
+pub(super) fn whole() -> [ExclusiveRectangle; 1] {
     [rect(0, 0, W, H)]
 }
 
 /// An update whose views have more rectangles than the GPU takes
-/// (`gpu::MAX_UPDATE_RECTS`): it takes the CPU mode.
-fn too_many_rects(codec: Codec1Type, n: u8) -> GfxPdu {
-    let rects: Vec<ExclusiveRectangle> = (0..65)
+/// (`gpu::MAX_PICTURE_RECTS`), the same 64 again and again: it takes the
+/// CPU mode.
+pub(super) fn too_many_rects(codec: Codec1Type, n: u8) -> GfxPdu {
+    let count = u16::try_from(super::gpu::MAX_PICTURE_RECTS + 1).expect("small");
+    let rects: Vec<ExclusiveRectangle> = (0..count)
         .map(|i| {
             let (x, y) = ((i % 8) * 8, (i / 8 % 8) * 8);
             rect(x, y, x + 5, y + 3)
@@ -608,7 +610,18 @@ fn a_refused_push_keeps_the_gpus_four_four_four_pictures_whole() {
         pdus.push(chroma_only(codec, &[rect(16, 16, 48, 48)], 4));
         three.send_after_loss(&server.uncompressed(&pdus));
         assert_eq!(three.refusals, 1, "{makes_the_picture}");
-        three.send_after_loss(&server.uncompressed(&[end_frame(3)]));
+        // After leaving, an update of the same frame on the CPU over what
+        // the refused updates paint.
+        three.send_after_loss(&server.uncompressed(&[chroma_only(
+            codec,
+            &[rect(0, 0, 24, 24)],
+            5,
+        )]));
+        // The frame's end brings what was paid back and written to the
+        // store, and the refused updates, which reach it after all, show
+        // nothing older over it: the session shows upstream alone's image
+        // (task 4.2 fix round; this step compares what is shown).
+        three.send(&server.uncompressed(&[end_frame(3)]));
         assert!(three.unpaid().is_empty(), "every pixel was paid back");
         three.assert_surfaces_equal(&server.uncompressed(&refresh(4)));
     }
@@ -785,9 +798,10 @@ fn past_the_budget_the_connection_leaves_the_gpu_with_the_reason() {
     let Some((mut three, mut server)) = opened_wide(Render::Model) else {
         return;
     };
-    // Surface 1, 64 x 64: 16 KiB of texels; surface 2, 24 x 18 padded to
-    // 32 x 32: 4 KiB more than the budget allows.
-    three.set_avc444_budget(16 * 1024 + 2 * 1024);
+    // Surface 1, 64 x 64: 16 KiB of texels, charged as a texture's least,
+    // 64 KiB (task 4.2 fix round); surface 2, 24 x 18 padded to 32 x 32:
+    // 4 KiB of texels, charged 64 KiB too, more than the budget allows.
+    three.set_avc444_budget(super::gpu::MIN_AVC444_CHARGE + 2 * 1024);
     let codec = Codec1Type::Avc444;
     on_gpu(
         &three.send(&server.uncompressed(&framed(

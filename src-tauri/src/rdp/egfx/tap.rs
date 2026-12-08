@@ -52,7 +52,7 @@ use ironrdp_session::SessionResult;
 use ironrdp_session::image::DecodedImage;
 
 use crate::rdp::h264::picture::{GpuExit, PictureDecoder, PictureOutput};
-use crate::renderer::picture::{Picture, SurfaceId};
+use crate::renderer::picture::{Picture, SurfaceId, SurfaceRect};
 use crate::renderer::shared_frame::QueueFull;
 
 mod avc444;
@@ -67,6 +67,8 @@ pub use gpu::{PictureSink, StorePictures, Unpaid};
 /// does.
 #[cfg(test)]
 pub(crate) use avc444::Views as Avc444Views;
+#[cfg(test)]
+pub(crate) use gpu::MAX_PICTURE_RECTS;
 
 /// Capacity of the decompressed-message buffer kept between messages; the
 /// upstream client keeps the same.
@@ -506,6 +508,10 @@ pub struct GfxTap {
     /// The graphics channel's id once it started: the GPU mode writes
     /// pay-backs to it when it leaves the GPU between messages.
     channel_id: Option<u32>,
+    /// The layout commands logged so far, up to [`MAX_LOGGED_LAYOUT`].
+    logged_layout: u32,
+    /// The H.264 codecs whose first update was logged.
+    logged_first: Vec<Codec1Type>,
 }
 
 /// The PDUs of a message not forwarded yet.
@@ -568,6 +574,8 @@ impl GfxTap {
             pay_backs: PayBacks::Written,
             gpu: sink.map(|sink| gpu::GpuMode::new(sink, pictures)),
             channel_id: None,
+            logged_layout: 0,
+            logged_first: Vec::new(),
         }
     }
 
@@ -605,6 +613,14 @@ impl GfxTap {
         }
     }
 
+    /// The GPU mode's cap of 4:4:4 pictures, for tests.
+    #[cfg(test)]
+    pub(super) fn set_avc444_cap(&mut self, pictures: usize) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_avc444_cap(pictures);
+        }
+    }
+
     /// Whether the GPU holds AVC444 surface `surface_id`'s 4:4:4 picture
     /// (task 4.2), for tests; and whether the CPU mode holds one.
     #[cfg(test)]
@@ -614,6 +630,16 @@ impl GfxTap {
             .as_ref()
             .is_some_and(|gpu| gpu.holds_avc444(SurfaceId(surface_id)));
         (on_gpu, self.avc444.holds(surface_id))
+    }
+
+    /// The part of AVC444 surface `surface_id` where its 4:4:4 picture
+    /// still builds on a seed (its take-back failed, task 4.2 fix round),
+    /// for tests; `None` when nothing does.
+    #[cfg(test)]
+    pub(super) fn seeded_avc444(&self, surface_id: u16) -> Option<Vec<SurfaceRect>> {
+        let gpu = self.gpu.as_ref()?;
+        gpu.seeded_avc444(SurfaceId(surface_id))
+            .map(|region| region.rects().to_vec())
     }
 
     /// The upstream client, for `composite_graphics_pipeline`.
@@ -789,6 +815,7 @@ impl GfxTap {
                     }
                 }
                 WalkedPdu::Other(pdu) => {
+                    self.log_layout(&pdu);
                     self.forward_other(channel_id, &mut run, walked.span, pdu, &mut replies)?;
                 }
             }
@@ -798,6 +825,38 @@ impl GfxTap {
         // channel).
         self.forward_run(channel_id, &mut run, walk.end, &mut replies)?;
         Ok(replies)
+    }
+
+    /// Logs `pdu` at INFO if it is a layout command (a graphics reset, a
+    /// surface created, deleted or mapped, the capabilities confirmed): the
+    /// facts that decide where H.264 pictures can go, as the host sent them
+    /// (task 4.2 fix round). Rare; at most [`MAX_LOGGED_LAYOUT`] of them.
+    fn log_layout(&mut self, pdu: &GfxPdu) {
+        let Some(text) = layout_text(pdu) else {
+            return;
+        };
+        self.logged_layout = self.logged_layout.saturating_add(1);
+        match self.logged_layout.cmp(&MAX_LOGGED_LAYOUT) {
+            std::cmp::Ordering::Less | std::cmp::Ordering::Equal => {
+                log::info!("Graphics: {text}");
+            }
+            std::cmp::Ordering::Greater if self.logged_layout == MAX_LOGGED_LAYOUT + 1 => {
+                log::info!(
+                    "Graphics: more than {MAX_LOGGED_LAYOUT} layout commands; the rest are not \
+                     logged"
+                );
+            }
+            std::cmp::Ordering::Greater => {}
+        }
+    }
+
+    /// Logs the first update of `codec` on the connection at INFO with
+    /// what it brought, `facts` (task 4.2 fix round).
+    fn log_first(&mut self, codec: Codec1Type, facts: impl FnOnce() -> String) {
+        if !self.logged_first.contains(&codec) {
+            self.logged_first.push(codec);
+            log::info!("Graphics: the first {codec:?} update: {}", facts());
+        }
     }
 
     /// `pdu`, at `span` of the message, joins `run`, unless the GPU mode
@@ -1005,14 +1064,16 @@ impl GfxTap {
                 return Ok(Handling::Dropped);
             }
         };
+        self.log_first(Codec1Type::Avc420, || {
+            avc420_facts(pdu, surface, &picture, &regions)
+        });
         let (picture, pay_first) = match &mut self.gpu {
             Some(gpu) => match gpu.offer(pdu.surface_id, surface, &pieces, picture) {
                 gpu::Offer::Taken => return Ok(Handling::OnGpu),
                 gpu::Offer::Declined(picture, why) => {
-                    log::trace!(
-                        "AVC420 update of surface {} converted on the CPU: {why:?}",
-                        pdu.surface_id
-                    );
+                    gpu.note_cpu(why, SurfaceId(pdu.surface_id), || {
+                        avc420_facts(pdu, surface, &picture, &regions)
+                    });
                     let painted: Vec<ExclusiveRectangle> = pieces
                         .iter()
                         .map(|piece| piece.destination.clone())
@@ -1075,16 +1136,29 @@ impl GfxTap {
                 return Ok(Handling::Dropped);
             }
         };
+        self.log_first(pdu.codec_id, || {
+            decoded.facts(pdu.codec_id, surface, &pdu.destination_rectangle)
+        });
         // The pictures upstream dropped before it would meet this update.
         self.follow_releases();
+        let surface_id = SurfaceId(pdu.surface_id);
         let declined = match &mut self.gpu {
             Some(gpu) => match gpu.offer_avc444(pdu, surface, layout, &decoded, &mut self.avc444) {
-                gpu::Avc444Offer::Taken => return Ok(Handling::OnGpu),
+                gpu::Avc444Offer::Taken => {
+                    if gpu.is_seeded(surface_id) {
+                        let painted: Vec<SurfaceRect> = decoded
+                            .painted(surface)
+                            .iter()
+                            .filter_map(|r| SurfaceRect::new(r.left, r.top, r.right, r.bottom))
+                            .collect();
+                        gpu.painted_avc444(surface_id, &decoded.main_rects(), &painted);
+                    }
+                    return Ok(Handling::OnGpu);
+                }
                 gpu::Avc444Offer::Declined(why) => {
-                    log::trace!(
-                        "AVC444 update of surface {} converted on the CPU: {why:?}",
-                        pdu.surface_id
-                    );
+                    gpu.note_cpu(why, surface_id, || {
+                        decoded.facts(pdu.codec_id, surface, &pdu.destination_rectangle)
+                    });
                     Some(why)
                 }
             },
@@ -1105,7 +1179,7 @@ impl GfxTap {
         let painted = views.painted(surface);
         let pay_first = match &mut self.gpu {
             Some(gpu) => {
-                gpu.take_back_avc444(SurfaceId(pdu.surface_id), &mut self.avc444);
+                gpu.take_back_avc444(surface_id, &mut self.avc444, declined);
                 gpu.before_cpu_write(pdu.surface_id, &painted, declined)
             }
             None => Vec::new(),
@@ -1142,6 +1216,16 @@ impl GfxTap {
         }
         self.upstream.flush(channel_id, pdu.codec_id, replies)?;
         if let Some(gpu) = &mut self.gpu {
+            // On a seeded picture (its take-back failed, now or before),
+            // what the views painted on the part no main view has painted
+            // since is reported (task 4.2 fix round).
+            if gpu.is_seeded(surface_id) {
+                let rects: Vec<SurfaceRect> = painted
+                    .iter()
+                    .filter_map(|r| SurfaceRect::new(r.left, r.top, r.right, r.bottom))
+                    .collect();
+                gpu.painted_avc444(surface_id, &views.main_rects(), &rects);
+            }
             gpu.written(pdu.surface_id, &painted);
         }
         self.pay_back_overgrown(channel_id, replies)?;
@@ -1227,6 +1311,131 @@ fn avc420_picture(
         .map_err(cpu::Dropped::Stream)?;
     let picture = decoder.decode(stream.data).map_err(cpu::Dropped::Decoder)?;
     Ok((picture, stream.rectangles))
+}
+
+/// The most graphics layout commands (resets, surfaces created, deleted and
+/// mapped) a connection logs at INFO; hosts send a handful, and one that
+/// loops creating surfaces cannot fill the log.
+const MAX_LOGGED_LAYOUT: u32 = 64;
+
+/// A decoded picture as the decoder handed it over, for the log: planes
+/// with their size and the stride and rows the decoder gave (its coded
+/// size), or a hardware decoder's surface with its visible size (its
+/// decoder logs the coded size).
+fn picture_facts(picture: &Picture) -> String {
+    match picture {
+        Picture::Planes(planes) => {
+            let rows = planes
+                .y
+                .len()
+                .checked_div(planes.y_stride as usize)
+                .unwrap_or_default();
+            format!(
+                "planes {}x{} (luma stride {}, {rows} rows) {:?}",
+                planes.width, planes.height, planes.y_stride, planes.matrix
+            )
+        }
+        Picture::Surface(surface) => {
+            let size = surface.visible_size();
+            format!(
+                "decoder surface {}x{} {:?}",
+                size.width,
+                size.height,
+                surface.matrix()
+            )
+        }
+    }
+}
+
+/// `rect` as the log writes it.
+fn rect_text(rect: &ExclusiveRectangle) -> String {
+    format!(
+        "({}, {})-({}, {})",
+        rect.left, rect.top, rect.right, rect.bottom
+    )
+}
+
+/// The bounds of `rects`, as the log writes them; "none" without any.
+fn bounds_text(rects: &[ExclusiveRectangle]) -> String {
+    let Some(first) = rects.first() else {
+        return "none".to_owned();
+    };
+    let bounds = rects
+        .iter()
+        .fold(first.clone(), |bounds, rect| ExclusiveRectangle {
+            left: bounds.left.min(rect.left),
+            top: bounds.top.min(rect.top),
+            right: bounds.right.max(rect.right),
+            bottom: bounds.bottom.max(rect.bottom),
+        });
+    rect_text(&bounds)
+}
+
+/// What an AVC420 update brought, for the log.
+fn avc420_facts(
+    pdu: &WireToSurface1Pdu,
+    surface: (u16, u16),
+    picture: &Picture,
+    regions: &[ExclusiveRectangle],
+) -> String {
+    format!(
+        "AVC420 to surface {} of {}x{}, destination {}, {} region rectangles within {}, picture {}",
+        pdu.surface_id,
+        surface.0,
+        surface.1,
+        rect_text(&pdu.destination_rectangle),
+        regions.len(),
+        bounds_text(regions),
+        picture_facts(picture)
+    )
+}
+
+/// A graphics layout command as the log writes it; `None` for any other
+/// command.
+fn layout_text(pdu: &GfxPdu) -> Option<String> {
+    Some(match pdu {
+        GfxPdu::CapabilitiesConfirm(confirm) => match confirm.0.parsed() {
+            Ok(Some(set)) => format!("capabilities confirmed: {set:?}"),
+            _ => format!("capabilities confirmed: {:?}", confirm.0),
+        },
+        GfxPdu::ResetGraphics(reset) => format!(
+            "graphics reset to {}x{} with {} monitors",
+            reset.width,
+            reset.height,
+            reset.monitors.len()
+        ),
+        GfxPdu::CreateSurface(create) => format!(
+            "surface {} created: {}x{} {:?}",
+            create.surface_id, create.width, create.height, create.pixel_format
+        ),
+        GfxPdu::DeleteSurface(delete) => format!("surface {} deleted", delete.surface_id),
+        GfxPdu::MapSurfaceToOutput(map) => format!(
+            "surface {} mapped to the output at ({}, {})",
+            map.surface_id, map.output_origin_x, map.output_origin_y
+        ),
+        GfxPdu::MapSurfaceToScaledOutput(map) => format!(
+            "surface {} mapped scaled to the output at ({}, {}), target {}x{}",
+            map.surface_id,
+            map.output_origin_x,
+            map.output_origin_y,
+            map.target_width,
+            map.target_height
+        ),
+        GfxPdu::MapSurfaceToWindow(map) => format!(
+            "surface {} mapped to window {}, {}x{}",
+            map.surface_id, map.window_id, map.mapped_width, map.mapped_height
+        ),
+        GfxPdu::MapSurfaceToScaledWindow(map) => format!(
+            "surface {} mapped scaled to window {}, {}x{}, target {}x{}",
+            map.surface_id,
+            map.window_id,
+            map.mapped_width,
+            map.mapped_height,
+            map.target_width,
+            map.target_height
+        ),
+        _ => return None,
+    })
 }
 
 impl fmt::Debug for GfxTap {
@@ -1326,9 +1535,11 @@ impl DvcProcessor for GfxTap {
             self.leave_gpu(GpuExit::FrameStoreGone)?;
         }
         // A connection made after the layer failed to import a surface of
-        // the session starts on planes (task 7.2).
+        // the session starts on planes (task 7.2). Until the host resets the
+        // graphics, the output's size is not known (task 4.2 fix round).
         if let Some(gpu) = &mut self.gpu {
             gpu.follow_imports();
+            gpu.output_unknown();
         }
         self.ask_for_planes();
         self.upstream.client.start(channel_id)
@@ -1369,6 +1580,8 @@ mod avc420_tests;
 mod avc444_gpu_streams;
 #[cfg(test)]
 mod avc444_tests;
+#[cfg(test)]
+mod gpu_declines_streams;
 #[cfg(test)]
 mod gpu_streams;
 #[cfg(test)]

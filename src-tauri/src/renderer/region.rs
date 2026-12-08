@@ -62,6 +62,15 @@ impl Region {
         &self.rects
     }
 
+    /// Merges rectangles that share a whole edge, side by side or one above
+    /// the other, until none do or a few passes are done: the same pixels
+    /// in fewer rectangles. Rectangles that tile an area, as a host's
+    /// full-screen update does, become a few (task 4.2 fix round). Each pass
+    /// sorts: O(n log n).
+    pub fn merge(&mut self) {
+        merge_touching(&mut self.rects);
+    }
+
     /// The parts of `rect` that are not in the region.
     pub fn outside(&self, rect: SurfaceRect) -> Vec<SurfaceRect> {
         if rect.is_empty() {
@@ -73,6 +82,70 @@ impl Region {
         }
         pieces
     }
+}
+
+/// Merges rectangles of `rects` that share a whole edge, side by side or one
+/// above the other, until none do or a few passes are done: the same pixels
+/// (overlapping rectangles stay as they are) in fewer rectangles; disjoint
+/// ones stay disjoint. Each pass sorts: O(n log n).
+pub fn merge_touching(rects: &mut Vec<SurfaceRect>) {
+    const PASSES: usize = 8;
+    for _ in 0..PASSES {
+        let before = rects.len();
+        if before < 2 {
+            return;
+        }
+        merge_runs(rects, Run::Row);
+        merge_runs(rects, Run::Column);
+        if rects.len() == before {
+            return;
+        }
+    }
+}
+
+/// Which neighbours [`merge_runs`] joins.
+#[derive(Clone, Copy)]
+enum Run {
+    /// Side by side: the same top and bottom, one's right the other's left.
+    Row,
+    /// One above the other: the same left and right, one's bottom the
+    /// other's top.
+    Column,
+}
+
+/// Joins each run of disjoint `rects` that `run` says are neighbours into
+/// one rectangle.
+fn merge_runs(rects: &mut Vec<SurfaceRect>, run: Run) {
+    // Sorted by the shared edges, then along the run.
+    match run {
+        Run::Row => rects.sort_unstable_by_key(|r| (r.top(), r.bottom(), r.left())),
+        Run::Column => rects.sort_unstable_by_key(|r| (r.left(), r.right(), r.top())),
+    }
+    let mut merged: Vec<SurfaceRect> = Vec::with_capacity(rects.len());
+    for &rect in rects.iter() {
+        let joined = merged.last().and_then(|&last| match run {
+            Run::Row
+                if last.top() == rect.top()
+                    && last.bottom() == rect.bottom()
+                    && last.right() == rect.left() =>
+            {
+                SurfaceRect::new(last.left(), last.top(), rect.right(), last.bottom())
+            }
+            Run::Column
+                if last.left() == rect.left()
+                    && last.right() == rect.right()
+                    && last.bottom() == rect.top() =>
+            {
+                SurfaceRect::new(last.left(), last.top(), last.right(), rect.bottom())
+            }
+            Run::Row | Run::Column => None,
+        });
+        match (joined, merged.last_mut()) {
+            (Some(joined), Some(last)) => *last = joined,
+            _ => merged.push(rect),
+        }
+    }
+    *rects = merged;
 }
 
 /// `rects` with the pixels of `hole` removed, each rectangle split into at
@@ -460,6 +533,51 @@ mod tests {
                         }
                     }
                     assert_eq!(region.intersects(q), has, "{context} {q:?}");
+                }
+            }
+        }
+    }
+
+    // Task 4.2 fix round: merging keeps the pixels exactly and the
+    // rectangles disjoint, and a tiling collapses: here 12 x 10 tiles of one
+    // pixel become one rectangle, a checkerboard none fewer.
+    #[test]
+    fn merging_keeps_the_pixels_in_fewer_rectangles() {
+        let mut tiles = Region::default();
+        for y in 0..H {
+            for x in 0..W {
+                tiles.add(rect(x, y, x + 1, y + 1));
+            }
+        }
+        tiles.merge();
+        assert_eq!(tiles.rects(), [rect(0, 0, W, H)]);
+
+        let mut board = Region::default();
+        for y in 0..H {
+            for x in (y % 2..W).step_by(2) {
+                board.add(rect(x, y, x + 1, y + 1));
+            }
+        }
+        let before = board.rects().len();
+        board.merge();
+        assert_eq!(board.rects().len(), before, "no two share an edge");
+
+        for seed in 1..=40_u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut region = Region::default();
+            let mut model: Model = [[false; W as usize]; H as usize];
+            for _ in 0..30 {
+                let r = rng.rect();
+                region.add(r);
+                model_set(&mut model, r, true);
+            }
+            let before = region.rects().len();
+            region.merge();
+            assert!(region.rects().len() <= before, "seed {seed}");
+            for y in 0..H {
+                for x in 0..W {
+                    let expected = usize::from(model_has(&model, x, y));
+                    assert_eq!(count_in(region.rects(), x, y), expected, "seed {seed}");
                 }
             }
         }

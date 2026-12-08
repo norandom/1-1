@@ -38,7 +38,7 @@ use crate::rdp::h264::picture::{
 };
 use crate::renderer::gpu::stand_in::{GpuImports, GpuServer};
 use crate::renderer::native_layer::Wake;
-use crate::renderer::picture::{OutputRect, Picture, PicturePath};
+use crate::renderer::picture::{OutputRect, Picture, PicturePath, SurfaceRect};
 use crate::renderer::region::{OutputRegion, Region};
 use crate::renderer::session_picture::model::{ModelImports, ModelSession};
 use crate::renderer::session_picture::testing::{FakeSurface, nv12};
@@ -134,7 +134,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 enum RenderSide {
     Model(ModelSide),
-    Gpu(#[expect(dead_code, reason = "kept for its drop, which ends it")] GpuServer),
+    /// Kept for its drop too, which ends it.
+    Gpu(GpuServer),
 }
 
 /// How the render side imports the surfaces of (c)'s hardware decoder
@@ -770,6 +771,45 @@ impl ThreeWay {
         let held = self.gpu.avc444_held(surface_id);
         assert!(!(held.0 && held.1), "never on both sides");
         held
+    }
+
+    /// The surfaces whose 4:4:4 picture the render side holds, the CPU
+    /// model's or the render thread's (task 4.2 fix round).
+    pub(crate) fn render_avc444_surfaces(&self) -> Vec<u16> {
+        match &self.render {
+            RenderSide::Model(model) => model
+                .session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .avc444_surfaces()
+                .into_iter()
+                .map(|surface| surface.0)
+                .collect(),
+            RenderSide::Gpu(gpu) => gpu.avc444_surfaces(),
+        }
+    }
+
+    /// The model's render side loses its 4:4:4 pictures: their read-backs
+    /// fail from now on, those of pixels do not (task 4.2 fix round).
+    pub(crate) fn lose_avc444_pictures(&self) {
+        if let RenderSide::Model(model) = &self.render {
+            model
+                .session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lose_avc444_pictures();
+        }
+    }
+
+    /// The GPU tap's cap of 4:4:4 pictures on the GPU.
+    pub(crate) fn set_avc444_cap(&mut self, pictures: usize) {
+        self.gpu.set_avc444_cap(pictures);
+    }
+
+    /// The part of AVC444 surface `surface_id` where the GPU tap's 4:4:4
+    /// picture still builds on a seed (task 4.2 fix round).
+    pub(crate) fn seeded_avc444(&self, surface_id: u16) -> Option<Vec<SurfaceRect>> {
+        self.gpu.seeded_avc444(surface_id)
     }
 
     /// The pixels the GPU tap could not pay back since the last call.
