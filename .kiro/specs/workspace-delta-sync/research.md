@@ -1,0 +1,33 @@
+# Workspace delta sync research
+
+## Summary
+
+Reviewed on 2026-11-18 for the Windows-first client. The comparison concerns user-initiated synchronization between two selected roots. No remote commands, installations, transfers or measurements were performed. The design is conditional on the value demonstrated by the folder-sharing measurements and on review of the SSH and peer choices.
+
+## Research log
+
+| Question | Finding and implication |
+| --- | --- |
+| Which tools does this Windows workstation expose? | Native `C:\Windows\System32\OpenSSH\ssh.exe` is available. PowerShell resolves `rsync` to a function, and discovery found no `rsync.exe` application on the command path. Windows OpenSSH supplies transport tools. Check each host separately for the approved peer. [Microsoft OpenSSH overview](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh-overview) |
+| Can existing rsync implement the transfer? | Stock rsync over SSH starts a remote rsync process, and its default quick check uses size and modification time. Both ends need a compatible executable. Independently check byte identity and protect destination revisions during commit. Confinement and one-direction permissions also require proof. Its receiver-generated signatures are a suitable reference for shifted-block matching. [rsync manual](https://rsync.samba.org/ftp/rsync/rsync.1.html) · [How rsync works](https://rsync.samba.org/how-rsync-works.html) |
+| Is there an existing native sync peer? | Unison supports Windows and Unix, SSH, delta transfer, replication history and conflict reporting. Test it before writing a peer. Pair it with a fixed, confined server invocation, and verify one-way behavior, destination-only preservation and conflicts raised at commit time. Default two-replica reconciliation and an unattended direction preference do not prove these guarantees. [Unison project](https://github.com/bcpierce00/unison) |
+| What would a custom subsystem have to implement? | librsync 2.3.4 exposes incremental signature, delta and patch jobs and random-access reads from the receiver’s local basis. File metadata, transport, version history and commit semantics belong to the caller. The signature index consumes space as the basis grows. Bound that allocation before accepting a file. The library has its own wire representation and cannot talk directly to a stock rsync server. Verify MSVC, cross-platform interoperability and LGPL distribution terms on the actual build. [librsync API](https://librsync.github.io/librsync_8h.html) · [Upstream source and licensing](https://github.com/librsync/librsync) |
+| Will opening a path under the root and replacing its name protect concurrent edits? | Linux `openat2` supports constrained path resolution. Rename can install a new name atomically and `RENAME_NOREPLACE` detects an already occupied name on supported filesystems. An occupied target's digest is not a rename condition, and moving a parent after lookup can invalidate a grant. Windows share modes restrict later opens. `ReplaceFileW` also has specific access and failure states. Neither API alone supplies the proposed cross-endpoint transaction. Test race windows, including open writable handles, directory detachment and failed replacement. [Linux openat2](https://man7.org/linux/man-pages/man2/openat2.2.html) · [Linux rename](https://man7.org/linux/man-pages/man2/rename.2.html) · [Microsoft CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew) · [Microsoft ReplaceFileW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew) |
+
+## Architecture alternatives and synthesis
+
+| Alternative | Tradeoff and decision |
+| --- | --- |
+| Existing rsync or Unison over SSH | Shortest route if already installed and proven safe. Evaluate a native Windows executable and the installed server peer in isolated fixtures. A successful checksum comparison cannot qualify conflict preservation. |
+| Native OpenSSH subsystem with a librsync-based peer | Fallback experiment gives control over root grants, safe preview, overwrite receipts and publication capabilities. Adds a native build and a separately administered remote program. Ask for peer start, installation and changes of transport explicitly. |
+| Companion over an RDP dynamic virtual channel | Could reuse the established connection when SSH is unavailable. Still needs a compatible remote endpoint and deployment plus per-backend channel support. An RDP mount exposes file operations and reading a whole basis across it loses the main bandwidth benefit. Defer that transport and remeasure separately if chosen later. |
+| Whole-file transfer | Benchmark control and explicit user-selected fallback. Keep sender, receiver, confinement, conflict behavior and measured transport identical so byte savings reflect the codec. |
+
+The same endpoint rules apply to upload and download. Inspecting each basis locally avoids a second protocol for reverse transfers. Begin with one file in flight. A dedicated SSH connection can be measured separately while the user types in RDP. Access to `src-tauri/src/rdp/network_metrics.rs` counters covers the RDP path. SSH byte totals need a separate flow capture covering encryption and protocol overhead. The current SSH config importer in `src-tauri/src/utils/ssh_config.rs` provides host metadata. A sync grant still needs host identity, authentication and bounded root permissions. The existing app-state writer in `src-tauri/src/store/atomic_write.rs` can persist local sync history, but its replacement operation has no expected-destination-version contract.
+
+## Evidence and decisions for review
+
+1. Choose the SSH experiment only after inventorying the three named host configurations and confirming the folder-sharing data justifies a peer. Approval of a design never establishes permission to install or start that peer.
+2. Qualify one existing implementation before committing to the custom peer. If no adapter can safely replace an ordinary live file, retain the preview and explicit create-new result where supported. Keep production overwrites pending under their original acceptance criteria.
+3. Use full-duplex transport bytes and independent final hashes for matched full/delta trials. Collect the proposed typing limit of 50 ms additional p95 and zero missing or reordered characters on a real Windows-client RDP session. All byte, time and typing outcomes remain unmeasured.
+4. Applied the repository’s Kiro design workflow, full discovery, synthesis and prewrite review rules with the project steering and current brief. The implementation release gates and consent points are in [the design](design.md).
