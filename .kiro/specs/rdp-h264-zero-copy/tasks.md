@@ -144,7 +144,7 @@ Review record: the independent task-graph review ran twice. The first pass gave 
   - _Depends: 4.3_
   - _Requirements: 8.2, 8.3_
 
-- [ ] 6. Upgrade wgpu
+- [x] 6. Upgrade wgpu
 - [x] 6.1 Choose the version
   - Read the release notes and `wgpu-hal` documentation of the current wgpu for the three imports step 2 needs (a shared handle on DX12, IOSurface planes on Metal, DMA-BUF on Vulkan), NV12 plane views per backend, and how an imported texture's initial state is declared.
   - Done when `research.md` names the target version and, per backend, the import calls with their signatures as read in that version's documentation.
@@ -155,7 +155,7 @@ Review record: the independent task-graph review ran twice. The first pass gave 
   - _Boundary: renderer, native layers_
   - _Requirements: 3.1, 7.3_
 
-- [ ] 7. Shared contracts of step 2
+- [x] 7. Shared contracts of step 2
 - [x] 7.1 Decoder surfaces in the renderer
   - The surface variant of a picture: a platform handle, the visible size, the color matrix, a download to planes. The three handle types (shared NV12 on Windows, IOSurface NV12 on macOS, DMA-BUF NV12 on Linux) and one import function per platform, each returning "not supported" for now. The render thread imports, converts and releases in one pass; if the import fails it downloads that picture, converts the planes and reports the failure once.
   - Done when a GPU test with a fake surface shows its picture drawn from the download with exactly one failure reported, and the three platforms build with their stubs.
