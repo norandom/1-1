@@ -1,0 +1,23 @@
+{
+  "feature_name": "gpu-pipeline-setup",
+  "created_at": "2026-12-09T16:10:00+01:00",
+  "updated_at": "2026-12-09T16:10:00+01:00",
+  "language": "en",
+  "phase": "implementation",
+  "approvals": {
+    "requirements": {
+      "generated": true,
+      "approved": true
+    },
+    "design": {
+      "generated": false,
+      "approved": false
+    },
+    "tasks": {
+      "generated": true,
+      "approved": true
+    }
+  },
+  "ready_for_implementation": true,
+  "notes": "A reduction step of lesscode (session of 9 December 2026): one place for the pipeline setup that yuv.rs, avc444.rs and gpu.rs each wrote by hand. No design and no task list: one checked step. The owner chose the step in that session (\"Both steps\"); landing it on fork is the owner's decision after the verdict."
+}

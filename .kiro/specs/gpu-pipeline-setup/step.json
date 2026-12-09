@@ -1,0 +1,76 @@
+{
+  "step": "gpu-pipeline-setup",
+  "spec": "gpu-pipeline-setup",
+  "branch": "master",
+  "base": "95b4c699e8fb4809a9ba245867448a0ff6a75432",
+  "language": "rust",
+  "scope": [
+    "src-tauri/src/renderer/pipelines.rs",
+    "src-tauri/src/renderer/mod.rs",
+    "src-tauri/src/renderer/yuv.rs",
+    "src-tauri/src/renderer/avc444.rs",
+    "src-tauri/src/renderer/gpu.rs"
+  ],
+  "test_paths": [
+    "src-tauri/tests/",
+    "src-tauri/src/renderer/yuv/",
+    "src-tauri/src/renderer/avc444/",
+    "src-tauri/src/renderer/gpu/",
+    "src-tauri/src/renderer/session_picture/"
+  ],
+  "test": [
+    "cargo",
+    "nextest",
+    "run",
+    "--locked",
+    "--manifest-path",
+    "src-tauri/Cargo.toml",
+    "--lib",
+    "--no-fail-fast",
+    "-E",
+    "test(/^renderer::/)"
+  ],
+  "env": {
+    "CARGO_TARGET_DIR": "target"
+  },
+  "run": {
+    "timeout_floor_s": 300,
+    "timeout_ceiling_s": 1800,
+    "exclusions": [
+      "target",
+      "node_modules",
+      ".git"
+    ],
+    "invalid_output_patterns": [
+      "could not compile",
+      "error[E"
+    ],
+    "error_output_patterns": [
+      "memory allocation of",
+      "found invalid metadata files",
+      "paging file is too small"
+    ],
+    "runner_evidence_patterns": [
+      "Starting ",
+      "Summary ["
+    ],
+    "workers": 2
+  },
+  "focus": {
+    "src-tauri/src/renderer/yuv.rs": [
+      "new"
+    ],
+    "src-tauri/src/renderer/avc444.rs": [
+      "new"
+    ],
+    "src-tauri/src/renderer/gpu.rs": [
+      "new"
+    ]
+  },
+  "max_token_growth": 0,
+  "outputs": {
+    "verdict": ".kiro/specs/gpu-pipeline-setup/verdict.json",
+    "evidence": ".kiro/specs/gpu-pipeline-setup/evidence.json",
+    "ledger": ".kiro/steps/ledger.jsonl"
+  }
+}
