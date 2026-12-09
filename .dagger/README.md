@@ -11,8 +11,8 @@ jobs run the **same tier commands** through platform-appropriate native tools
 (pwsh on Windows). Dagger Linux containers are not Windows/macOS build
 environments, and **results from Dagger Linux containers never substitute for native Windows or macOS validation**; container and native jobs are distinct
 and labeled. Windows host commands use native pwsh — never WSL or Git Bash —
-and the WSL-backed Podman engine is reached only through native clients
-(Req 7.5).
+and the container engine (Podman, or Docker Desktop on Windows) is reached
+only through native clients (Req 7.5).
 
 Machine-readable twin: `dagger -m .dagger call contract` (source:
 `src/pins.ts`). Entries that consume repository source receive it as a
@@ -35,8 +35,11 @@ checkout satisfies the guard trivially.
 
 Engine pin: `registry.dagger.io/engine:v0.21.11` (Dagger CLI `0.21.11`; task
 1.3 spike PROVEN). On the Windows dev host, `scripts/Invoke-CI.ps1 -Tier
-dagger` sets `_EXPERIMENTAL_DAGGER_RUNNER_HOST=image+podman://registry.dagger.io/engine:v0.21.11`
-itself; GitHub-hosted Linux runners use their Docker engine instead.
+dagger` sets `_EXPERIMENTAL_DAGGER_RUNNER_HOST=image+<client>://registry.dagger.io/engine:v0.21.11`
+itself, `<client>` being the native container client that is installed:
+`podman` where it is there, else `docker` (Docker Desktop is the engine of
+the Windows dev host since 9 December 2026). GitHub-hosted Linux runners use
+their Docker engine instead.
 
 | Entry point     | Pinned image                       | Commands (the tier's actual command list) |
 |-----------------|------------------------------------|-------------------------------------------|

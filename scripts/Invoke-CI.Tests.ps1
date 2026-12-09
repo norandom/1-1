@@ -530,7 +530,7 @@ try {
     Assert-That { $ctD1.ExitCode -eq 7 } 'CT08a dagger tier propagates the dagger CLI exit code (7 from the recording shim)'
     $ctRec = ''
     if (Test-Path -LiteralPath $ctRecorderOut -PathType Leaf) { $ctRec = Get-Content -LiteralPath $ctRecorderOut -Raw }
-    Assert-That { $ctRec -match [regex]::Escape('RUNNER=image+podman://registry.dagger.io/engine:v0.21.11') } 'CT08b tier sets _EXPERIMENTAL_DAGGER_RUNNER_HOST from the pinned engine image (no launcher dependency)'
+    Assert-That { $ctRec -match 'RUNNER=image\+(podman|docker)://registry\.dagger\.io/engine:v0\.21\.11' } 'CT08b tier sets _EXPERIMENTAL_DAGGER_RUNNER_HOST from the pinned engine image (no launcher dependency)'
     Assert-That { $ctRec -match '\bcall\b' -and $ctRec -match '\bcontract\b' -and $ctRec -match '-m' -and $ctRec -notmatch '--source' } 'CT08c tier invokes dagger with: -m <module> call contract (no --source for the contract entry)'
     Assert-That { $ctRec -match [regex]::Escape((Join-Path $RepoRoot '.dagger')) } 'CT08d tier points -m at the repository .dagger module'
     $ctRecorderOut2 = Join-Path $ctDaggerShimDir 'recorder-out-2.txt'
@@ -538,6 +538,25 @@ try {
     $ctRec2 = ''
     if (Test-Path -LiteralPath $ctRecorderOut2 -PathType Leaf) { $ctRec2 = Get-Content -LiteralPath $ctRecorderOut2 -Raw }
     Assert-That { $ctRec2 -match [regex]::Escape('linux-e-2-e') -and $ctRec2 -match '--source' } 'CT08e tier maps the contract entry linux-e2e to the SDK-registered callable linux-e-2-e and passes --source <repo root>'
+    # The engine image runs through the native container client that is
+    # installed: podman where it is there, else docker (Docker Desktop on the
+    # Windows dev host; the maintainer, 9 December 2026). The runner family
+    # follows that client; the engine image stays the pinned one.
+    $ctClientNamed = ''
+    if ("{0}`n{1}" -f $ctD1.StdOut, $ctD1.StdErr -match 'engine client: (podman|docker) \(') { $ctClientNamed = $Matches[1] }
+    Assert-That { $ctClientNamed -ne '' -and $ctRec -match ('RUNNER=image\+' + $ctClientNamed + '://') } 'CT08f the runner family is that of the native client the tier named (podman, else docker)'
+    $ctEngineClient = $null
+    try { $ctEngineClient = Resolve-DriftEngineClient } catch { $ctEngineClient = $null }
+    Assert-That { $null -ne $ctEngineClient -and $ctEngineClient.Name -in @('podman', 'docker') -and $ctEngineClient.Scheme -eq ('image+' + $ctEngineClient.Name) -and $ctEngineClient.Path -match ('\\' + $ctEngineClient.Name + '\.exe$') } 'CT08g the engine client is podman.exe or docker.exe, through its own executable, with the runner family image+<name>'
+    $ctNoClient = 'not resolved'
+    try { $ctNoClient = Resolve-DriftEngineClient -Names @('podman', 'docker') -SearchPath "$env:SystemRoot\System32" -NoWellKnownDirectories } catch { $ctNoClient = "threw: $($_.Exception.Message)" }
+    Assert-That { $null -eq $ctNoClient } 'CT08h with no podman.exe or docker.exe in the search path or the well-known directories, no client is found'
+    $ctDockerWellKnown = Join-Path $env:LOCALAPPDATA 'Programs\DockerDesktop\resources\bin\docker.exe'
+    if (Test-Path -LiteralPath $ctDockerWellKnown -PathType Leaf) {
+        $ctDockerOffPath = $null
+        try { $ctDockerOffPath = Resolve-DriftEngineClient -Names @('docker') -SearchPath "$env:SystemRoot\System32" } catch { $ctDockerOffPath = $null }
+        Assert-That { $null -ne $ctDockerOffPath -and $ctDockerOffPath.Path -eq $ctDockerWellKnown } 'CT08i the docker client is found in Docker Desktop''s install directory when it is not on the search path'
+    }
 
     Write-Output '-- contract: CT09 wsl-delegating dagger shim rejected before execution --'
     $ctDaggerWsl = Join-Path $ctDaggerShimDir 'dagger-wsl.cmd'
@@ -1164,24 +1183,31 @@ try {
         $ctProbeSwift -match '(?m)^import CoreGraphics'
     } 'CT15n the window probe imports Foundation (FileHandle/NSNumber/data(using:) are Foundation types) alongside CoreGraphics — run-43089420631 swiftc-compile-failed root cause'
 
-    # ─── CT16 H.264 removal contract (task 4.4, Req 9.5): the app crate
-    # carries no H.264 encoder dependency and no encoder/decoder module.
-    # The kind-1/2 frame transport stays; only the AVC transcode hop is
-    # gone. Pins the manifest and source tree so the crate cannot quietly
-    # reintroduce openh264 (the runtime proof is `cargo tree -i openh264`
-    # in the task evidence; this guards the source of truth).
+    # ─── CT16 H.264 contract (task 4.4, Req 9.5; amended 9 December 2026).
+    # What still holds from the removal of 12 November: the app crate carries
+    # no H.264 encoder and no encoder/decoder transcode module, and nothing
+    # of OpenH264 is compiled into the build. What changed on 5 December
+    # (b9fbb47, spec rdp-terminal-graphics requirement 5.1): Cisco's OpenH264
+    # is the software decoder, its prebuilt library loaded at run time. The
+    # manifest declares the bindings for that, and only so.
     $ctAppManifestPath = Join-Path $RepoRoot 'src-tauri\Cargo.toml'
     $ctAppManifest = Get-Content -LiteralPath $ctAppManifestPath -Raw
+    $ctOpenH264Lines = @($ctAppManifest -split '\r?\n' | Where-Object { $_ -match 'openh264' -and $_ -notmatch '^\s*#' })
+    $ctEgfxLine = @($ctOpenH264Lines | Where-Object { $_ -match '^ironrdp-egfx\s*=' }) -join "`n"
     Assert-That {
-        $ctAppManifest -notmatch '(?m)^\s*openh264\s*='
-    } 'CT16a the app manifest declares no openh264 dependency — the H.264 encoder crate is removed from the build (Req 9.5, task 4.4)'
+        @($ctOpenH264Lines | Where-Object { $_ -match 'openh264-bundled' }).Count -eq 0 -and
+        @($ctOpenH264Lines | Where-Object { $_ -match '^\s*openh264(-sys2)?\s*=' -and $_ -notmatch 'default-features\s*=\s*false' }).Count -eq 0 -and
+        @($ctOpenH264Lines | Where-Object { $_ -match '^\s*openh264(-sys2)?\s*=' -and $_ -match '"source"' }).Count -eq 0
+    } "CT16a nothing of OpenH264 is compiled in: no openh264-bundled anywhere, and the openh264 and openh264-sys2 bindings only with default-features = false and without the source feature (Cisco's library is loaded at run time; Req 9.5)"
     Assert-That {
         -not (Test-Path -LiteralPath (Join-Path $RepoRoot 'src-tauri\src\renderer\h264_encoder.rs') -PathType Leaf) -and
         -not (Test-Path -LiteralPath (Join-Path $RepoRoot 'src\lib\h264-decoder.ts') -PathType Leaf)
     } 'CT16b the H.264 encoder (Rust) and decoder (TS WebCodecs) modules are gone — removal is atomic across backend and UI (Req 9.4, task 4.4)'
     Assert-That {
-        $ctAppManifest -match '(?m)^ironrdp-egfx\s*=\s*\{[^\r\n]*default-features\s*=\s*false'
-    } 'CT16c ironrdp-egfx stays default-features=false so the optional openh264 decoder features stay off (Req 9.1/9.5)'
+        $ctEgfxLine -match 'default-features\s*=\s*false' -and $ctEgfxLine -match '"openh264-libloading"' -and $ctEgfxLine -notmatch 'openh264-bundled|"openh264"'
+    } "CT16c ironrdp-egfx stays default-features=false with openh264-libloading alone on: Cisco's OpenH264 is loaded at run time, never compiled in (Req 9.1/9.5; rdp-terminal-graphics 5.1)"
+    $ctEncoderUses = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'src-tauri\src') -Recurse -File -Filter '*.rs' | Select-String -SimpleMatch 'openh264::encoder' -List)
+    Assert-That { $ctEncoderUses.Count -eq 0 } "CT16d no H.264 encoder in the app's own code: the encoder half of the OpenH264 bindings is used nowhere under src-tauri/src (Req 9.5)"
 
     # ─── CT17: task 5.1 — Windows integration contract (Req 8.2, 8.4).
     # Two regression guards with twin gates:

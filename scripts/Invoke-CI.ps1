@@ -51,10 +51,11 @@
   rust-checks, linux-build, linux-e2e) or the `contract` introspection.
   Engine wiring is the tier's own job, not a personal launcher's: it loads
   the pinned versions from .config/ci-versions.json, resolves the REAL
-  dagger.exe (never a .cmd launcher), makes the native podman client
-  reachable, sets _EXPERIMENTAL_DAGGER_RUNNER_HOST=image+podman://<pinned
-  engine image> itself (task 1.3 finding), and propagates the dagger exit
-  code. Task 2.1: source-consuming entries receive a staged clean source
+  dagger.exe (never a .cmd launcher), makes the native container client
+  reachable (podman where it is installed, else docker: Docker Desktop on
+  the Windows dev host), sets _EXPERIMENTAL_DAGGER_RUNNER_HOST=
+  image+<that client>://<pinned engine image> itself (task 1.3 finding), and
+  propagates the dagger exit code. Task 2.1: source-consuming entries receive a staged clean source
   (host node_modules/target are never imported), frontend and rust-checks
   chain `export --path` so their JUnit evidence lands under
   D:\BuildArtifacts\<project>\dagger\artifacts\<entry>\, and the tier report
@@ -456,6 +457,41 @@ function Resolve-DriftDaggerCli {
     if ([string]::IsNullOrWhiteSpace($version)) { return $null }
     $conventional = Join-Path $env:LOCALAPPDATA (Join-Path 'Programs\Dagger' (Join-Path $version 'dagger.exe'))
     if (Test-Path -LiteralPath $conventional -PathType Leaf) { return $conventional }
+    return $null
+}
+
+function Resolve-DriftEngineClient {
+    <# Resolve the NATIVE container client through which the pinned Dagger
+        engine image runs on this host: podman where it is installed, else
+        docker (Docker Desktop on the Windows dev host; the maintainer,
+        9 December 2026). Each is reached only through its own executable,
+        never through a wrapper (Req 7.5). GitHub-hosted Linux runners use
+        their own Docker engine and never come here. Per name, the
+        directories of -SearchPath are looked at first, then the product's
+        install directory. Returns @{ Name; Path; Scheme } (Scheme is the
+        _EXPERIMENTAL_DAGGER_RUNNER_HOST family, image+<name>), or $null when
+        none of -Names is installed. #>
+    [CmdletBinding()]
+    param(
+        [string[]]$Names = @('podman', 'docker'),
+        [string]$SearchPath = '',
+        [switch]$NoWellKnownDirectories
+    )
+    if ([string]::IsNullOrWhiteSpace($SearchPath)) { $SearchPath = $env:PATH }
+    $installDirectories = @{}
+    if ($env:ProgramFiles) { $installDirectories['podman'] = Join-Path $env:ProgramFiles 'RedHat\Podman' }
+    if ($env:LOCALAPPDATA) { $installDirectories['docker'] = Join-Path $env:LOCALAPPDATA 'Programs\DockerDesktop\resources\bin' }
+    $searchDirectories = @($SearchPath -split ';' | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    foreach ($name in $Names) {
+        $directories = @($searchDirectories)
+        if (-not $NoWellKnownDirectories -and $installDirectories.ContainsKey($name)) { $directories += $installDirectories[$name] }
+        foreach ($directory in $directories) {
+            $candidate = Join-Path $directory "$name.exe"
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                return [pscustomobject]@{ Name = $name; Path = $candidate; Scheme = "image+$name" }
+            }
+        }
+    }
     return $null
 }
 
@@ -889,8 +925,9 @@ function Invoke-DaggerTier {
        a Linux-container entry point of the .dagger module. Engine wiring is
        done HERE, from the pinned .config/ci-versions.json — never by a
        personal launcher: _EXPERIMENTAL_DAGGER_RUNNER_HOST is set to
-       image+podman://<pinned engine image> (task 1.3 finding), the REAL
-       dagger.exe is resolved (Resolve-DriftDaggerCli), the native podman
+       image+<native client>://<pinned engine image> (task 1.3 finding:
+       podman where it is installed, else docker), the REAL
+       dagger.exe is resolved (Resolve-DriftDaggerCli), the native container
        client is made reachable, and the dagger exit code propagates.
        Task 2.1: source-consuming entries receive a STAGED clean source
        (Copy-DriftCleanSource — host node_modules/target are never imported);
@@ -970,19 +1007,20 @@ function Invoke-DaggerTier {
         }
     }
 
-    # 4) native podman client reachable through its native executable only
-    $podmanDir = Join-Path $env:ProgramFiles 'RedHat\Podman'
-    $podmanPath = $null
-    $podmanOnPath = Get-Command -Name 'podman.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($podmanOnPath) {
-        $podmanPath = $podmanOnPath.Source
-    } elseif (Test-Path -LiteralPath (Join-Path $podmanDir 'podman.exe') -PathType Leaf) {
-        $podmanPath = Join-Path $podmanDir 'podman.exe'
-    }
-    if (-not $podmanPath) {
-        $failures.Add("native podman client executable not found (the pinned image+podman engine requires the native client; WSL-backed engines are reached only through native clients, Req 7.5)")
+    # 4) the native container client of the pinned engine image: podman where
+    #    it is installed, else docker (Docker Desktop). Native executable
+    #    only, never a wrapper (Req 7.5).
+    $engineClient = $null
+    try { $engineClient = Resolve-DriftEngineClient } catch { $engineClient = $null }
+    if (-not $engineClient) {
+        $failures.Add('no native container client found for the pinned engine image: neither podman.exe nor docker.exe (the engine is reached only through a native client, Req 7.5)')
     } else {
-        [Console]::WriteLine("podman client: $podmanPath")
+        $clientWrapper = Test-ProhibitedWrapperTarget -CommandPath $engineClient.Path
+        if ($clientWrapper.Prohibited) {
+            $failures.Add("$($engineClient.Name) client at '$($engineClient.Path)' — prohibited wrapper rejected: $($clientWrapper.Reason)")
+        } else {
+            [Console]::WriteLine("engine client: $($engineClient.Name) ($($engineClient.Path))")
+        }
     }
 
     # 5) invoke: engine env set HERE from the pin (task 1.3 finding), then
@@ -1004,7 +1042,9 @@ function Invoke-DaggerTier {
     $coldLaunchShot = $null
     $coldLaunchFailShot = $null
     $callName = ''
-    if ($pins) { $runnerHost = "$($pins.dagger.runnerHostScheme)://$($pins.dagger.engineImage)" }
+    # The engine image is the pinned one; the runner family is that of the
+    # native client found above (image+podman, else image+docker).
+    if ($pins -and $engineClient) { $runnerHost = "$($engineClient.Scheme)://$($pins.dagger.engineImage)" }
     if ($failures.Count -eq 0) {
         $callName = Get-DriftDaggerCallName -Entry $DaggerEntry
         $daggerArgs = @('-m', $moduleDir, 'call', $callName)
@@ -1043,7 +1083,7 @@ function Invoke-DaggerTier {
         $oldDark = $env:FORCE_DARK_MODE
         Push-Location -LiteralPath $canonicalRoot
         try {
-            $env:PATH = "$(Split-Path -Parent $podmanPath);$oldPath"
+            $env:PATH = "$(Split-Path -Parent $engineClient.Path);$oldPath"
             $env:_EXPERIMENTAL_DAGGER_RUNNER_HOST = $runnerHost
             # Noninteractive agents: avoid blocking terminal-theme detection.
             $env:FORCE_DARK_MODE = '1'
@@ -1164,7 +1204,8 @@ function Invoke-DaggerTier {
                 canonicalRoot        = $canonicalRoot
                 moduleDir            = $moduleDir
                 daggerCli            = $daggerCli
-                podmanClient         = $podmanPath
+                engineClient         = $(if ($engineClient) { $engineClient.Name } else { $null })
+                engineClientPath     = $(if ($engineClient) { $engineClient.Path } else { $null })
                 runnerHost           = $runnerHost
                 enginePin            = $(if ($pins) { $pins.dagger.engineImage } else { $null })
                 daggerExitCode       = $daggerExit
