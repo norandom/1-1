@@ -6,6 +6,7 @@ import type {
   SessionStatus,
 } from '../types';
 import { SESSION_STATUS_TEXT, type TreeA11yNode } from './ux-tree-states';
+import { folderSubtree, walkTree } from './tree-walk';
 
 /**
  * Task 8.3 (Req 10.3/10.4/10.14): accessible-tree derivation for the
@@ -37,23 +38,10 @@ export function connectionStatusText(status: SessionStatus | undefined): string 
 /** Every descendant connection of a container, in tree order (nested included). */
 export function descendantConnectionIds(tree: LibraryTree, containerId: string): string[] {
   const isLibrary = tree.libraries.some((l) => l.id === containerId);
-  const folderIds = new Set<string>();
-  if (isLibrary) {
-    // A library's folders all carry its libraryId (moves keep them in sync).
-    for (const f of tree.folders) if (f.libraryId === containerId) folderIds.add(f.id);
-  } else {
-    folderIds.add(containerId);
-    let grew = true;
-    while (grew) {
-      grew = false;
-      for (const f of tree.folders) {
-        if (f.parentId !== null && folderIds.has(f.parentId) && !folderIds.has(f.id)) {
-          folderIds.add(f.id);
-          grew = true;
-        }
-      }
-    }
-  }
+  // A library's folders all carry its libraryId (moves keep them in sync).
+  const folderIds = isLibrary
+    ? new Set(tree.folders.filter((f) => f.libraryId === containerId).map((f) => f.id))
+    : folderSubtree(tree, containerId);
   return tree.connections
     .filter((c) =>
       c.folderId !== null ? folderIds.has(c.folderId) : isLibrary && c.libraryId === containerId
@@ -82,24 +70,6 @@ export interface TreeA11yInput {
   /** Expansion to render with (saved, or temporary while filtering). */
   expanded: Record<string, boolean>;
   selectedNodeId: NodeId | null;
-}
-
-/** Depth-first visible order honoring expansion; folders before connections. */
-function visibleOrder(tree: LibraryTree, expanded: Record<string, boolean>): NodeId[] {
-  const out: NodeId[] = [];
-  const walkFolder = (folderId: string): void => {
-    out.push({ kind: 'folder', id: folderId });
-    if (!expanded[folderId]) return;
-    for (const f of tree.folders) if (f.parentId === folderId) walkFolder(f.id);
-    for (const c of tree.connections) if (c.folderId === folderId) out.push({ kind: 'connection', id: c.id });
-  };
-  for (const l of tree.libraries) {
-    out.push({ kind: 'library', id: l.id });
-    if (!expanded[l.id]) continue;
-    for (const f of tree.folders) if (f.libraryId === l.id && f.parentId === null) walkFolder(f.id);
-    for (const c of tree.connections) if (c.libraryId === l.id && c.folderId === null) out.push({ kind: 'connection', id: c.id });
-  }
-  return out;
 }
 
 function folderDepth(tree: LibraryTree, folderId: string): number {
@@ -146,7 +116,7 @@ function nodeLevel(tree: LibraryTree, node: NodeId): number {
  */
 export function buildTreeA11yNodes(input: TreeA11yInput): TreeA11yNode[] {
   const { tree, statuses, expanded, selectedNodeId } = input;
-  return visibleOrder(tree, expanded).map((node) => {
+  return walkTree(tree, (id) => Boolean(expanded[id])).map((node) => {
     const container = node.kind !== 'connection';
     return {
       node,

@@ -5,6 +5,7 @@ import type {
   NodeKind,
   SessionInfo,
 } from '../types';
+import { folderSubtree } from './tree-walk';
 
 /**
  * Task 8.3 (Req 10.18/10.19): deletion-confirmation and duplication
@@ -23,17 +24,7 @@ export interface DeletionCounts {
 }
 
 function subtreeFolderIds(tree: LibraryTree, rootId: string): string[] {
-  const ids = new Set<string>([rootId]);
-  let grew = true;
-  while (grew) {
-    grew = false;
-    for (const f of tree.folders) {
-      if (f.parentId !== null && ids.has(f.parentId) && !ids.has(f.id)) {
-        ids.add(f.id);
-        grew = true;
-      }
-    }
-  }
+  const ids = folderSubtree(tree, rootId);
   // Tree order (folders array order), root first.
   return tree.folders.filter((f) => ids.has(f.id)).map((f) => f.id);
 }

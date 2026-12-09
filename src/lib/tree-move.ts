@@ -11,6 +11,7 @@
  */
 import type { LibraryTree, NodeId } from '../types';
 import type { MoveStatePin } from './ux-tree-states';
+import { folderSubtree } from './tree-walk';
 
 /** The two triggers of the shared transaction (MOVE_STATE_PINS contract). */
 export type MoveTrigger = MoveStatePin['trigger'];
@@ -109,22 +110,6 @@ export function validateMove(tree: LibraryTree, source: NodeId, target: NodeId):
     return { ok: false, code: 'target-in-source-subtree', message: MOVE_SUBTREE_MESSAGE, source, target };
   }
   return { ok: true, source, target };
-}
-
-/** The folder plus every descendant, at any depth (pre-move tree). */
-function folderSubtree(tree: LibraryTree, folderId: string): Set<string> {
-  const ids = new Set<string>([folderId]);
-  let grew = true;
-  while (grew) {
-    grew = false;
-    for (const f of tree.folders) {
-      if (f.parentId !== null && ids.has(f.parentId) && !ids.has(f.id)) {
-        ids.add(f.id);
-        grew = true;
-      }
-    }
-  }
-  return ids;
 }
 
 export function moveDestinations(tree: LibraryTree, actor: NodeId): MoveDestination[] {

@@ -4,6 +4,7 @@ import type { Library, LibraryTree, LibraryStoreStatus, NodeId } from '../types'
 import * as tauri from '../lib/tauri';
 import { isWriteBlocked, RECOVERY_BLOCKED_MESSAGE } from '../lib/recovery';
 import { useToastStore } from './toastStore';
+import { folderSubtree, walkTree } from '../lib/tree-walk';
 
 
 // Task 8.2 (Req 10.1/10.3/10.9/10.11): typed tree state for the Royal
@@ -84,22 +85,6 @@ interface LibraryStoreState {
 
 const nodeKey = (n: NodeId): string => `${n.kind}:${n.id}`;
 
-/** Depth-first order ignoring expansion: folders (recursively) before connections per container. */
-function flattenTree(tree: LibraryTree): NodeId[] {
-  const out: NodeId[] = [];
-  const walkFolder = (folderId: string): void => {
-    out.push({ kind: 'folder', id: folderId });
-    for (const f of tree.folders) if (f.parentId === folderId) walkFolder(f.id);
-    for (const c of tree.connections) if (c.folderId === folderId) out.push({ kind: 'connection', id: c.id });
-  };
-  for (const l of tree.libraries) {
-    out.push({ kind: 'library', id: l.id });
-    for (const f of tree.folders) if (f.libraryId === l.id && f.parentId === null) walkFolder(f.id);
-    for (const c of tree.connections) if (c.libraryId === l.id && c.folderId === null) out.push({ kind: 'connection', id: c.id });
-  }
-  return out;
-}
-
 /** True when the node exists in the tree (used to prune stale selection). */
 function treeHasNode(tree: LibraryTree, node: NodeId): boolean {
   if (node.kind === 'library') return tree.libraries.some((l) => l.id === node.id);
@@ -137,7 +122,7 @@ function applyFilter(tree: LibraryTree, filter: string, tagsById: Record<string,
     );
   };
 
-  const fullOrder = flattenTree(tree);
+  const fullOrder = walkTree(tree);
   const matched = fullOrder.filter(matches);
   const matchedKeys = new Set(matched.map(nodeKey));
 
@@ -204,17 +189,7 @@ function optimisticMove(tree: LibraryTree, node: NodeId, target: NodeId): Librar
     };
   }
 
-  const subtreeIds = new Set<string>([node.id]);
-  let grew = true;
-  while (grew) {
-    grew = false;
-    for (const f of tree.folders) {
-      if (f.parentId !== null && subtreeIds.has(f.parentId) && !subtreeIds.has(f.id)) {
-        subtreeIds.add(f.id);
-        grew = true;
-      }
-    }
-  }
+  const subtreeIds = folderSubtree(tree, node.id);
   return {
     ...tree,
     folders: tree.folders.map((f) =>
@@ -250,20 +225,7 @@ export function selectVisibleNodes(state: Pick<LibraryStoreState, 'tree' | 'filt
   if (filtered) return filtered.visible;
 
   // Walk honoring the saved expansion (10.3: children show/hide in place).
-  const out: NodeId[] = [];
-  const walkFolder = (folderId: string): void => {
-    out.push({ kind: 'folder', id: folderId });
-    if (!state.expanded[folderId]) return;
-    for (const f of state.tree.folders) if (f.parentId === folderId) walkFolder(f.id);
-    for (const c of state.tree.connections) if (c.folderId === folderId) out.push({ kind: 'connection', id: c.id });
-  };
-  for (const l of state.tree.libraries) {
-    out.push({ kind: 'library', id: l.id });
-    if (!state.expanded[l.id]) continue;
-    for (const f of state.tree.folders) if (f.libraryId === l.id && f.parentId === null) walkFolder(f.id);
-    for (const c of state.tree.connections) if (c.libraryId === l.id && c.folderId === null) out.push({ kind: 'connection', id: c.id });
-  }
-  return out;
+  return walkTree(state.tree, (id) => Boolean(state.expanded[id]));
 }
 
 /** Expansion the tree must render with: temporary while filtering, saved otherwise. */

@@ -2,6 +2,7 @@ import type { LibraryTree, NodeId, NodeKind } from '../types';
 import type { FocusAfter, TreeKey, TreeKeyOutcome, TreeKeyRule } from './ux-tree-states';
 import { TREE_KEYBOARD_RULES } from './ux-tree-states';
 import { contextMenuItems } from './tree-menu';
+import { walkTree } from './tree-walk';
 
 /**
  * Task 8.3 (Req 10.13/10.14): the tree keyboard controller — the roving
@@ -34,22 +35,8 @@ export function resolveTreeKeyRule(
 }
 
 /** Depth-first visible order honoring expansion; folders before connections. */
-export function visibleTreeOrder(tree: LibraryTree, expanded: Record<string, boolean>): NodeId[] {
-  const out: NodeId[] = [];
-  const walkFolder = (folderId: string): void => {
-    out.push({ kind: 'folder', id: folderId });
-    if (!expanded[folderId]) return;
-    for (const f of tree.folders) if (f.parentId === folderId) walkFolder(f.id);
-    for (const c of tree.connections) if (c.folderId === folderId) out.push({ kind: 'connection', id: c.id });
-  };
-  for (const l of tree.libraries) {
-    out.push({ kind: 'library', id: l.id });
-    if (!expanded[l.id]) continue;
-    for (const f of tree.folders) if (f.libraryId === l.id && f.parentId === null) walkFolder(f.id);
-    for (const c of tree.connections) if (c.libraryId === l.id && c.folderId === null) out.push({ kind: 'connection', id: c.id });
-  }
-  return out;
-}
+export const visibleTreeOrder = (tree: LibraryTree, expanded: Record<string, boolean>): NodeId[] =>
+  walkTree(tree, (id) => Boolean(expanded[id]));
 
 const sameNode = (a: NodeId, b: NodeId): boolean => a.kind === b.kind && a.id === b.id;
 
