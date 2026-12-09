@@ -9,6 +9,7 @@
 use std::ops::Range;
 
 use super::picture::{OutputPoint, OutputRect, PictureSize, SurfaceRect};
+use super::pipelines::{full_screen_pass, plane_entry, uniforms_entry};
 
 /// How YUV maps to RGB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -664,64 +665,25 @@ impl YuvConverter {
             label: Some("yuv-convert"),
             source: wgpu::ShaderSource::Wgsl(include_str!("yuv_convert.wgsl").into()),
         });
-        let plane = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("yuv-convert"),
             entries: &[
-                plane(0),
-                plane(1),
-                plane(2),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                plane_entry(0),
+                plane_entry(1),
+                plane_entry(2),
+                uniforms_entry(3),
             ],
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("yuv-convert"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("yuv-convert"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = full_screen_pass(
+            device,
+            &shader,
+            &layout,
+            "yuv-convert",
+            "fs_main",
+            target,
+            wgpu::ColorWrites::ALL,
+            Default::default(),
+        );
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("yuv-convert"),
             size: 96,
