@@ -74,7 +74,7 @@ Skills are located in `.opencode/skills/kiro-*/SKILL.md`
 
 ## Windows execution and CI policy
 - On Windows use native PowerShell/pwsh and native executables. Do not run repository commands through wsl.exe, a WSL distribution shell, Git Bash, MSYS/Cygwin bash, or wrappers that delegate to them. Inspect ambiguous wrappers before execution; cmd.exe is allowed only as native CLI plumbing when needed.
-- A Podman engine backed by WSL is allowed. Invoke it through native Podman/Docker/Dagger clients; Linux commands inside managed CI containers are allowed. This exception does not authorize direct WSL shell commands, podman machine ssh for repository work, or moving the repository/build into WSL.
+- A container engine is allowed (Podman on Linux, Docker Desktop on the Windows dev host, Podman Desktop on macOS; a Podman engine backed by WSL where it is installed). Invoke it through native Podman/Docker/Dagger clients; Linux commands inside managed CI containers are allowed. This exception does not authorize direct WSL shell commands, podman machine ssh for repository work, or moving the repository/build into WSL.
 - Docker and Docker Compose native clients may be used where already available; do not add Compose merely to run Dagger.
 - Run from the relevant repository. Honor configured caches; put Windows disposable outputs under D:/BuildArtifacts/<tool-or-project>, never a drive root. Linux engine caches stay inside the engine filesystem. Same-directory atomic staging of persisted application data is part of the storage transaction, not a disposable build cache.
 - Rust test tiers use cargo nextest run plus cargo test --doc. Nextest does not replace doctests. Keep independent test data and serialize genuine shared OS resources.

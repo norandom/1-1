@@ -68,7 +68,7 @@ _Document standards and patterns, not every dependency_
 
 
 ## Native execution and target CI
-Follow AGENTS.md Windows execution policy: native PowerShell and clients, no direct WSL/Git Bash commands. WSL-backed Podman is permitted behind native Dagger/Podman clients. Dagger owns portable/Linux pipeline logic; native Windows/macOS jobs remain explicit exceptions. CI definitions exist, but complete release E2E acceptance is still pending.
+Follow AGENTS.md Windows execution policy: native PowerShell and clients, no direct WSL/Git Bash commands. WSL-backed Podman is permitted behind native Dagger/Podman clients; the Dagger tier takes the native container client that is installed, podman or docker (Docker Desktop is the engine of the Windows dev host). Dagger owns portable/Linux pipeline logic; native Windows/macOS jobs remain explicit exceptions. CI definitions exist, but complete release E2E acceptance is still pending.
 Rust tests use pinned cargo-nextest plus cargo test --doc; nextest is tooling, not a runtime crate. Prefer existing dependencies and short compatibility spikes over new infrastructure.
 
 ## Build storage

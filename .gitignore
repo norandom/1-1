@@ -26,3 +26,6 @@ node_modules/
 dist/
 target/
 .DS_Store
+# OpenCode's OpenUltraCode plugin keeps the state of a running workflow here
+# and rewrites it whenever a tool call fails: live state, not work.
+.opencode/open-ultracode/state/
