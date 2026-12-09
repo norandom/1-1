@@ -26,7 +26,6 @@ pub mod frame_transport;
 /// only on the user's request.
 pub mod h264;
 pub mod idle_preview;
-pub mod input;
 pub mod legacy_security;
 pub mod network_metrics;
 pub(crate) mod peer_identity;
