@@ -6,7 +6,7 @@ import type {
   SessionStatus,
 } from '../types';
 import { SESSION_STATUS_TEXT, type TreeA11yNode } from './ux-tree-states';
-import { folderSubtree, walkTree } from './tree-walk';
+import { nodeName, folderSubtree, walkTree } from './tree-walk';
 
 /**
  * Task 8.3 (Req 10.3/10.4/10.14): accessible-tree derivation for the
@@ -80,12 +80,6 @@ function folderDepth(tree: LibraryTree, folderId: string): number {
     current = tree.folders.find((f) => f.id === current!.parentId);
   }
   return depth;
-}
-
-function nodeName(tree: LibraryTree, node: NodeId): string {
-  if (node.kind === 'library') return tree.libraries.find((l) => l.id === node.id)?.name ?? node.id;
-  if (node.kind === 'folder') return tree.folders.find((f) => f.id === node.id)?.name ?? node.id;
-  return tree.connections.find((c) => c.id === node.id)?.name ?? node.id;
 }
 
 function hasChildren(tree: LibraryTree, kind: NodeKind, id: string): boolean {

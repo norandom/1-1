@@ -40,3 +40,29 @@ export function folderSubtree(tree: LibraryTree, rootId: string): Set<string> {
   }
   return ids;
 }
+
+/** The node's name, or its id when the tree does not have it. */
+export function nodeName(tree: LibraryTree, node: NodeId): string {
+  if (node.kind === 'library') return tree.libraries.find((l) => l.id === node.id)?.name ?? node.id;
+  if (node.kind === 'folder') return tree.folders.find((f) => f.id === node.id)?.name ?? node.id;
+  return tree.connections.find((c) => c.id === node.id)?.name ?? node.id;
+}
+
+/** True when the tree has the node. */
+export function treeHasNode(tree: LibraryTree, node: NodeId): boolean {
+  if (node.kind === 'library') return tree.libraries.some((l) => l.id === node.id);
+  if (node.kind === 'folder') return tree.folders.some((f) => f.id === node.id);
+  return tree.connections.some((c) => c.id === node.id);
+}
+
+/** The library's name, or its id when the tree does not have it. */
+export function libraryName(tree: LibraryTree, id: string): string {
+  return tree.libraries.find((l) => l.id === id)?.name ?? id;
+}
+
+/** The names of the folders from the top down to this one; empty for an unknown folder. */
+export function folderChain(tree: LibraryTree, folderId: string): string[] {
+  const folder = tree.folders.find((f) => f.id === folderId);
+  if (!folder) return [];
+  return [...(folder.parentId ? folderChain(tree, folder.parentId) : []), folder.name];
+}

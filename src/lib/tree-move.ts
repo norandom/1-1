@@ -11,7 +11,7 @@
  */
 import type { LibraryTree, NodeId } from '../types';
 import type { MoveStatePin } from './ux-tree-states';
-import { folderSubtree } from './tree-walk';
+import { folderChain, folderSubtree, libraryName } from './tree-walk';
 
 /** The two triggers of the shared transaction (MOVE_STATE_PINS contract). */
 export type MoveTrigger = MoveStatePin['trigger'];
@@ -116,13 +116,6 @@ export function moveDestinations(tree: LibraryTree, actor: NodeId): MoveDestinat
   if (actor.kind === 'library') return []; // libraries are not movable
   const excluded = actor.kind === 'folder' ? folderSubtree(tree, actor.id) : null;
 
-  const libraryName = (id: string): string => tree.libraries.find((l) => l.id === id)?.name ?? id;
-  const folderChain = (folderId: string): string[] => {
-    const folder = tree.folders.find((f) => f.id === folderId);
-    if (!folder) return [];
-    return [...(folder.parentId ? folderChain(folder.parentId) : []), folder.name];
-  };
-
   const destinations: MoveDestination[] = tree.libraries.map((l) => ({
     node: { kind: 'library', id: l.id },
     label: `${l.name} (root)`,
@@ -131,7 +124,7 @@ export function moveDestinations(tree: LibraryTree, actor: NodeId): MoveDestinat
     if (excluded?.has(f.id)) continue;
     destinations.push({
       node: { kind: 'folder', id: f.id },
-      label: [libraryName(f.libraryId), ...folderChain(f.id)].join(' › '),
+      label: [libraryName(tree, f.libraryId), ...folderChain(tree, f.id)].join(' › '),
     });
   }
   return destinations;

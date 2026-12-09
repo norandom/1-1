@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { folderSubtree, walkTree } from '../tree-walk';
+import {
+  folderChain,
+  folderSubtree,
+  libraryName,
+  nodeName,
+  treeHasNode,
+  walkTree,
+} from '../tree-walk';
 import type { LibraryTree, NodeId } from '../../types';
 
 // lib → vms; lib → work → deep; team without folders; connections at each level.
@@ -22,6 +29,29 @@ const TREE: LibraryTree = {
   ],
 };
 const ids = (order: NodeId[]): string[] => order.map((n) => `${n.kind}:${n.id}`);
+const node = (kind: NodeId['kind'], id: string): NodeId => ({ kind, id });
+
+describe('node lookups', () => {
+  it('names a node, and an unknown node by its id', () => {
+    expect(nodeName(TREE, node('library', 'lib'))).toBe('Personal');
+    expect(nodeName(TREE, node('folder', 'deep'))).toBe('Deep');
+    expect(nodeName(TREE, node('connection', 'c-vms'))).toBe('VM');
+    expect(nodeName(TREE, node('folder', 'nope'))).toBe('nope');
+    expect(libraryName(TREE, 'team')).toBe('Team');
+    expect(libraryName(TREE, 'nope')).toBe('nope');
+  });
+
+  it('chains the folders from the top down, and nothing for an unknown folder', () => {
+    expect(folderChain(TREE, 'deep')).toEqual(['Work', 'Deep']);
+    expect(folderChain(TREE, 'nope')).toEqual([]);
+  });
+
+  it('knows whether the tree has a node', () => {
+    expect(treeHasNode(TREE, node('library', 'team'))).toBe(true);
+    expect(treeHasNode(TREE, node('connection', 'c-team'))).toBe(true);
+    expect(treeHasNode(TREE, node('folder', 'nope'))).toBe(false);
+  });
+});
 
 describe('walkTree', () => {
   it('lists every node once, a parent before its children, folders before connections', () => {

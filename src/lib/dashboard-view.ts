@@ -7,6 +7,7 @@ import type {
 } from '../types';
 import { listDescendants } from './tauri';
 import { SESSION_STATUS_TEXT } from './ux-tree-states';
+import { nodeName, treeHasNode } from './tree-walk';
 
 /**
  * Task 8.5 (Req 10.5/10.6/11.5/11.6): the pure dashboard / start-view
@@ -66,18 +67,6 @@ export function buildDashboardCards(
   });
 }
 
-function nodeExists(tree: LibraryTree, node: NodeId): boolean {
-  if (node.kind === 'library') return tree.libraries.some((l) => l.id === node.id);
-  if (node.kind === 'folder') return tree.folders.some((f) => f.id === node.id);
-  return tree.connections.some((c) => c.id === node.id);
-}
-
-function nodeName(tree: LibraryTree, node: NodeId): string {
-  if (node.kind === 'library') return tree.libraries.find((l) => l.id === node.id)?.name ?? node.id;
-  if (node.kind === 'folder') return tree.folders.find((f) => f.id === node.id)?.name ?? node.id;
-  return tree.connections.find((c) => c.id === node.id)?.name ?? node.id;
-}
-
 /**
  * `<connected> of <total> connected` over the dashboard's own cards —
  * the same TREE_AGGREGATE_STATUS_TEXT contract the tree shows.
@@ -102,7 +91,7 @@ export interface DashboardModelInput {
  */
 export function buildDashboardModel(input: DashboardModelInput): DashboardModel | null {
   const { tree, selectedNodeId: node } = input;
-  if (!node || !nodeExists(tree, node)) return null;
+  if (!node || !treeHasNode(tree, node)) return null;
 
   const cards = buildDashboardCards(input.summaries, input.statuses);
   return {
@@ -121,7 +110,7 @@ export function buildDashboardModel(input: DashboardModelInput): DashboardModel 
  * views come from the router (`/session/:id`), not from selection.
  */
 export function mainPanelFor(tree: LibraryTree, selectedNodeId: NodeId | null): MainPanelView {
-  if (selectedNodeId && nodeExists(tree, selectedNodeId)) {
+  if (selectedNodeId && treeHasNode(tree, selectedNodeId)) {
     return { view: 'dashboard', node: selectedNodeId };
   }
   return { view: 'start' };

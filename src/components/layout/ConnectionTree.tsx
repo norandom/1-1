@@ -35,6 +35,7 @@ import { useConnectionStore } from '../../stores/connectionStore';
 import { useToastStore } from '../../stores/toastStore';
 import * as tauri from '../../lib/tauri';
 import { applyTreeKey } from '../../lib/tree-keyboard';
+import { nodeName } from '../../lib/tree-walk';
 import type { TreeA11yNode, TreeKey } from '../../lib/ux-tree-states';
 import {
   buildTreeA11yNodes,
@@ -407,12 +408,6 @@ export function ConnectionTree() {
     }
   };
 
-  const nodeName = (node: NodeId): string => {
-    if (node.kind === 'library') return tree.libraries.find((l) => l.id === node.id)?.name ?? node.id;
-    if (node.kind === 'folder') return tree.folders.find((f) => f.id === node.id)?.name ?? node.id;
-    return tree.connections.find((c) => c.id === node.id)?.name ?? node.id;
-  };
-
   const duplicate = async (node: NodeId): Promise<void> => {
     try {
       // 10.19: backend copies non-secret settings into the same folder with
@@ -503,7 +498,7 @@ export function ConnectionTree() {
         setNewFolderParent(node);
         break;
       case 'rename':
-        setRenameValue(nodeName(node));
+        setRenameValue(nodeName(tree, node));
         setRenameNode(node);
         break;
     }
@@ -559,13 +554,13 @@ export function ConnectionTree() {
 
   const deleteConfirmation =
     deleteNode && deleteCounts
-      ? buildDeletionConfirmation(deleteNode.kind, nodeName(deleteNode), deleteCounts)
+      ? buildDeletionConfirmation(deleteNode.kind, nodeName(tree, deleteNode), deleteCounts)
       : null;
 
   const confirmDelete = async (): Promise<void> => {
     if (!deleteNode) return;
     const node = deleteNode;
-    const name = nodeName(node);
+    const name = nodeName(tree, node);
     try {
       let counts: DeletionCounts;
       if (node.kind === 'connection') {
@@ -762,7 +757,7 @@ export function ConnectionTree() {
         <FolderShareDialog
           key={shareNode.id}
           id={shareNode.id}
-          name={nodeName(shareNode)}
+          name={nodeName(tree, shareNode)}
           onClose={() => { setShareNode(null); focusNode(shareNode); }}
         />
       )}
@@ -770,7 +765,7 @@ export function ConnectionTree() {
         <ServerIdentityDialog
           key={identityNode.id}
           id={identityNode.id}
-          name={nodeName(identityNode)}
+          name={nodeName(tree, identityNode)}
           onClose={() => { setIdentityNode(null); focusNode(identityNode); }}
         />
       )}
@@ -821,7 +816,7 @@ export function ConnectionTree() {
       >
         <DialogContent className="max-w-sm">
           <DialogHeader>
-            <DialogTitle>Move {moveActor ? `"${nodeName(moveActor)}"` : ''}</DialogTitle>
+            <DialogTitle>Move {moveActor ? `"${nodeName(tree, moveActor)}"` : ''}</DialogTitle>
           </DialogHeader>
           <p className="text-[12px] text-[var(--color-text-muted)]">
             Choose a destination folder or library root.
@@ -870,7 +865,7 @@ export function ConnectionTree() {
       >
         <DialogContent className="max-w-sm">
           <DialogHeader>
-            <DialogTitle>Rename {renameNode ? nodeName(renameNode) : ''}</DialogTitle>
+            <DialogTitle>Rename {renameNode ? nodeName(tree, renameNode) : ''}</DialogTitle>
           </DialogHeader>
           <Input
             value={renameValue}
@@ -910,7 +905,7 @@ export function ConnectionTree() {
         <DialogContent className="max-w-sm">
           <DialogHeader>
             <DialogTitle>
-              New Folder in {newFolderParent ? nodeName(newFolderParent) : ''}
+              New Folder in {newFolderParent ? nodeName(tree, newFolderParent) : ''}
             </DialogTitle>
           </DialogHeader>
           <Input

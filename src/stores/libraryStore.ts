@@ -4,7 +4,7 @@ import type { Library, LibraryTree, LibraryStoreStatus, NodeId } from '../types'
 import * as tauri from '../lib/tauri';
 import { isWriteBlocked, RECOVERY_BLOCKED_MESSAGE } from '../lib/recovery';
 import { useToastStore } from './toastStore';
-import { folderSubtree, walkTree } from '../lib/tree-walk';
+import { folderChain, folderSubtree, libraryName, treeHasNode, walkTree } from '../lib/tree-walk';
 
 
 // Task 8.2 (Req 10.1/10.3/10.9/10.11): typed tree state for the Royal
@@ -84,13 +84,6 @@ interface LibraryStoreState {
 // ── Pure tree helpers (shared with the selectors and tests) ──────────
 
 const nodeKey = (n: NodeId): string => `${n.kind}:${n.id}`;
-
-/** True when the node exists in the tree (used to prune stale selection). */
-function treeHasNode(tree: LibraryTree, node: NodeId): boolean {
-  if (node.kind === 'library') return tree.libraries.some((l) => l.id === node.id);
-  if (node.kind === 'folder') return tree.folders.some((f) => f.id === node.id);
-  return tree.connections.some((c) => c.id === node.id);
-}
 
 const isFilterActive = (filter: string): boolean => filter.trim().length > 0;
 
@@ -248,16 +241,9 @@ export function selectNewConnectionDestination(
   const { tree, selectedNodeId: sel } = state;
   if (!sel) return null;
 
-  const libraryName = (id: string): string => tree.libraries.find((l) => l.id === id)?.name ?? id;
-  const folderChain = (folderId: string): string[] => {
-    const folder = tree.folders.find((f) => f.id === folderId);
-    if (!folder) return [];
-    return [...(folder.parentId ? folderChain(folder.parentId) : []), folder.name];
-  };
-
   if (sel.kind === 'library') {
     if (!tree.libraries.some((l) => l.id === sel.id)) return null;
-    return { libraryId: sel.id, folderId: null, label: libraryName(sel.id) };
+    return { libraryId: sel.id, folderId: null, label: libraryName(tree, sel.id) };
   }
   if (sel.kind === 'folder') {
     const folder = tree.folders.find((f) => f.id === sel.id);
@@ -265,14 +251,14 @@ export function selectNewConnectionDestination(
     return {
       libraryId: folder.libraryId,
       folderId: folder.id,
-      label: [libraryName(folder.libraryId), ...folderChain(folder.id)].join(' › '),
+      label: [libraryName(tree, folder.libraryId), ...folderChain(tree, folder.id)].join(' › '),
     };
   }
   const conn = tree.connections.find((c) => c.id === sel.id);
   if (!conn) return null;
   const label = conn.folderId
-    ? [libraryName(conn.libraryId), ...folderChain(conn.folderId)].join(' › ')
-    : libraryName(conn.libraryId);
+    ? [libraryName(tree, conn.libraryId), ...folderChain(tree, conn.folderId)].join(' › ')
+    : libraryName(tree, conn.libraryId);
   return { libraryId: conn.libraryId, folderId: conn.folderId, label };
 }
 
