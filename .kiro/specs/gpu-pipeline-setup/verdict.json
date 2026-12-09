@@ -1,0 +1,345 @@
+{
+  "receipt": "step-verdict-v1",
+  "step": "gpu-pipeline-setup",
+  "spec": "gpu-pipeline-setup",
+  "base": "95b4c699e8fb4809a9ba245867448a0ff6a75432",
+  "revision": "4d7cb0cd1bfec364bcedd25e0e9979ba4dd2b731",
+  "hashes": {
+    "scope": {
+      "src-tauri/src/renderer/avc444.rs": "5be9dcdeb006ad938ff4698c6a02400f50d11e4e",
+      "src-tauri/src/renderer/gpu.rs": "da84f571f9ef2657b66cb3cb7bad5b9db98dc402",
+      "src-tauri/src/renderer/mod.rs": "5a7037e6a6ef095042583a6bd9e2f2b0c1939de4",
+      "src-tauri/src/renderer/pipelines.rs": "fb530c5e0bfadc45828ee45a6a21879609af7cd5",
+      "src-tauri/src/renderer/yuv.rs": "5d40030ed6fae7ead5030d423c0bcaf7783bb6ca"
+    },
+    "tests": "94a2ad468535bdc56baf6dcf9754306d9b80820d5b7569be7c97f741e588aa34",
+    "declaration": "49726fd4554fe2baebcdb0f44c4e403ebb50f9a5"
+  },
+  "checks": [
+    {
+      "name": "declaration and revisions",
+      "result": "pass",
+      "detail": "base 95b4c69, step 4d7cb0c"
+    },
+    {
+      "name": "changes stay in scope",
+      "result": "pass",
+      "detail": "only scope, tests and the step's own files change"
+    },
+    {
+      "name": "pins apart from the change",
+      "result": "pass",
+      "detail": "no commit changes tests and code under test together"
+    },
+    {
+      "name": "size",
+      "result": "pass",
+      "detail": "within the declared growth"
+    },
+    {
+      "name": "state frame",
+      "result": "pass",
+      "detail": "no state write outside the declared frame, or none declared"
+    },
+    {
+      "name": "tests and fault runs",
+      "result": "pass",
+      "detail": "the project's tests pass on the base and on the step"
+    },
+    {
+      "name": "planted faults",
+      "result": "refused",
+      "detail": "src-tauri/src/renderer/gpu.rs: spawn: unnoticed faults rise from 1 to 2: #51 line 259 drop_statement, #52 line 264 drop_statement; src-tauri/src/renderer/yuv.rs: new: unnoticed faults rise from 4 to 5: #15 line 606 arg_literal:string->empty@606:38, #16 line 607 arg_literal:string->empty@607:38, #17 line 609 arg_literal:string->empty@611:16, #18 line 618 arg_literal:string->empty@620:16, #21 line 677 arg_literal:string->empty@681:12"
+    }
+  ],
+  "functions_run": {
+    "src-tauri/src/renderer/avc444.rs": [
+      "new",
+      "read",
+      "record"
+    ],
+    "src-tauri/src/renderer/gpu.rs": [
+      "draw",
+      "new",
+      "spawn"
+    ],
+    "src-tauri/src/renderer/mod.rs": [],
+    "src-tauri/src/renderer/pipelines.rs": [
+      "full_screen_pass",
+      "plane_entry",
+      "uniforms_entry"
+    ],
+    "src-tauri/src/renderer/yuv.rs": [
+      "drawn_rects",
+      "new",
+      "row_uploads",
+      "upload"
+    ]
+  },
+  "functions": [
+    {
+      "file": "src-tauri/src/renderer/avc444.rs",
+      "function": "new",
+      "before": {
+        "noticed": 17,
+        "unnoticed": 2,
+        "other": 0
+      },
+      "after": {
+        "noticed": 16,
+        "unnoticed": 2,
+        "other": 0
+      },
+      "unnoticed_before": [
+        "#22 line 120 swap_next",
+        "#27 line 123 swap:>->>=@123:22"
+      ],
+      "unnoticed_after": [
+        "#23 line 121 swap_next",
+        "#28 line 124 swap:>->>=@124:22"
+      ]
+    },
+    {
+      "file": "src-tauri/src/renderer/avc444.rs",
+      "function": "read",
+      "before": {
+        "noticed": 2,
+        "unnoticed": 2,
+        "other": 0
+      },
+      "after": {
+        "noticed": 4,
+        "unnoticed": 0,
+        "other": 0
+      },
+      "unnoticed_before": [
+        "#31 line 200 rewrite:try_expression",
+        "#34 line 202 rewrite:try_expression"
+      ],
+      "unnoticed_after": []
+    },
+    {
+      "file": "src-tauri/src/renderer/avc444.rs",
+      "function": "record",
+      "before": {
+        "noticed": 2,
+        "unnoticed": 1,
+        "other": 0
+      },
+      "after": {
+        "noticed": 3,
+        "unnoticed": 0,
+        "other": 0
+      },
+      "unnoticed_before": [
+        "#35 line 452 rewrite:try_expression"
+      ],
+      "unnoticed_after": []
+    },
+    {
+      "file": "src-tauri/src/renderer/gpu.rs",
+      "function": "draw",
+      "before": {
+        "noticed": 7,
+        "unnoticed": 3,
+        "other": 1
+      },
+      "after": {
+        "noticed": 7,
+        "unnoticed": 3,
+        "other": 1
+      },
+      "unnoticed_before": [
+        "#59 line 673 drop_statement",
+        "#60 line 679 drop_statement",
+        "#66 line 1138 rewrite:try_expression"
+      ],
+      "unnoticed_after": [
+        "#59 line 674 drop_statement",
+        "#60 line 680 drop_statement",
+        "#66 line 1119 rewrite:try_expression"
+      ]
+    },
+    {
+      "file": "src-tauri/src/renderer/gpu.rs",
+      "function": "new",
+      "before": {
+        "noticed": 7,
+        "unnoticed": 6,
+        "other": 0
+      },
+      "after": {
+        "noticed": 9,
+        "unnoticed": 4,
+        "other": 0
+      },
+      "unnoticed_before": [
+        "#53 line 487 rewrite:try_expression",
+        "#54 line 506 rewrite:try_expression",
+        "#55 line 516 rewrite:try_expression",
+        "#56 line 522 drop_statement",
+        "#57 line 527 rewrite:try_expression",
+        "#58 line 538 arg_literal:string->empty@538:19"
+      ],
+      "unnoticed_after": [
+        "#53 line 488 rewrite:try_expression",
+        "#54 line 507 rewrite:try_expression",
+        "#56 line 523 drop_statement",
+        "#58 line 539 arg_literal:string->empty@539:19"
+      ]
+    },
+    {
+      "file": "src-tauri/src/renderer/gpu.rs",
+      "function": "spawn",
+      "before": {
+        "noticed": 0,
+        "unnoticed": 2,
+        "other": 0
+      },
+      "after": {
+        "noticed": 0,
+        "unnoticed": 2,
+        "other": 0
+      },
+      "unnoticed_before": [
+        "#51 line 258 drop_statement",
+        "#52 line 263 drop_statement"
+      ],
+      "unnoticed_after": [
+        "#51 line 259 drop_statement",
+        "#52 line 264 drop_statement"
+      ]
+    },
+    {
+      "file": "src-tauri/src/renderer/pipelines.rs",
+      "function": "full_screen_pass",
+      "before": null,
+      "after": {
+        "noticed": 1,
+        "unnoticed": 0,
+        "other": 0
+      },
+      "unnoticed_before": [],
+      "unnoticed_after": []
+    },
+    {
+      "file": "src-tauri/src/renderer/pipelines.rs",
+      "function": "plane_entry",
+      "before": null,
+      "after": {
+        "noticed": 0,
+        "unnoticed": 0,
+        "other": 0
+      },
+      "unnoticed_before": [],
+      "unnoticed_after": []
+    },
+    {
+      "file": "src-tauri/src/renderer/pipelines.rs",
+      "function": "uniforms_entry",
+      "before": null,
+      "after": {
+        "noticed": 0,
+        "unnoticed": 0,
+        "other": 0
+      },
+      "unnoticed_before": [],
+      "unnoticed_after": []
+    },
+    {
+      "file": "src-tauri/src/renderer/yuv.rs",
+      "function": "drawn_rects",
+      "before": {
+        "noticed": 0,
+        "unnoticed": 0,
+        "other": 0
+      },
+      "after": {
+        "noticed": 0,
+        "unnoticed": 0,
+        "other": 0
+      },
+      "unnoticed_before": [],
+      "unnoticed_after": []
+    },
+    {
+      "file": "src-tauri/src/renderer/yuv.rs",
+      "function": "new",
+      "before": {
+        "noticed": 4,
+        "unnoticed": 4,
+        "other": 0
+      },
+      "after": {
+        "noticed": 3,
+        "unnoticed": 5,
+        "other": 0
+      },
+      "unnoticed_before": [
+        "#14 line 605 arg_literal:string->empty@605:38",
+        "#15 line 606 arg_literal:string->empty@606:38",
+        "#16 line 608 arg_literal:string->empty@610:16",
+        "#17 line 617 arg_literal:string->empty@619:16"
+      ],
+      "unnoticed_after": [
+        "#15 line 606 arg_literal:string->empty@606:38",
+        "#16 line 607 arg_literal:string->empty@607:38",
+        "#17 line 609 arg_literal:string->empty@611:16",
+        "#18 line 618 arg_literal:string->empty@620:16",
+        "#21 line 677 arg_literal:string->empty@681:12"
+      ]
+    },
+    {
+      "file": "src-tauri/src/renderer/yuv.rs",
+      "function": "row_uploads",
+      "before": {
+        "noticed": 8,
+        "unnoticed": 0,
+        "other": 0
+      },
+      "after": {
+        "noticed": 8,
+        "unnoticed": 0,
+        "other": 0
+      },
+      "unnoticed_before": [],
+      "unnoticed_after": []
+    },
+    {
+      "file": "src-tauri/src/renderer/yuv.rs",
+      "function": "upload",
+      "before": {
+        "noticed": 5,
+        "unnoticed": 0,
+        "other": 0
+      },
+      "after": {
+        "noticed": 5,
+        "unnoticed": 0,
+        "other": 0
+      },
+      "unnoticed_before": [],
+      "unnoticed_after": []
+    }
+  ],
+  "unmatched_functions": [
+    "src-tauri/src/renderer/pipelines.rs: full_screen_pass",
+    "src-tauri/src/renderer/pipelines.rs: plane_entry",
+    "src-tauri/src/renderer/pipelines.rs: uniforms_entry"
+  ],
+  "size": {
+    "tokens": [
+      18319,
+      18040
+    ],
+    "nodes": [
+      15072,
+      14819
+    ]
+  },
+  "result": "refused",
+  "reasons": [
+    "src-tauri/src/renderer/gpu.rs: spawn: unnoticed faults rise from 1 to 2: #51 line 259 drop_statement, #52 line 264 drop_statement",
+    "src-tauri/src/renderer/yuv.rs: new: unnoticed faults rise from 4 to 5: #15 line 606 arg_literal:string->empty@606:38, #16 line 607 arg_literal:string->empty@607:38, #17 line 609 arg_literal:string->empty@611:16, #18 line 618 arg_literal:string->empty@620:16, #21 line 677 arg_literal:string->empty@681:12"
+  ]
+}

@@ -30,3 +30,14 @@ own copies.
 4. The scope is smaller in tokens than before (`max_token_growth` is 0).
 5. The branch is `master`, as the project works on `master` only; landing the
    commit on `fork` is the owner's decision.
+
+**Outcome (9 December 2026).** `step check` refused the step on the planted faults
+alone; the other six checks pass, and the scope is 279 tokens smaller (18,319 to
+18,040). `YuvConverter::new` has one more unnoticed fault: the debug label
+`"yuv-convert"`, now passed to the shared helper (the kind of fault that
+protect-yuv wrote off). `spawn` in `gpu.rs` is held to one unnoticed fault by the
+ledger of 26 November and has two before and after the step, which does not change
+it. In all, 20 faults went unnoticed before the step and 16 after, of 73 each.
+Through the menu the owner decided to record the step as overridden, with that
+reason on the ledger. The test that a failed render thread reports its failure
+(`spawn`) follows after the release.
