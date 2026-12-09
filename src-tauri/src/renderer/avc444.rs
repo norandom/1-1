@@ -36,7 +36,6 @@ use ironrdp_egfx::avc444::{Avc444Layout, Yuv444Frame};
 use ironrdp_egfx::decode::DecoderError;
 
 use super::picture::{OutputPoint, OutputRect, PictureSize, SurfaceRect};
-use super::pipelines::{full_screen_pass, plane_entry, uniforms_entry};
 use super::session_picture::{GpuWait, ReadFailure, read_texture};
 use super::shared_frame::Avc444Texels;
 use super::yuv::{self, ChromaViews, PlaneError, PlaneViews, UploadedPlanes, YuvFrame};
@@ -584,19 +583,34 @@ impl Passes {
             label: Some("avc444"),
             source: wgpu::ShaderSource::Wgsl(include_str!("avc444.wgsl").into()),
         });
+        let plane = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let uniforms_entry = wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let view_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("avc444-view"),
-            entries: &[
-                plane_entry(0),
-                plane_entry(1),
-                plane_entry(2),
-                uniforms_entry(3),
-            ],
+            entries: &[plane(0), plane(1), plane(2), uniforms_entry],
         });
         let state_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("avc444-state"),
             entries: &[
-                uniforms_entry(3),
+                uniforms_entry,
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -613,16 +627,36 @@ impl Passes {
                         entry_point: &str,
                         format: wgpu::TextureFormat,
                         write_mask: wgpu::ColorWrites| {
-            full_screen_pass(
-                device,
-                &shader,
-                layout,
-                entry_point,
-                entry_point,
-                format,
-                write_mask,
-                Default::default(),
-            )
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(entry_point),
+                bind_group_layouts: &[Some(layout)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(entry_point),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry_point),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
         };
         let chroma = wgpu::ColorWrites::GREEN | wgpu::ColorWrites::BLUE;
         Self {

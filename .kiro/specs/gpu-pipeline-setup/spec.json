@@ -1,7 +1,7 @@
 {
   "feature_name": "gpu-pipeline-setup",
   "created_at": "2026-12-09T16:10:00+01:00",
-  "updated_at": "2026-12-09T19:05:00+01:00",
+  "updated_at": "2026-12-09T20:05:00+01:00",
   "language": "en",
   "phase": "implementation-complete",
   "approvals": {
@@ -19,5 +19,5 @@
     }
   },
   "ready_for_implementation": true,
-  "notes": "A reduction step of lesscode (session of 9 December 2026): one place for the pipeline setup that yuv.rs, avc444.rs and gpu.rs each wrote by hand. No design and no task list: one checked step. The owner chose the step in that session (\"Both steps\"). Outcome: step check refused it on the planted faults alone (a debug label, and the ledger's older number for spawn); through the menu the owner decided to record it as overridden, with the reason on the ledger .kiro/steps/ledger.jsonl. Landing the commits on fork is the owner's decision."
+  "notes": "A reduction step of lesscode (session of 9 December 2026): one place for the pipeline setup that yuv.rs, avc444.rs and gpu.rs each wrote by hand. No design and no task list: one checked step. The owner chose the step in that session (\"Both steps\"). Outcome: step check refused it on the planted faults alone (a debug label, and the ledger's older number for spawn); through the menu the owner decided to record it as overridden, with the reason on the ledger .kiro/steps/ledger.jsonl. Landing the commits on fork is the owner's decision. REVERTED the same day, by the owner's decision: under the skill lesscode-discovery the reduction is not useful (13 lines) and the helper adds indirection; the renderer is back to the code of 95b4c69."
 }

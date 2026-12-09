@@ -39,7 +39,6 @@ use serde::Deserialize;
 use super::display_path::*;
 use super::import::Importer;
 use super::native_layer::{Geometry, LayerTarget, SurfaceSource, Wake};
-use super::pipelines::full_screen_pass;
 use super::session_picture::{
     self, Converters, GpuWait, Imports, ReadFailure, SessionPicture, SessionPictureError,
 };
@@ -780,19 +779,39 @@ impl Frames {
                 ),
             ],
         });
-        let pipeline = full_screen_pass(
-            &device,
-            &shader,
-            &layout,
-            "native-layer",
-            "fs_main",
-            format,
-            wgpu::ColorWrites::ALL,
-            wgpu::PrimitiveState {
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("native-layer"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("native-layer"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleStrip,
                 ..Default::default()
             },
-        );
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         let sampler = |filter| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 mag_filter: filter,

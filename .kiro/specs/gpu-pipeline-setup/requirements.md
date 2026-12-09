@@ -41,3 +41,11 @@ it. In all, 20 faults went unnoticed before the step and 16 after, of 73 each.
 Through the menu the owner decided to record the step as overridden, with that
 reason on the ledger. The test that a failed render thread reports its failure
 (`spawn`) follows after the release.
+
+**Reverted (9 December 2026, through the menu).** Judged by the skill
+`lesscode-discovery`, the step does not earn its place: the family lost 135 lines,
+and the kernel, the wrapper closure and the call sites bring 122 back; the helper
+adds indirection (eight parameters, a clippy allowance, a wrapper closure). The
+skill keeps the original when the reduction is not useful. The revert puts the
+three setups back, so the renderer is again the one of `95b4c69`. The ledger entry
+stays as history.

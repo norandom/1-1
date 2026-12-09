@@ -4,7 +4,6 @@ pub mod gpu;
 pub mod import;
 pub mod native_layer;
 pub mod picture;
-pub mod pipelines;
 pub mod region;
 pub mod session_picture;
 pub mod shared_frame;
