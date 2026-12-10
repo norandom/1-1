@@ -1280,7 +1280,7 @@ pub(crate) mod tests {
             ]
         };
         #[cfg(not(windows))]
-        let unavailable = vec![NotAvailable::NotBuilt];
+        let unavailable = [NotAvailable::NotBuilt];
         for host in [GraphicsChoice::Avc420, GraphicsChoice::Avc444] {
             let codec = H264Codec::in_force(CodecPolicy::new(host)).expect("H.264");
             for library in LIBRARIES {
