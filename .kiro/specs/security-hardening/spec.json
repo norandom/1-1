@@ -1,0 +1,23 @@
+{
+  "feature_name": "security-hardening",
+  "created_at": "2026-12-10T13:53:00Z",
+  "updated_at": "2026-12-10T13:53:00Z",
+  "language": "en",
+  "phase": "tasks-generated",
+  "approvals": {
+    "requirements": {
+      "generated": true,
+      "approved": false
+    },
+    "design": {
+      "generated": true,
+      "approved": false
+    },
+    "tasks": {
+      "generated": true,
+      "approved": false
+    }
+  },
+  "ready_for_implementation": false,
+  "notes": "Created from the 2026-12-10 Sunfire Review depth scan of the whole repository (run 20261210-114506-47d12f: 17 findings, 3 high / 2 medium / 12 low). The high findings are one flow seen at three layers: the session connect path never validates the server certificate before CredSSP releases credentials (client.rs:708, peer_identity.rs:207), and the legacy key exchange is unauthenticated (legacy_security.rs:513). Legacy RDP security stays available for old-system compatibility and is hardened, not removed (Requirement 2). Requirements, design and tasks are generated but NOT yet human-approved; review each phase before implementation."
+}

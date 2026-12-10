@@ -1,0 +1,85 @@
+# Security hardening implementation plan
+
+Task 1 closes the high findings (session-path peer verification). Task 2 hardens legacy mode without removing it. Tasks 3–6 close the low findings. Task 7 is the regression gate. Each leaf is a focused implementation or test session.
+
+- [ ] 1. Verify the server before credentials on the session path
+- [ ] 1.1 Verify on the session socket before `connect_finalize`
+  - In `rdp/client.rs`, after `peer_identity::handshake`, look up the endpoint's pin (`PinStore::lookup`) and call `SignedTls::verify` (pin match or system-root chain + endpoint name) BEFORE `ironrdp_tokio::connect_finalize`; on failure return `ConnectionOutcome::Failed` with endpoint + observed fingerprint, releasing no credential and attaching no share.
+  - Fixtures: self-signed MITM endpoint refuses credentials; CA-chain-valid endpoint connects; pinned endpoint accepts exactly the pinned key.
+  - _Boundary: rdp/client.rs connect seam_
+  - _Requirements: 1.1, 1.2, 1.5_
+- [ ] 1.2 Re-verify on every reconnect
+  - The reconnect loop in `rdp/session.rs` goes through the same connect path, so verification reruns per socket; pin mismatch ends the session with a distinct error.
+  - Test: scripted server that rotates its key between attempts; second attempt fails closed.
+  - _Boundary: rdp/session.rs reconnect loop_
+  - _Depends: 1.1_
+  - _Requirements: 1.4_
+- [ ] 1.3 Surface the review flow from verification failures
+  - The failure error and the session details name the endpoint and fingerprint and point to `review_server_identity`; confirming there stores the pin and the next attempt accepts it.
+  - Test: review → confirm → connect succeeds; cancel leaves prior trust unchanged.
+  - _Boundary: commands/peer_identity.rs + identity dialog_
+  - _Depends: 1.1_
+  - _Requirements: 1.3, 1.6_
+- [ ] 2. Harden legacy mode (kept for old systems)
+- [ ] 2.1 Offer only 128-bit RC4 in the legacy exchange
+  - `Method::OFFERED` becomes `128BIT` only; if the server selects 40/56-bit, refuse with an explanation. Keep the FIPS refusal.
+  - Tests: method matrix 40/56/128/FIPS.
+  - _Boundary: rdp/legacy_security.rs_
+  - _Requirements: 2.2_
+- [ ] 2.2 Pin the legacy server key
+  - Extend the pin store to v2 records with `kind: "tls-spki" | "legacy-rsa"` (v1 files read as tls-spki); fingerprint = SHA-256 over modulus+exponent as presented. Review/confirm flow confirms legacy keys for the endpoint; rotation refuses credentials.
+  - Tests: v1 file migration, unknown kind inert, legacy pin confirm/rotate.
+  - _Boundary: rdp/peer_identity/pins.rs + commands/peer_identity.rs_
+  - _Depends: 1.3_
+  - _Requirements: 2.3, 2.5_
+- [ ] 2.3 Gate legacy autologon on a confirmed pin
+  - In legacy mode, `autologon` is true only when a confirmed legacy pin exists for the endpoint; otherwise connect without autologon (server login screen), no shares, warning shown. Keep shares withheld in legacy regardless.
+  - Tests: pin present → autologon; pin absent → no autologon; key changed → refuse credentials.
+  - _Boundary: rdp/client.rs build_connector_config + rdp/legacy_security.rs_
+  - _Depends: 2.2_
+  - _Requirements: 2.4, 2.7_
+- [ ] 2.4 Persistent legacy indicator in the session UI
+  - While a legacy session runs, the session chrome shows "Legacy security — weak encryption" (plus pin-verified state); the connect-time warning text stays.
+  - _Boundary: src/components/session/ + SessionInfo_
+  - _Depends: 2.3_
+  - _Requirements: 2.1, 2.6_
+- [ ] 3. Harden the webview
+- [ ] 3.1 Set a CSP in tauri.conf.json
+  - `app.security.csp`: `default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'`. Verify the dev and built app render and function with no console CSP violations.
+  - _Boundary: src-tauri/tauri.conf.json_
+  - _Requirements: 3.1_
+- [ ] 3.2 Remove the unused `get_connection_password` command
+  - Remove the command from `commands/connection.rs`, its registration in `lib.rs`, and the wrapper in `src/lib/tauri.ts`; grep proves no caller. `has_saved_password` stays.
+  - _Boundary: commands + lib.rs + src/lib/tauri.ts_
+  - _Requirements: 3.2, 3.3_
+- [ ] 4. Confine shared folders against traversal
+- [ ] 4.1 Normalize and confine remote drive paths
+  - In `rdp/folder_share.rs` (and the unix/worker backends), normalize each server path: reject absolute paths, drive letters, `..`; resolve handle-relative under the bound grant root; rename destinations checked the same way; unknown/outside-root → the same denial result as other denials (no existence oracle).
+  - Tests: `..`, `%2e`-style encoded traversal, absolute, rename destination, symlink swap inside root.
+  - _Boundary: rdp/folder_share.rs, folder_share/unix.rs, worker.rs_
+  - _Requirements: 4.1, 4.2, 4.3, 4.4_
+- [ ] 5. Clamp server-controlled sizes
+- [ ] 5.1 Clamp announced desktop size before allocation
+  - In `rdp/session.rs` (initial connect and reactivation paths) clamp width/height to 8192×8192 with checked arithmetic before `DecodedImage`/framebuffer allocation; `rdp/display.rs` mock frame uses checked/saturating sizing and refuses above the cap.
+  - Tests: 8192×8192 ok, u32::MAX rejected, overflow cannot wrap.
+  - _Boundary: rdp/session.rs, rdp/display.rs_
+  - _Requirements: 5.1, 5.2, 5.4_
+- [ ] 5.2 Answer unknown drive device ids without work
+  - `folder_share/unix.rs` device-id routing returns a protocol error for unknown ids without per-request allocation or filesystem I/O.
+  - _Boundary: rdp/folder_share/unix.rs_
+  - _Requirements: 5.3, 5.4_
+- [ ] 6. Validate colorAccent everywhere
+- [ ] 6.1 Rust-side validation
+  - `store/connections.rs` validates `colorAccent` on create/update/import (`#rgb|#rrggbb|#rrggbbaa`), storing null otherwise; `parse_rdp_file` and command-line import paths included.
+  - _Boundary: store/connections.rs_
+  - _Requirements: 6.1, 6.3_
+- [ ] 6.2 Frontend validation before render
+  - `src/types.ts` + `ConnectionForm.tsx`/`QuickConnect.tsx` apply the same rule to the stored value before using it in `style`.
+  - _Boundary: src/types.ts, connection form components_
+  - _Depends: 6.1_
+  - _Requirements: 6.2, 6.3_
+- [ ] 7. Regression gate
+  - Run `cargo nextest run`, `cargo test --doc`, `npx vitest run`, `npx tsc --noEmit`, `cargo clippy -- -D warnings`, `cargo fmt --check`; then re-run the Sunfire Review scan and confirm the 3 high + 2 medium findings are closed and the low findings of tasks 3–6 are closed.
+  - _Boundary: whole repo_
+  - _Depends: 1, 2, 3, 4, 5, 6_
+  - _Requirements: all_
