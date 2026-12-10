@@ -1,0 +1,51 @@
+# Probe for task 9.1 of spec rdp-h264-zero-copy: the macOS system H.264
+# decoder (VideoToolbox, a synchronous decompression session with
+# IOSurface-backed NV12 output), one picture per access unit, each plane as
+# a Metal texture wrapped through wgpu's Metal backend and sampled, and
+# equality with Cisco's pictures.
+#
+# Not part of the app: its own workspace and lock file, built with its own
+# target directory (see README.md). `wgpu` is the app's version (31.0.1);
+# Cisco's OpenH264 2.7.0 is loaded at run time from the app's data folder
+# through the same checked loader the app uses (`OpenH264API::from_blob_path`).
+# VideoToolbox, CoreMedia and CoreVideo are C frameworks for which objc2
+# publishes no bindings (the design's `objc2-video-toolbox` does not exist
+# on crates.io); the probe declares the functions it calls itself, and
+# links the frameworks that ship with macOS. `objc2-metal` makes the two
+# plane textures, `objc2-io-surface` names the IOSurface.
+
+[package]
+name = "probe-macos-vt-h264"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+log = "0.4"
+pollster = "0.4"
+# Cisco's OpenH264 loaded at run time from the app's data folder, through
+# the same checked loader the app uses (`OpenH264API::from_blob_path`).
+openh264 = { version = "=0.9.10", default-features = false, features = ["libloading"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "=31.0.1", default-features = false, features = ["std", "metal", "wgsl"] }
+objc2 = "0.6"
+objc2-io-surface = { version = "0.3", default-features = false, features = ["std", "objc2", "IOSurfaceTypes"] }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std",
+    "MTLAllocation",
+    "MTLDevice",
+    "MTLPixelFormat",
+    "MTLResource",
+    "MTLTexture",
+    "objc2-io-surface",
+] }
+
+# As the app's package: no debug info and no incremental state in dev builds.
+[profile.dev]
+debug = 0
+incremental = false
