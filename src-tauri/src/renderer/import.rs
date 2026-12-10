@@ -3,9 +3,9 @@
 //!
 //! One import per platform, each in a module of its own: a shared NV12
 //! texture on DX12 (Windows, task 8.3), the planes of an IOSurface on Metal
-//! (macOS, task 9.3), a DMA-BUF on Vulkan (Linux, task 10.2). Until tasks
-//! 9.3 and 10.2 those two answer [`ImportError::NotSupported`], and the
-//! render thread converts the surface's download instead (`SessionPicture`).
+//! (macOS, task 9.3), a DMA-BUF on Vulkan (Linux, task 10.2). Until task
+//! 10.2 Linux answers [`ImportError::NotSupported`], and the render thread
+//! converts the surface's download instead (`SessionPicture`).
 //!
 //! The render thread imports, converts and submits a surface in one pass;
 //! the views live for the conversion's call, which submits before it
@@ -42,23 +42,24 @@ pub enum ImportError {
     /// The surface has no handle the layer could open (a stand-in surface).
     #[error("the decoder's picture has no handle the layer can open")]
     NoHandle,
-    /// This platform's import is not built yet (tasks 9.3 and 10.2).
+    /// This platform's import is not built yet (task 10.2).
     #[cfg_attr(
-        all(windows, not(test)),
+        all(not(test), any(windows, target_os = "macos")),
         expect(
             dead_code,
-            reason = "the DX12 import is built (task 8.3); macOS and Linux answer this until \
-                      tasks 9.3 and 10.2"
+            reason = "the DX12 import (task 8.3) and the Metal one (task 9.3) are built; \
+                      Linux answers this until task 10.2"
         )
     )]
     #[error("the layer cannot import decoder pictures on this platform yet")]
     NotSupported,
     /// A plane's texture is smaller than the picture needs.
     #[cfg_attr(
-        not(any(test, windows)),
+        all(not(test), target_os = "linux"),
         expect(
             dead_code,
-            reason = "the imports of tasks 9.3 and 10.2 build checked planes"
+            reason = "the imports of tasks 8.3, 9.3 and 10.2 build checked planes; \
+                      Linux answers this until task 10.2"
         )
     )]
     #[error(
@@ -70,6 +71,20 @@ pub enum ImportError {
         texture: (u32, u32),
         needed: (u32, u32),
     },
+    /// Windows and macOS: the layer's device was made without NV12
+    /// textures (`TEXTURE_FORMAT_NV12`, see [`features`]).
+    #[cfg(any(windows, target_os = "macos"))]
+    #[error("the layer's GPU device was made without NV12 textures")]
+    NoNv12,
+    /// macOS: the layer's device or queue is not on Metal.
+    #[cfg(target_os = "macos")]
+    #[error("the layer's GPU device does not run on Metal")]
+    NotMetal,
+    /// macOS: Metal made no texture of the IOSurface's planes, or wgpu
+    /// refused the wrapped picture; the reason is in the log.
+    #[cfg(target_os = "macos")]
+    #[error("the decoder's picture did not wrap as Metal planes (the log has its reason)")]
+    NotWrapped,
     /// Windows: the layer's device or queue is not on DX12.
     #[cfg(windows)]
     #[error("the layer's GPU device does not run on DX12")]
@@ -89,11 +104,6 @@ pub enum ImportError {
         .size.width, .size.height
     )]
     WrongTexture { size: PictureSize },
-    /// Windows: the layer's device was made without NV12 textures
-    /// (`TEXTURE_FORMAT_NV12`, see [`features`]).
-    #[cfg(windows)]
-    #[error("the layer's GPU device was made without NV12 textures")]
-    NoNv12,
     /// Windows: wgpu refused the opened texture or its plane views; its
     /// reason is in the log.
     #[cfg(windows)]
@@ -137,10 +147,11 @@ impl ImportedPlanes {
     /// [`ImportError::TooSmall`] for the first plane whose texture is too
     /// small.
     #[cfg_attr(
-        not(any(test, windows)),
+        all(not(test), target_os = "linux"),
         expect(
             dead_code,
-            reason = "the imports of tasks 9.3 and 10.2 build checked planes"
+            reason = "the imports of tasks 8.3, 9.3 and 10.2 build checked planes; \
+                      Linux answers this until task 10.2"
         )
     )]
     pub fn new(
@@ -188,11 +199,12 @@ fn check_plane(
 }
 
 /// The device features the imports use, of those `adapter` offers: NV12
-/// textures on Windows, which the DX12 import wraps a decoder's picture as.
-/// The layer's device asks for them (`gpu::Renderer::new`); a device without
-/// them renders as before, and its imports fail (`ImportError::NoNv12`).
+/// textures on Windows and macOS, which the imports wrap a decoder's
+/// picture as. The layer's device asks for them (`gpu::Renderer::new`); a
+/// device without them renders as before, and its imports fail
+/// (`ImportError::NoNv12`).
 pub fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    let used = if cfg!(windows) {
+    let used = if cfg!(any(windows, target_os = "macos")) {
         wgpu::Features::TEXTURE_FORMAT_NV12
     } else {
         wgpu::Features::empty()
@@ -202,7 +214,8 @@ pub fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
 
 /// What the imports opened on one device and keep between pictures: on
 /// Windows each pool texture and fence of the decoders, opened once
-/// (`dx12::Opened`, task 8.3); nothing on macOS and Linux yet.
+/// (`dx12::Opened`, task 8.3); the Metal import opens nothing it keeps,
+/// each picture wrapped as it comes; nothing on Linux yet.
 #[derive(Debug, Default)]
 pub struct Opened {
     #[cfg(windows)]
@@ -219,8 +232,8 @@ impl Opened {
     /// # Errors
     ///
     /// [`ImportError::NoHandle`] for a surface without a handle; otherwise
-    /// the platform's failure: [`ImportError::NotSupported`] on macOS and
-    /// Linux until tasks 9.3 and 10.2.
+    /// the platform's failure: [`ImportError::NotSupported`] on Linux
+    /// until task 10.2.
     pub fn import(
         &self,
         device: &wgpu::Device,
