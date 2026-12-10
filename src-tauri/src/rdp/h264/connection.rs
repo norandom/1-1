@@ -856,15 +856,17 @@ pub(crate) mod tests {
 
     // rdp-h264-zero-copy task 7.2 (requirements 3.4, 5.1, 7.2): with the
     // platform's hook, which reports "not available" for these adapters
-    // (none, or an unnamed one; on macOS and Linux for every adapter until
-    // tasks 9.2 and 10.1), and with any hook that cannot make a decoder, the
-    // search gives what the search before step 2 gives, for every host,
-    // library and condition: the same codecs, decoder, details and picture
-    // path. Task 7.3: where no copy would have been the path, the reason
-    // says why there is no hardware decoder, and with no other decoder
-    // either the details say why neither is there. The hook is asked exactly
-    // where the conditions make no copy the path. Windows with a named
-    // adapter: the next test.
+    // (none, or an unnamed one; on Linux for every adapter until task
+    // 10.1), and with any hook that cannot make a decoder, the search
+    // gives what the search before step 2 gives, for every host, library
+    // and condition: the same codecs, decoder, details and picture path.
+    // Where the platform makes one (macOS's VideoToolbox decoder, task
+    // 9.2, for an unnamed adapter), the search takes the hardware path
+    // instead. Task 7.3: where no copy would have been the path, the
+    // reason says why there is no hardware decoder, and with no other
+    // decoder either the details say why neither is there. The hook is
+    // asked exactly where the conditions make no copy the path. Windows
+    // with a named adapter: the next test.
     #[test]
     fn a_hardware_decoder_that_cannot_be_made_leaves_the_search_as_before() {
         let mut tried = 0;
@@ -887,16 +889,45 @@ pub(crate) mod tests {
                         cisco(library, &loaded),
                         conditions,
                     );
-                    let platform_says = |adapter| {
-                        hardware::platform_decoder(adapter)
-                            .err()
-                            .expect("no decoder for these adapters")
-                    };
-                    assert_eq!(
-                        summary(&with_platform),
-                        as_before(&before, absent(conditions, codec, platform_says)),
-                        "{case}"
-                    );
+                    // The platform's hook as this build answers it: "not
+                    // available" for an adapter it cannot find a decoder
+                    // for, or a decoder (macOS's VideoToolbox decoder,
+                    // task 9.2, for an unnamed adapter). Where it cannot
+                    // make one, the search is as before; where it makes
+                    // one, the search takes the hardware path, the
+                    // platform's decoder in force.
+                    let platform = |adapter| hardware::platform_decoder(adapter).err();
+                    match codec.map(|codec| conditions.hardware_search(codec)) {
+                        Some(HardwareSearch::Try(adapter)) if platform(adapter).is_none() => {
+                            let hardware = summary(&with_platform);
+                            assert_eq!(
+                                hardware
+                                    .1
+                                    .as_ref()
+                                    .map(|(kind, name)| (*kind, name.clone())),
+                                Some(("hardware", "VideoToolbox H.264 (hardware)".to_owned())),
+                                "{case}, the platform's decoder in force"
+                            );
+                            assert_eq!(hardware.0, CodecPolicy::new(host), "{case}");
+                            assert_eq!(
+                                hardware.2,
+                                Some(H264Details::Decoder(
+                                    "VideoToolbox H.264 (hardware)".to_owned()
+                                )),
+                                "{case}"
+                            );
+                        }
+                        _ => assert_eq!(
+                            summary(&with_platform),
+                            as_before(
+                                &before,
+                                absent(conditions, codec, |adapter| {
+                                    platform(adapter).expect("no decoder for these adapters")
+                                })
+                            ),
+                            "{case}"
+                        ),
+                    }
                     assert_eq!(
                         summary(&unavailable),
                         as_before(

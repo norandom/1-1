@@ -26,10 +26,11 @@ pub enum Picture {
     /// end of the render thread's pass that drew it from its download, or,
     /// imported, once the GPU has done the submit that read it (task 8.3).
     #[cfg_attr(
-        not(any(test, windows)),
+        all(not(test), target_os = "linux"),
         expect(
             dead_code,
-            reason = "the hardware decoders of tasks 9.2 and 10.1 yield surfaces"
+            reason = "the Windows (task 8.2) and macOS (task 9.2) decoders yield surfaces; \
+                      the VA-API decoder of task 10.1 will"
         )
     )]
     Surface(Box<dyn DecoderSurface>),
@@ -117,7 +118,6 @@ pub enum SurfaceHandle {
     /// macOS: an NV12 IOSurface, its planes wrapped as Metal textures (task
     /// 9.3).
     #[cfg(target_os = "macos")]
-    #[expect(dead_code, reason = "the macOS decoder of task 9.2 makes them")]
     IoSurface(super::import::metal::IoSurfaceNv12),
     /// Linux: an NV12 DMA-BUF, its planes imported on the layer's Vulkan
     /// device (task 10.2).
@@ -142,10 +142,11 @@ const _: () = {
 pub enum PictureError {
     /// The decoder's reason.
     #[cfg_attr(
-        not(any(test, windows)),
+        all(not(test), target_os = "linux"),
         expect(
             dead_code,
-            reason = "the hardware decoders of tasks 9.2 and 10.1 download"
+            reason = "the Windows (task 8.2) and macOS (task 9.2) decoders download; \
+                      the VA-API decoder of task 10.1 will"
         )
     )]
     #[error("the decoder's picture was not downloaded: {0}")]

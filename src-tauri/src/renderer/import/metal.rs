@@ -22,14 +22,19 @@ use crate::renderer::picture::PictureSize;
 /// buffer, retained until dropped. The IOSurface knows its size, which is at
 /// least the surface's visible size. The decoder's surface (task 9.2) keeps
 /// the pixel buffer alive besides.
-#[expect(dead_code, reason = "the macOS decoder of task 9.2 makes them")]
 #[derive(Debug)]
 pub struct IoSurfaceNv12 {
+    /// The IOSurface itself: the handle's reason to exist is keeping it
+    /// alive for the render thread, whose import (task 9.3) wraps its
+    /// planes as Metal textures.
+    #[expect(
+        dead_code,
+        reason = "the handle holds the IOSurface for task 9.3's import, which reads it"
+    )]
     surface: Retained<IOSurface>,
 }
 
 impl IoSurfaceNv12 {
-    #[expect(dead_code, reason = "the macOS decoder of task 9.2 makes them")]
     pub fn new(surface: Retained<IOSurface>) -> Self {
         Self { surface }
     }
