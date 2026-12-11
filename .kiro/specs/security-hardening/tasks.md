@@ -38,7 +38,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Boundary: VerifiedTls and IdentityRefusal_
   - _Depends: 1.1_
   - _Requirements: 1.2, 1.3, 1.5, 1.11, 2.6_
-- [ ] 2.2 Check the identity on the session path before sign-in
+- [x] 2.2 Check the identity on the session path before sign-in
   - An attempt receives what it may trust, the saved identity or the error of reading it together with the folder grants, in place of the grants alone
   - Unreadable identities refuse the attempt before a socket opens; a refused identity ends the attempt with a typed outcome, before the drive channel is decided and before sign-in begins
   - The folder attachment takes the accepted connection, and the unverified release of the stream is removed

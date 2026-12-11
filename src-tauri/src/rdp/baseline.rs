@@ -1145,6 +1145,18 @@ async fn smoke_host(
         ConnectionOutcome::RealSessionLegacy { .. } => {
             unreachable!("the smoke measures TLS sessions; no smoke host is set to legacy security")
         }
+        ConnectionOutcome::IdentityRefused(refusal) => {
+            let reason = refusal.to_string();
+            if report.error.is_none() {
+                report.error = Some(reason.clone());
+            }
+            eprintln!("SMOKE host{n}: connect REFUSED: {reason}");
+            notable_taken.extend(std::mem::take(&mut *notable.lock().expect("notable lock")));
+            codec_taken.extend(std::mem::take(&mut *codecs.lock().expect("codecs lock")));
+            report.negotiation_lines = notable_taken;
+            report.codec_negotiation_lines = codec_taken;
+            return report;
+        }
         ConnectionOutcome::Failed(reason) => {
             if report.error.is_none() {
                 report.error = Some(reason.clone());
@@ -1246,6 +1258,12 @@ async fn smoke_host(
                 Err(_) => "shutdown-encode-failed".into(),
             };
             cycle2.insert("shutdown".into(), serde_json::json!(shutdown));
+        }
+        ConnectionOutcome::IdentityRefused(refusal) => {
+            cycle2.insert(
+                "outcome".into(),
+                serde_json::json!(format!("identity refused: {refusal}")),
+            );
         }
         ConnectionOutcome::Failed(reason) => {
             cycle2.insert(

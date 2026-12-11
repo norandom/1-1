@@ -274,7 +274,7 @@ pub(crate) type AttemptFn = Arc<
             Option<&'a str>,
             u32,
             u32,
-            Vec<crate::store::share_grants::ShareGrant>,
+            crate::rdp::client::ConnectionTrust,
             &'a crate::rdp::h264::connection::DecoderSource,
             crate::renderer::display_path::Showing,
             Option<std::sync::Weak<SharedFrame>>,
@@ -292,7 +292,7 @@ fn attempt_connection<'a>(
     password: Option<&'a str>,
     width: u32,
     height: u32,
-    share: Vec<crate::store::share_grants::ShareGrant>,
+    trust: crate::rdp::client::ConnectionTrust,
     h264: &'a crate::rdp::h264::connection::DecoderSource,
     display: crate::renderer::display_path::Showing,
     store: Option<std::sync::Weak<SharedFrame>>,
@@ -303,7 +303,7 @@ fn attempt_connection<'a>(
         password,
         width,
         height,
-        share,
+        trust,
         h264.as_ref(),
         display,
         store,
@@ -326,6 +326,11 @@ pub(crate) fn connect_through(
 ) -> ConnectFn {
     Arc::new(move |config, password, width, height| {
         let share = shares(&config.id);
+        // Task 2.3 wires `IdentitySource` per attempt; until then pass "nothing confirmed".
+        let trust = crate::rdp::client::ConnectionTrust {
+            identity: Ok(crate::rdp::peer_identity::SavedIdentity::None),
+            share,
+        };
         let h264 = Arc::clone(&h264);
         let display = display();
         let store = store.clone();
@@ -337,7 +342,7 @@ pub(crate) fn connect_through(
                 password.as_deref(),
                 width,
                 height,
-                share,
+                trust,
                 &h264,
                 display,
                 store,
@@ -476,7 +481,7 @@ mod share_source_tests {
                       _: Option<&str>,
                       _: u32,
                       _: u32,
-                      _: Vec<crate::store::share_grants::ShareGrant>,
+                      _: crate::rdp::client::ConnectionTrust,
                       _: &crate::rdp::h264::connection::DecoderSource,
                       _: crate::renderer::display_path::Showing,
                       _: Option<std::sync::Weak<SharedFrame>>,
@@ -1575,6 +1580,13 @@ impl SessionActor {
                 SessionTransport::Local(framed),
                 codec_policy,
             )),
+            ConnectionOutcome::IdentityRefused(refusal) => {
+                let reason = refusal.to_string();
+                self.state = SessionState::Error(reason.clone());
+                self.last_error = Some(reason);
+                self.publish_info();
+                return;
+            }
             ConnectionOutcome::Failed(reason) => {
                 self.state = SessionState::Error(reason.clone());
                 self.last_error = Some(reason);
@@ -2966,6 +2978,10 @@ impl SessionActor {
                     SessionTransport::Local(framed),
                     codec_policy,
                 )),
+                ConnectionOutcome::IdentityRefused(refusal) => {
+                    self.last_error = Some(refusal.to_string());
+                    continue;
+                }
                 ConnectionOutcome::Failed(reason) => {
                     self.last_error = Some(reason);
                     continue;

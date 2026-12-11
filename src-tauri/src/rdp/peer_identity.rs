@@ -214,10 +214,6 @@ pub(crate) struct VerifiedTls<S> {
 
 impl<S> VerifiedTls<S> {
     /// Whether this connection presents the key a folder was granted for.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "consumed by folder_share::attach in task 2.2")
-    )]
     pub(crate) fn presents(&self, pin: &ConfirmedPin) -> bool {
         self.observed == pin.0
     }
@@ -228,22 +224,6 @@ impl<S> VerifiedTls<S> {
 
     pub(crate) fn into_parts(self) -> (TlsStream<S>, Vec<u8>) {
         (self.stream, self.server_public_key)
-    }
-}
-
-/// This proof borrows the observed identity from a completed TLS connection.
-pub(crate) struct VerifiedPeer<'a>(&'a ObservedPeer);
-
-impl VerifiedPeer<'_> {
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "used when a share or credential test requires trust"
-        )
-    )]
-    pub(crate) fn identity(&self) -> &ObservedPeer {
-        self.0
     }
 }
 
@@ -337,28 +317,7 @@ async fn load_native_roots() -> io::Result<RootCertStore> {
 }
 
 impl<S> SignedTls<S> {
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "temporarily retained for session/share callers until task 2.2"
-        )
-    )]
-    pub(crate) async fn verify(&self, pin: Option<&ConfirmedPin>) -> io::Result<VerifiedPeer<'_>> {
-        if let Some(pin) = pin {
-            if self.observed != pin.0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "server identity changed",
-                ));
-            }
-            return Ok(VerifiedPeer(&self.observed));
-        }
-        let roots = load_native_roots().await?;
-        self.verify_chain(&roots)
-    }
-
-    fn verify_chain(&self, roots: &RootCertStore) -> io::Result<VerifiedPeer<'_>> {
+    fn verify_chain(&self, roots: &RootCertStore) -> io::Result<()> {
         let (leaf, intermediates) = self
             .stream
             .get_ref()
@@ -380,7 +339,7 @@ impl<S> SignedTls<S> {
         .map_err(io::Error::other)?;
         rustls::client::verify_server_name(&certificate, &self.observed.endpoint.name)
             .map_err(io::Error::other)?;
-        Ok(VerifiedPeer(&self.observed))
+        Ok(())
     }
 
     /// For tests elsewhere: the identity this connection presented.
@@ -388,15 +347,12 @@ impl<S> SignedTls<S> {
     pub(crate) fn observed(&self) -> &ObservedPeer {
         &self.observed
     }
-
-    pub(crate) fn into_parts(self) -> (TlsStream<S>, Vec<u8>) {
-        (self.stream, self.server_public_key)
-    }
 }
 
 /// Establish possession of the leaf key before deciding whether the endpoint is
-/// trusted. This permits an ordinary desktop on a self-signed host and a
-/// credential-free review of that host. Only `SignedTls::verify` issues proof.
+/// trusted. Only `SignedTls::into_verified` releases the TLS stream for
+/// credentials or shares; discovery shuts the stream down without sending
+/// application data.
 #[derive(Debug)]
 struct SignatureVerifier(WebPkiSupportedAlgorithms);
 

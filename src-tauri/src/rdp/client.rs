@@ -99,6 +99,13 @@ pub type TlsFramed = TokioFramed<ironrdp_tls::TlsStream<MeasuredStream<TcpStream
 pub type LegacyFramed =
     TokioFramed<crate::rdp::legacy_security::LegacyStream<MeasuredStream<TcpStream>>>;
 
+/// What one attempt may trust. Replaces the `share` parameter of `AttemptFn`
+/// and of `attempt_rdp_connection_with_share`.
+pub(crate) struct ConnectionTrust {
+    pub(crate) identity: std::io::Result<peer_identity::SavedIdentity>,
+    pub(crate) share: Vec<crate::store::share_grants::ShareGrant>,
+}
+
 /// Outcome of the RDP connection attempt.
 pub enum ConnectionOutcome {
     /// Real IronRDP connection established.
@@ -140,6 +147,8 @@ pub enum ConnectionOutcome {
     /// Explicit synthetic session; never returned by the production connector.
     #[cfg(any(test, feature = "test-support"))]
     Synthetic,
+    /// The server's identity was not accepted. Nothing was released.
+    IdentityRefused(peer_identity::IdentityRefusal),
     /// Connection failed; reason provided.
     Failed(String),
 }
@@ -389,7 +398,10 @@ pub async fn attempt_rdp_connection(
         password,
         width,
         height,
-        Vec::new(),
+        ConnectionTrust {
+            identity: Ok(peer_identity::SavedIdentity::None),
+            share: Vec::new(),
+        },
         &|| Err(NotOffered::NotInstalled),
         crate::renderer::display_path::Showing {
             path: crate::renderer::display_path::Path::Canvas,
@@ -513,7 +525,7 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     password: Option<&str>,
     width: u32,
     height: u32,
-    share: Vec<crate::store::share_grants::ShareGrant>,
+    trust: ConnectionTrust,
     find_decoder: &FindDecoder,
     display: crate::renderer::display_path::Showing,
     store: Option<std::sync::Weak<crate::renderer::shared_frame::SharedFrame>>,
@@ -526,6 +538,16 @@ pub(crate) async fn attempt_rdp_connection_with_share(
         Ok(target) => target,
         Err(e) => return ConnectionOutcome::Failed(format!("Invalid RDP endpoint: {e}")),
     };
+    let saved_identity = match trust.identity {
+        Ok(saved) => saved,
+        Err(error) => {
+            let endpoint = peer_identity::endpoint_key(&target.endpoint);
+            let refusal = peer_identity::IdentityRefusal::StoreUnreadable { endpoint };
+            log::warn!("{refusal} ({error})");
+            return ConnectionOutcome::IdentityRefused(refusal);
+        }
+    };
+    let share = trust.share;
     let tcp_stream = match tcp_connect(&target).await {
         Ok(s) => s,
         Err(e) => {
@@ -623,6 +645,8 @@ pub(crate) async fn attempt_rdp_connection_with_share(
 
     let network_counters = std::sync::Arc::new(NetworkCounters::default());
     if config.host_profile.security == crate::store::connections::SecurityLayer::Legacy {
+        // Task 3.3 enforces legacy trust against `saved_identity`.
+        let _ = saved_identity;
         return finish_legacy_connection(
             config,
             connector,
@@ -659,15 +683,23 @@ pub(crate) async fn attempt_rdp_connection_with_share(
         Ok(Err(e)) => return ConnectionOutcome::Failed(format!("TLS upgrade failed: {e}")),
         Err(_) => return ConnectionOutcome::Failed("TLS upgrade timed out".to_string()),
     };
-    // An ordinary desktop permits self-signed hosts. Consumers of authenticated
-    // identity call SignedTls::verify before releasing credentials or a share.
+    // Verify the server's identity on this TLS connection before deciding
+    // folder shares or releasing credentials via CredSSP/NLA.
+    let verified = match tls.into_verified(&saved_identity).await {
+        Ok(verified) => verified,
+        Err(refusal) => {
+            log::warn!("{refusal}");
+            return ConnectionOutcome::IdentityRefused(refusal);
+        }
+    };
     // The drive channel is decided here, before the channel list is sent.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let share_status = if share.is_empty() {
         Vec::new()
     } else {
         let (rdpdr, statuses) =
-            crate::rdp::folder_share::attach::drive_channel(&tls, &target.endpoint, share).await;
+            crate::rdp::folder_share::attach::drive_channel(&verified, &target.endpoint, share)
+                .await;
         if let Some(rdpdr) = rdpdr {
             connector.attach_static_channel(rdpdr);
             // Windows starts drive redirection only when the audio channel is
@@ -691,7 +723,7 @@ pub(crate) async fn attempt_rdp_connection_with_share(
             status
         })
         .collect();
-    let (tls_stream, server_public_key) = tls.into_parts();
+    let (tls_stream, server_public_key) = verified.into_parts();
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
     let mut tls_framed = TokioFramed::new(tls_stream);
 
@@ -1273,5 +1305,273 @@ mod tests {
             );
             assert_eq!(explicit.bitmap.unwrap().codecs, bitmap.codecs);
         }
+    }
+
+    async fn accept_one_tls_client(
+        listener: &tokio::net::TcpListener,
+    ) -> tokio_rustls::server::TlsStream<TcpStream> {
+        use ironrdp_pdu::nego::{
+            ConnectionConfirm, ConnectionRequest, ResponseFlags, SecurityProtocol,
+        };
+        use ironrdp_pdu::x224::X224;
+        use rustls::crypto::ring;
+        use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+        use rustls::sign::{CertifiedKey, SingleCertAndKey};
+        use rustls::{ServerConfig, version};
+        use tokio::io::AsyncWriteExt as _;
+        use tokio_rustls::TlsAcceptor;
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut framed = TokioFramed::new(stream);
+        let (_, request) = framed.read_pdu().await.unwrap();
+        let X224(_req) = ironrdp_core::decode::<X224<ConnectionRequest>>(&request).unwrap();
+        let (mut stream, leftover) = framed.into_inner();
+        assert!(leftover.is_empty());
+        let response = X224(ConnectionConfirm::Response {
+            flags: ResponseFlags::empty(),
+            protocol: SecurityProtocol::HYBRID,
+        });
+        stream
+            .write_all(&ironrdp_core::encode_vec(&response).unwrap())
+            .await
+            .unwrap();
+
+        let provider = std::sync::Arc::new(ring::default_provider());
+        let key = provider
+            .key_provider
+            .load_private_key(PrivatePkcs8KeyDer::from(peer_identity::tests::OTHER_KEY).into())
+            .unwrap();
+        let resolver = SingleCertAndKey::from(CertifiedKey::new(
+            vec![CertificateDer::from(peer_identity::tests::SELF_SIGNED)],
+            key,
+        ));
+        let mut tls_config = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(std::sync::Arc::new(resolver));
+        tls_config.send_tls13_tickets = 0;
+        TlsAcceptor::from(std::sync::Arc::new(tls_config))
+            .accept(stream)
+            .await
+            .unwrap()
+    }
+
+    fn test_tls_host_config(port: u16) -> ConnectionConfig {
+        serde_json::from_value(serde_json::json!({
+            "id": "tls-host",
+            "name": "TLS Host",
+            "host": "127.0.0.1",
+            "port": port,
+            "username": "alice",
+            "createdAt": "2026-12-11T00:00:00Z",
+            "updatedAt": "2026-12-11T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    async fn run_test_tls_attempt(
+        config: &ConnectionConfig,
+        trust: ConnectionTrust,
+    ) -> ConnectionOutcome {
+        attempt_rdp_connection_with_share(
+            config,
+            Some("super-secret-password"),
+            1024,
+            768,
+            trust,
+            &|| Err(NotOffered::NotInstalled),
+            crate::renderer::display_path::Showing {
+                path: crate::renderer::display_path::Path::Canvas,
+                adapter: crate::renderer::display_path::RenderAdapter::NotYet,
+            },
+            None,
+            HostDecoder::Usable,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_self_signed_tls_host_receives_no_byte_after_handshake() {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let mut tls = accept_one_tls_client(&listener).await;
+            let mut buf = [0u8; 64];
+            tls.read(&mut buf).await.unwrap()
+        });
+
+        let config = test_tls_host_config(port);
+        let outcome = run_test_tls_attempt(
+            &config,
+            ConnectionTrust {
+                identity: Ok(peer_identity::SavedIdentity::None),
+                share: Vec::new(),
+            },
+        )
+        .await;
+
+        assert_eq!(server_task.await.unwrap(), 0, "zero application bytes sent");
+        match outcome {
+            ConnectionOutcome::IdentityRefused(peer_identity::IdentityRefusal::Unconfirmed {
+                endpoint,
+                kind,
+                observed_fingerprint,
+            }) => {
+                assert_eq!(endpoint, format!("127.0.0.1:{port}"));
+                assert_eq!(kind, peer_identity::KeyKind::TlsSpki);
+                assert!(observed_fingerprint.starts_with("SHA256:"));
+            }
+            ConnectionOutcome::IdentityRefused(refusal) => {
+                panic!("expected Unconfirmed refusal, got IdentityRefused({refusal})")
+            }
+            ConnectionOutcome::Failed(reason) => {
+                panic!("expected Unconfirmed refusal, got Failed({reason})")
+            }
+            _ => panic!("expected Unconfirmed refusal, got another outcome"),
+        }
+    }
+
+    fn self_signed_spki_sha256() -> [u8; 32] {
+        use sha2::{Digest as _, Sha256};
+        use x509_cert::der::{Decode as _, Encode as _};
+
+        let cert = x509_cert::Certificate::from_der(peer_identity::tests::SELF_SIGNED).unwrap();
+        let spki = cert
+            .tbs_certificate()
+            .subject_public_key_info()
+            .to_der()
+            .unwrap();
+        Sha256::digest(spki).into()
+    }
+
+    #[tokio::test]
+    async fn confirmed_self_signed_tls_host_proceeds_to_sign_in() {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let mut tls = accept_one_tls_client(&listener).await;
+            let mut buf = [0u8; 64];
+            let bytes = tls.read(&mut buf).await.unwrap();
+            drop(tls);
+            bytes
+        });
+
+        let spki_sha256 = self_signed_spki_sha256();
+        let target = ConnectionTarget::new("127.0.0.1", port).unwrap();
+        let pin =
+            peer_identity::ConfirmedPin::from_operator_confirmation(peer_identity::ObservedPeer {
+                endpoint: target.endpoint,
+                spki_sha256,
+            });
+
+        let config = test_tls_host_config(port);
+        let outcome = run_test_tls_attempt(
+            &config,
+            ConnectionTrust {
+                identity: Ok(peer_identity::SavedIdentity::Tls(pin)),
+                share: Vec::new(),
+            },
+        )
+        .await;
+
+        assert!(
+            server_task.await.unwrap() > 0,
+            "confirmed host should proceed into CredSSP/NLA sign-in"
+        );
+        assert!(
+            !matches!(outcome, ConnectionOutcome::IdentityRefused(_)),
+            "confirmed host must not fail as IdentityRefused"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_tls_host_with_share_grant_builds_no_drive_channel() {
+        use tokio::io::AsyncReadExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("shared");
+        std::fs::create_dir(&root).unwrap();
+        let (volume_id, directory_file_id) = crate::rdp::folder_share::identity_of(&root);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let mut tls = accept_one_tls_client(&listener).await;
+            let mut buf = [0u8; 64];
+            tls.read(&mut buf).await.unwrap()
+        });
+
+        let grant = crate::store::share_grants::ShareGrant {
+            profile_id: "tls-host".into(),
+            endpoint: format!("127.0.0.1:{port}"),
+            spki_sha256: self_signed_spki_sha256(),
+            root_path: root.clone(),
+            volume_id,
+            directory_file_id,
+            share_name: "Work".into(),
+            mode: crate::store::share_grants::ShareMode::ReadOnly,
+            revision: uuid::Uuid::new_v4(),
+        };
+
+        let config = test_tls_host_config(port);
+        let outcome = run_test_tls_attempt(
+            &config,
+            ConnectionTrust {
+                identity: Ok(peer_identity::SavedIdentity::None),
+                share: vec![grant],
+            },
+        )
+        .await;
+
+        assert_eq!(server_task.await.unwrap(), 0);
+        assert!(matches!(
+            outcome,
+            ConnectionOutcome::IdentityRefused(peer_identity::IdentityRefusal::Unconfirmed { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn unreadable_identity_store_refuses_before_opening_socket() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(AtomicBool::new(false));
+        let saw_accept = std::sync::Arc::clone(&accepted);
+        let guard = tokio::spawn(async move {
+            if listener.accept().await.is_ok() {
+                saw_accept.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let config = test_tls_host_config(port);
+        let outcome = run_test_tls_attempt(
+            &config,
+            ConnectionTrust {
+                identity: Err(std::io::Error::other("corrupt pin store")),
+                share: Vec::new(),
+            },
+        )
+        .await;
+        guard.abort();
+
+        assert!(
+            !accepted.load(Ordering::SeqCst),
+            "socket must never open when saved identities are unreadable"
+        );
+        assert_eq!(
+            match outcome {
+                ConnectionOutcome::IdentityRefused(refusal) => Some(refusal),
+                _ => None,
+            },
+            Some(peer_identity::IdentityRefusal::StoreUnreadable {
+                endpoint: format!("127.0.0.1:{port}"),
+            })
+        );
     }
 }

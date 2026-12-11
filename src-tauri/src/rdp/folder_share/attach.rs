@@ -12,7 +12,7 @@ use super::channel::DriveChannel;
 use super::status::{ShareState, ShareStatusCell};
 use super::worker::{Limits, WorkerBackend};
 use super::{ShareBackend, ShareRoot};
-use crate::rdp::peer_identity::{self, ConfirmedPin, Endpoint, ObservedPeer, SignedTls};
+use crate::rdp::peer_identity::{self, ConfirmedPin, Endpoint, ObservedPeer, VerifiedTls};
 use crate::store::share_grants::{ShareGrant, ShareMode};
 use ironrdp_rdpdr::Rdpdr;
 use ironrdp_rdpdr::backend::RdpdrBackend;
@@ -71,7 +71,7 @@ impl std::fmt::Display for NotOffered {
 /// The connection's drive channel, if any folder qualifies, and each
 /// folder's status in grant order.
 pub(crate) async fn drive_channel<S>(
-    tls: &SignedTls<S>,
+    tls: &VerifiedTls<S>,
     endpoint: &Endpoint,
     grants: Vec<ShareGrant>,
 ) -> (Option<DriveChannel>, Vec<ShareStatusCell>) {
@@ -80,7 +80,7 @@ pub(crate) async fn drive_channel<S>(
     let mut verified = Vec::new();
     for (index, grant) in grants.into_iter().enumerate() {
         let device_id = FIRST_SHARE_DEVICE_ID + index as u32;
-        match verify(tls, endpoint, &grant).await {
+        match verify(tls, endpoint, &grant) {
             Ok(()) => verified.push((device_id, grant, statuses[index].clone())),
             Err(reason) => leave_out(&grant, &statuses[index], reason),
         }
@@ -104,8 +104,8 @@ fn leave_out(grant: &ShareGrant, status: &ShareStatusCell, reason: NotOffered) {
     status.set(reason.state());
 }
 
-async fn verify<S>(
-    tls: &SignedTls<S>,
+fn verify<S>(
+    tls: &VerifiedTls<S>,
     endpoint: &Endpoint,
     grant: &ShareGrant,
 ) -> Result<(), NotOffered> {
@@ -116,10 +116,11 @@ async fn verify<S>(
         endpoint: endpoint.clone(),
         spki_sha256: grant.spki_sha256,
     });
-    tls.verify(Some(&reviewed))
-        .await
-        .map(drop)
-        .map_err(|_| NotOffered::IdentityChanged)
+    if tls.presents(&reviewed) {
+        Ok(())
+    } else {
+        Err(NotOffered::IdentityChanged)
+    }
 }
 
 /// A folder bound for this connection, kept until the worker ends.

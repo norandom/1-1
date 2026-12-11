@@ -104,7 +104,10 @@ async fn trusted_chain_checks_dns_and_ip_sans_and_returns_der_spki() {
         let tls = fixture(&destination, SERVER, SERVER_KEY, &version::TLS12)
             .await
             .unwrap();
-        let verified = tls.verify_chain(&fixture_roots()).unwrap();
+        let verified = tls
+            .into_verified_with_roots(&SavedIdentity::None, Some(&fixture_roots()))
+            .await
+            .unwrap();
         assert_eq!(verified.identity().spki_sha256, HASH);
         assert_eq!(verified.identity().endpoint, destination);
     }
@@ -122,7 +125,11 @@ async fn trusted_chain_checks_dns_and_ip_sans_and_returns_der_spki() {
         let tls = fixture(&endpoint(host, 3389), SERVER, SERVER_KEY, &version::TLS13)
             .await
             .unwrap();
-        assert!(tls.verify_chain(&fixture_roots()).is_err());
+        assert!(
+            tls.into_verified_with_roots(&SavedIdentity::None, Some(&fixture_roots()))
+                .await
+                .is_err()
+        );
     }
 }
 
@@ -142,12 +149,22 @@ async fn confirmed_pin_requires_same_host_port_and_signed_key_on_each_socket() {
     let first = fixture(&destination, SELF_SIGNED, OTHER_KEY, &version::TLS13)
         .await
         .unwrap();
-    assert!(first.verify_chain(&fixture_roots()).is_err());
-    let pin = ConfirmedPin::from_operator_confirmation(first.observed);
+    let observed = first.observed().clone();
+    assert!(
+        first
+            .into_verified_with_roots(&SavedIdentity::None, Some(&fixture_roots()))
+            .await
+            .is_err()
+    );
+    let pin = ConfirmedPin::from_operator_confirmation(observed);
     let next = fixture(&destination, SELF_SIGNED, OTHER_KEY, &version::TLS12)
         .await
         .unwrap();
-    assert!(next.verify(Some(&pin)).await.is_ok());
+    assert!(
+        next.into_verified(&SavedIdentity::Tls(pin.clone()))
+            .await
+            .is_ok()
+    );
 
     for other in [
         endpoint("other.example.test", 3389),
@@ -156,12 +173,21 @@ async fn confirmed_pin_requires_same_host_port_and_signed_key_on_each_socket() {
         let tls = fixture(&other, SELF_SIGNED, OTHER_KEY, &version::TLS13)
             .await
             .unwrap();
-        assert!(tls.verify(Some(&pin)).await.is_err());
+        assert!(
+            tls.into_verified(&SavedIdentity::Tls(pin.clone()))
+                .await
+                .is_err()
+        );
     }
     let rotated = fixture(&destination, SERVER, SERVER_KEY, &version::TLS13)
         .await
         .unwrap();
-    assert!(rotated.verify(Some(&pin)).await.is_err());
+    assert!(
+        rotated
+            .into_verified(&SavedIdentity::Tls(pin))
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -176,7 +202,11 @@ async fn discovery_negotiates_without_identity_then_closes_without_application_d
     let next = fixture(&destination, SELF_SIGNED, OTHER_KEY, &version::TLS13)
         .await
         .unwrap();
-    assert!(next.verify_chain(&fixture_roots()).is_err());
+    assert!(
+        next.into_verified_with_roots(&SavedIdentity::None, Some(&fixture_roots()))
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -285,11 +315,18 @@ async fn review_confirms_self_signed_key_for_a_fresh_socket_and_rejects_rotation
     let next = fixture(&destination, SELF_SIGNED, OTHER_KEY, &version::TLS13)
         .await
         .unwrap();
-    next.verify(Some(&pin)).await.unwrap();
+    next.into_verified(&SavedIdentity::Tls(pin.clone()))
+        .await
+        .unwrap();
     let rotated = fixture(&destination, SERVER, SERVER_KEY, &version::TLS13)
         .await
         .unwrap();
-    assert!(rotated.verify(Some(&pin)).await.is_err());
+    assert!(
+        rotated
+            .into_verified(&SavedIdentity::Tls(pin))
+            .await
+            .is_err()
+    );
     assert!(
         reopened
             .lookup(&endpoint("another.test", port))

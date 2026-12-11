@@ -34,6 +34,7 @@ async fn legacy_security_reaches_the_sign_in_screen() {
             network_counters,
             ..
         } => (connection_result, framed, network_counters),
+        ConnectionOutcome::IdentityRefused(refusal) => panic!("identity refused: {refusal}"),
         ConnectionOutcome::Failed(reason) => panic!("connection failed: {reason}"),
         _ => panic!("not a legacy session"),
     };

@@ -247,7 +247,7 @@ impl Hosted {
                       _: Option<&str>,
                       _: u32,
                       _: u32,
-                      _: Vec<crate::store::share_grants::ShareGrant>,
+                      _: crate::rdp::client::ConnectionTrust,
                       _: &crate::rdp::h264::connection::DecoderSource,
                       display: crate::renderer::display_path::Showing,
                       store: Option<std::sync::Weak<SharedFrame>>,
