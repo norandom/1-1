@@ -86,7 +86,7 @@ pub(crate) fn host_endpoint_key(host: &str, port: u16) -> Option<String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum KeyKind {
+pub enum KeyKind {
     TlsSpki,
     LegacyRsa,
 }
@@ -121,7 +121,7 @@ pub(crate) struct ObservedPeer {
     pub(crate) spki_sha256: [u8; 32],
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConfirmedPin(ObservedPeer);
 
 impl ConfirmedPin {
@@ -133,6 +133,101 @@ impl ConfirmedPin {
     /// The confirmed key, to show its fingerprint.
     pub(crate) fn spki_sha256(&self) -> [u8; 32] {
         self.0.spki_sha256
+    }
+}
+
+/// Why a connection refused the server's identity before any credential or share was released.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "cause",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum IdentityRefusal {
+    /// No identity is confirmed and the certificate is not valid for the address.
+    Unconfirmed {
+        endpoint: String,
+        kind: KeyKind,
+        observed_fingerprint: String,
+    },
+    /// An identity is confirmed and the server presented another key, or a key of the other kind.
+    Changed {
+        endpoint: String,
+        kind: KeyKind,
+        observed_fingerprint: Option<String>,
+        confirmed_fingerprint: Option<String>,
+    },
+    /// The saved identities could not be read.
+    StoreUnreadable { endpoint: String },
+}
+
+impl std::fmt::Display for IdentityRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unconfirmed {
+                endpoint,
+                observed_fingerprint,
+                ..
+            } => write!(
+                f,
+                "Server identity for {endpoint} is not confirmed yet (presented {observed_fingerprint})."
+            ),
+            Self::Changed {
+                endpoint,
+                observed_fingerprint,
+                confirmed_fingerprint,
+                ..
+            } => match (observed_fingerprint, confirmed_fingerprint) {
+                (Some(observed), Some(confirmed)) => write!(
+                    f,
+                    "Server identity for {endpoint} changed (presented {observed}, confirmed {confirmed})."
+                ),
+                (Some(observed), None) => write!(
+                    f,
+                    "Server identity for {endpoint} does not match the saved identity (presented {observed})."
+                ),
+                (None, Some(confirmed)) => write!(
+                    f,
+                    "Server identity for {endpoint} uses a different key kind than the confirmed identity ({confirmed})."
+                ),
+                (None, None) => write!(
+                    f,
+                    "Server identity for {endpoint} does not match the saved identity."
+                ),
+            },
+            Self::StoreUnreadable { endpoint } => write!(
+                f,
+                "Could not read saved server identities for {endpoint}; refusing connection."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for IdentityRefusal {}
+
+/// A TLS stream whose server identity has been verified against `SavedIdentity`.
+pub(crate) struct VerifiedTls<S> {
+    stream: TlsStream<S>,
+    server_public_key: Vec<u8>,
+    observed: ObservedPeer,
+}
+
+impl<S> VerifiedTls<S> {
+    /// Whether this connection presents the key a folder was granted for.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "consumed by folder_share::attach in task 2.2")
+    )]
+    pub(crate) fn presents(&self, pin: &ConfirmedPin) -> bool {
+        self.observed == pin.0
+    }
+
+    pub(crate) fn identity(&self) -> &ObservedPeer {
+        &self.observed
+    }
+
+    pub(crate) fn into_parts(self) -> (TlsStream<S>, Vec<u8>) {
+        (self.stream, self.server_public_key)
     }
 }
 
@@ -158,12 +253,95 @@ pub(crate) struct SignedTls<S> {
     observed: ObservedPeer,
 }
 
+impl<S: AsyncRead + AsyncWrite + Unpin> SignedTls<S> {
+    pub(crate) async fn into_verified(
+        self,
+        saved: &SavedIdentity,
+    ) -> Result<VerifiedTls<S>, IdentityRefusal> {
+        self.into_verified_with_roots(saved, None).await
+    }
+
+    async fn into_verified_with_roots(
+        mut self,
+        saved: &SavedIdentity,
+        test_roots: Option<&RootCertStore>,
+    ) -> Result<VerifiedTls<S>, IdentityRefusal> {
+        let endpoint = endpoint_key(&self.observed.endpoint);
+        let observed_fp = fingerprint(&self.observed.spki_sha256);
+        let accepted = match saved {
+            SavedIdentity::Tls(pin) => {
+                if self.observed == pin.0 {
+                    Ok(())
+                } else {
+                    Err(IdentityRefusal::Changed {
+                        endpoint,
+                        kind: KeyKind::TlsSpki,
+                        observed_fingerprint: Some(observed_fp),
+                        confirmed_fingerprint: Some(fingerprint(&pin.spki_sha256())),
+                    })
+                }
+            }
+            SavedIdentity::Legacy(legacy_key) => Err(IdentityRefusal::Changed {
+                endpoint,
+                kind: KeyKind::TlsSpki,
+                observed_fingerprint: Some(observed_fp),
+                confirmed_fingerprint: Some(fingerprint(&legacy_key.0)),
+            }),
+            SavedIdentity::Unknown => Err(IdentityRefusal::Changed {
+                endpoint,
+                kind: KeyKind::TlsSpki,
+                observed_fingerprint: Some(observed_fp),
+                confirmed_fingerprint: None,
+            }),
+            SavedIdentity::None => {
+                let chain_ok = match test_roots {
+                    Some(roots) => self.verify_chain(roots).is_ok(),
+                    None => match load_native_roots().await {
+                        Ok(roots) => self.verify_chain(&roots).is_ok(),
+                        Err(_) => false,
+                    },
+                };
+                if chain_ok {
+                    Ok(())
+                } else {
+                    Err(IdentityRefusal::Unconfirmed {
+                        endpoint,
+                        kind: KeyKind::TlsSpki,
+                        observed_fingerprint: observed_fp,
+                    })
+                }
+            }
+        };
+        match accepted {
+            Ok(()) => Ok(VerifiedTls {
+                stream: self.stream,
+                server_public_key: self.server_public_key,
+                observed: self.observed,
+            }),
+            Err(refusal) => {
+                let _ = self.stream.shutdown().await;
+                Err(refusal)
+            }
+        }
+    }
+}
+
+async fn load_native_roots() -> io::Result<RootCertStore> {
+    tokio::task::spawn_blocking(|| {
+        let mut roots = RootCertStore::empty();
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        roots
+    })
+    .await
+    .map_err(io::Error::other)
+}
+
 impl<S> SignedTls<S> {
     #[cfg_attr(
         not(test),
         allow(
             dead_code,
-            reason = "used when a share or credential test requires trust"
+            reason = "temporarily retained for session/share callers until task 2.2"
         )
     )]
     pub(crate) async fn verify(&self, pin: Option<&ConfirmedPin>) -> io::Result<VerifiedPeer<'_>> {
@@ -176,13 +354,7 @@ impl<S> SignedTls<S> {
             }
             return Ok(VerifiedPeer(&self.observed));
         }
-        let roots = tokio::task::spawn_blocking(|| {
-            let mut roots = RootCertStore::empty();
-            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-            roots
-        })
-        .await
-        .map_err(io::Error::other)?;
+        let roots = load_native_roots().await?;
         self.verify_chain(&roots)
     }
 
@@ -389,14 +561,37 @@ async fn discover_on_stream<S: AsyncRead + AsyncWrite + Unpin + Send + Sync>(
         } => (),
         _ => return Err(io::Error::other("server did not select TLS")),
     }
-    let mut tls = handshake(take_upgrade_stream(framed)?, endpoint).await?;
-    let trusted = match trust {
-        None => Ok(()),
-        Some(pin) => tls.verify(pin).await.map(|_| ()),
-    };
-    tls.stream.shutdown().await?;
-    trusted?;
-    Ok(tls.observed)
+    let tls = handshake(take_upgrade_stream(framed)?, endpoint).await?;
+    match trust {
+        None => {
+            let SignedTls {
+                mut stream,
+                observed,
+                ..
+            } = tls;
+            stream.shutdown().await?;
+            Ok(observed)
+        }
+        Some(pin) => {
+            let saved = match pin {
+                Some(pin) => SavedIdentity::Tls(pin.clone()),
+                None => SavedIdentity::None,
+            };
+            let verified = tls
+                .into_verified(&saved)
+                .await
+                .map_err(|refusal| match refusal {
+                    IdentityRefusal::Changed { .. } => {
+                        io::Error::new(io::ErrorKind::PermissionDenied, refusal.to_string())
+                    }
+                    other => io::Error::other(other.to_string()),
+                })?;
+            let observed = verified.identity().clone();
+            let (mut stream, _) = verified.into_parts();
+            stream.shutdown().await?;
+            Ok(observed)
+        }
+    }
 }
 
 #[cfg(test)]

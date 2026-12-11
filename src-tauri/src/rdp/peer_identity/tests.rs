@@ -306,3 +306,207 @@ async fn review_confirms_self_signed_key_for_a_fresh_socket_and_rejects_rotation
     assert!(!profile.contains(&review.observed_fingerprint));
     assert!(!profile.contains("spki"));
 }
+
+#[tokio::test]
+async fn into_verified_enforces_pin_exclusively_or_chain_and_name_and_reports_refusal() {
+    let destination = endpoint("desktop.example.test", 3389);
+    let roots = fixture_roots();
+
+    // 1. Self-signed without a pin -> Unconfirmed
+    let self_signed = fixture(&destination, SELF_SIGNED, OTHER_KEY, &version::TLS13)
+        .await
+        .unwrap();
+    let self_signed_fp = fingerprint(&self_signed.observed().spki_sha256);
+    let self_signed_pin = ConfirmedPin::from_operator_confirmation(self_signed.observed().clone());
+    assert_eq!(
+        self_signed
+            .into_verified_with_roots(&SavedIdentity::None, Some(&roots))
+            .await
+            .err(),
+        Some(IdentityRefusal::Unconfirmed {
+            endpoint: "desktop.example.test:3389".into(),
+            kind: KeyKind::TlsSpki,
+            observed_fingerprint: self_signed_fp.clone(),
+        })
+    );
+
+    // 2. CA-valid for the name without a pin -> accepted
+    let ca_valid = fixture(&destination, SERVER, SERVER_KEY, &version::TLS13)
+        .await
+        .unwrap();
+    let ca_hash = ca_valid.observed().spki_sha256;
+    let ca_fp = fingerprint(&ca_hash);
+    let verified_ca = ca_valid
+        .into_verified_with_roots(&SavedIdentity::None, Some(&roots))
+        .await
+        .unwrap();
+    assert_eq!(verified_ca.identity().spki_sha256, ca_hash);
+    assert_eq!(verified_ca.identity().endpoint, destination);
+    let (_, credssp_key) = verified_ca.into_parts();
+    assert!(!credssp_key.is_empty());
+
+    // 3. CA-valid for another name -> Unconfirmed
+    let wrong_name = fixture(
+        &endpoint("wrong.example.test", 3389),
+        SERVER,
+        SERVER_KEY,
+        &version::TLS13,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        wrong_name
+            .into_verified_with_roots(&SavedIdentity::None, Some(&roots))
+            .await
+            .err(),
+        Some(IdentityRefusal::Unconfirmed {
+            endpoint: "wrong.example.test:3389".into(),
+            kind: KeyKind::TlsSpki,
+            observed_fingerprint: ca_fp.clone(),
+        })
+    );
+
+    // 4. Matching pin (self-signed, without consulting roots) -> accepted
+    let pinned_tls = fixture(&destination, SELF_SIGNED, OTHER_KEY, &version::TLS12)
+        .await
+        .unwrap();
+    let verified_pinned = pinned_tls
+        .into_verified(&SavedIdentity::Tls(self_signed_pin.clone()))
+        .await
+        .unwrap();
+    assert!(verified_pinned.presents(&self_signed_pin));
+    assert_eq!(
+        verified_pinned.identity().spki_sha256,
+        self_signed_pin.spki_sha256()
+    );
+
+    // 5. Pin with a CA-valid other key -> Changed (pin overrides CA)
+    let ca_other = fixture(&destination, SERVER, SERVER_KEY, &version::TLS13)
+        .await
+        .unwrap();
+    assert_eq!(
+        ca_other
+            .into_verified_with_roots(&SavedIdentity::Tls(self_signed_pin.clone()), Some(&roots))
+            .await
+            .err(),
+        Some(IdentityRefusal::Changed {
+            endpoint: "desktop.example.test:3389".into(),
+            kind: KeyKind::TlsSpki,
+            observed_fingerprint: Some(ca_fp.clone()),
+            confirmed_fingerprint: Some(self_signed_fp.clone()),
+        })
+    );
+
+    // 6. Pin mismatch by host or port -> Changed
+    for other in [
+        endpoint("other.example.test", 3389),
+        endpoint("desktop.example.test", 3390),
+    ] {
+        let tls = fixture(&other, SELF_SIGNED, OTHER_KEY, &version::TLS13)
+            .await
+            .unwrap();
+        assert_eq!(
+            tls.into_verified(&SavedIdentity::Tls(self_signed_pin.clone()))
+                .await
+                .err(),
+            Some(IdentityRefusal::Changed {
+                endpoint: endpoint_key(&other),
+                kind: KeyKind::TlsSpki,
+                observed_fingerprint: Some(self_signed_fp.clone()),
+                confirmed_fingerprint: Some(self_signed_fp.clone()),
+            })
+        );
+    }
+
+    // 7. Legacy entry on TLS connection -> Changed with both fingerprints
+    let legacy_key = LegacyKeyId([0x42; 32]);
+    let tls_with_legacy_pin = fixture(&destination, SERVER, SERVER_KEY, &version::TLS13)
+        .await
+        .unwrap();
+    assert_eq!(
+        tls_with_legacy_pin
+            .into_verified(&SavedIdentity::Legacy(legacy_key))
+            .await
+            .err(),
+        Some(IdentityRefusal::Changed {
+            endpoint: "desktop.example.test:3389".into(),
+            kind: KeyKind::TlsSpki,
+            observed_fingerprint: Some(ca_fp.clone()),
+            confirmed_fingerprint: Some(fingerprint(&legacy_key.0)),
+        })
+    );
+
+    // 8. Unknown entry on TLS connection -> Changed with no confirmed fingerprint
+    let tls_with_unknown_pin = fixture(&destination, SERVER, SERVER_KEY, &version::TLS13)
+        .await
+        .unwrap();
+    assert_eq!(
+        tls_with_unknown_pin
+            .into_verified(&SavedIdentity::Unknown)
+            .await
+            .err(),
+        Some(IdentityRefusal::Changed {
+            endpoint: "desktop.example.test:3389".into(),
+            kind: KeyKind::TlsSpki,
+            observed_fingerprint: Some(ca_fp),
+            confirmed_fingerprint: None,
+        })
+    );
+}
+
+#[test]
+fn identity_refusal_serializes_camel_case_and_displays_endpoint_and_fingerprints() {
+    let unconfirmed = IdentityRefusal::Unconfirmed {
+        endpoint: "host.example:3389".into(),
+        kind: KeyKind::TlsSpki,
+        observed_fingerprint: "SHA256:obs".into(),
+    };
+    let json = serde_json::to_value(&unconfirmed).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "cause": "unconfirmed",
+            "endpoint": "host.example:3389",
+            "kind": "tls-spki",
+            "observedFingerprint": "SHA256:obs"
+        })
+    );
+    let text = unconfirmed.to_string();
+    assert!(text.contains("host.example:3389"));
+    assert!(text.contains("SHA256:obs"));
+
+    let changed = IdentityRefusal::Changed {
+        endpoint: "host.example:3389".into(),
+        kind: KeyKind::LegacyRsa,
+        observed_fingerprint: Some("SHA256:new".into()),
+        confirmed_fingerprint: Some("SHA256:old".into()),
+    };
+    let json = serde_json::to_value(&changed).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "cause": "changed",
+            "endpoint": "host.example:3389",
+            "kind": "legacy-rsa",
+            "observedFingerprint": "SHA256:new",
+            "confirmedFingerprint": "SHA256:old"
+        })
+    );
+    let text = changed.to_string();
+    assert!(text.contains("host.example:3389"));
+    assert!(text.contains("SHA256:new"));
+    assert!(text.contains("SHA256:old"));
+
+    let unreadable = IdentityRefusal::StoreUnreadable {
+        endpoint: "host.example:3389".into(),
+    };
+    let json = serde_json::to_value(&unreadable).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "cause": "storeUnreadable",
+            "endpoint": "host.example:3389"
+        })
+    );
+    assert!(unreadable.to_string().contains("host.example:3389"));
+}

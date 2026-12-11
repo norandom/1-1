@@ -29,7 +29,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Requirements: 6.1, 6.2_
 
 - [ ] 2. The server proves its identity on the session's TLS connection
-- [ ] 2.1 Release the TLS stream only for an accepted identity
+- [x] 2.1 Release the TLS stream only for an accepted identity
   - After the handshake the connection is accepted by chain and name when nothing is confirmed, and only by the confirmed key when one is; a confirmed legacy or unknown entry refuses a TLS connection as changed
   - A refusal states the address, the kind, the presented fingerprint and, for a change, the confirmed one, and its text holds no credential
   - The accepted connection gives out the stream and the CredSSP key; the credential test and the trusted discovery move to it with their behaviour unchanged

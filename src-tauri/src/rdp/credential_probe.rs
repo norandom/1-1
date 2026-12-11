@@ -154,12 +154,16 @@ async fn collect_evidence(
     let tls = peer_identity::handshake_with_key_log(stream, &target.endpoint, None)
         .await
         .map_err(|_| ProbeReason::Negotiation)?;
-    let proof = tls
-        .verify(pin)
+    let saved = match pin {
+        Some(pin) => peer_identity::SavedIdentity::Tls(pin.clone()),
+        None => peer_identity::SavedIdentity::None,
+    };
+    let verified = tls
+        .into_verified(&saved)
         .await
         .map_err(|_| ProbeReason::UntrustedPeer)?;
-    let name = ServerName::new(proof.identity().endpoint.name.to_str().into_owned());
-    let (tls_stream, public_key) = tls.into_parts();
+    let name = ServerName::new(verified.identity().endpoint.name.to_str().into_owned());
+    let (tls_stream, public_key) = verified.into_parts();
     let (sequence, request) = CredsspSequence::init(
         credentials,
         connector.config.domain.as_deref(),
