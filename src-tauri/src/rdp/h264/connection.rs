@@ -856,17 +856,31 @@ pub(crate) mod tests {
 
     // rdp-h264-zero-copy task 7.2 (requirements 3.4, 5.1, 7.2): with the
     // platform's hook, which reports "not available" for these adapters
-    // (none, or an unnamed one; on Linux for every adapter until task
+    // (none, or an unnamed one; on Linux for every named one, and for the
+    // unnamed one where GStreamer or a VA-API device is missing, task
     // 10.1), and with any hook that cannot make a decoder, the search
     // gives what the search before step 2 gives, for every host, library
     // and condition: the same codecs, decoder, details and picture path.
     // Where the platform makes one (macOS's VideoToolbox decoder, task
-    // 9.2, for an unnamed adapter), the search takes the hardware path
-    // instead. Task 7.3: where no copy would have been the path, the
-    // reason says why there is no hardware decoder, and with no other
-    // decoder either the details say why neither is there. The hook is
-    // asked exactly where the conditions make no copy the path. Windows
-    // with a named adapter: the next test.
+    // 9.2; Linux's VA-API decoder, task 10.1, for an unnamed adapter),
+    // the search takes the hardware path instead. Task 7.3: where no
+    // copy would have been the path, the reason says why there is no
+    // hardware decoder, and with no other decoder either the details say
+    // why neither is there. The hook is asked exactly where the
+    // conditions make no copy the path. Windows with a named adapter:
+    // the next test.
+    /// The name the platform's decoder in force reports, where its hook
+    /// makes one for the unnamed adapter: the VideoToolbox decoder on
+    /// macOS (task 9.2), the VA-API surfaces decoder on Linux where
+    /// GStreamer and a VA-API device that exports DMA-BUF are (task
+    /// 10.1). Where the hook makes no decoder for it — Windows answers
+    /// named adapters, the next test — the string is not read.
+    #[cfg(target_os = "macos")]
+    const PLATFORM_DECODER: &str = "VideoToolbox H.264 (hardware)";
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    const PLATFORM_DECODER: &str = crate::rdp::h264::gstreamer::SURFACES_NAME;
+    #[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "vaapi"))))]
+    const PLATFORM_DECODER: &str = "no decoder for an unnamed adapter";
     #[test]
     fn a_hardware_decoder_that_cannot_be_made_leaves_the_search_as_before() {
         let mut tried = 0;
@@ -891,11 +905,12 @@ pub(crate) mod tests {
                     );
                     // The platform's hook as this build answers it: "not
                     // available" for an adapter it cannot find a decoder
-                    // for, or a decoder (macOS's VideoToolbox decoder,
-                    // task 9.2, for an unnamed adapter). Where it cannot
-                    // make one, the search is as before; where it makes
-                    // one, the search takes the hardware path, the
-                    // platform's decoder in force.
+                    // for, or a decoder for an unnamed adapter (macOS's
+                    // VideoToolbox decoder, task 9.2; Linux's VA-API
+                    // decoder, task 10.1, where GStreamer and a VA-API
+                    // device are). Where it cannot make one, the search
+                    // is as before; where it makes one, the search takes
+                    // the hardware path, the platform's decoder in force.
                     let platform = |adapter| hardware::platform_decoder(adapter).err();
                     match codec.map(|codec| conditions.hardware_search(codec)) {
                         Some(HardwareSearch::Try(adapter)) if platform(adapter).is_none() => {
@@ -905,15 +920,13 @@ pub(crate) mod tests {
                                     .1
                                     .as_ref()
                                     .map(|(kind, name)| (*kind, name.clone())),
-                                Some(("hardware", "VideoToolbox H.264 (hardware)".to_owned())),
+                                Some(("hardware", PLATFORM_DECODER.to_owned())),
                                 "{case}, the platform's decoder in force"
                             );
                             assert_eq!(hardware.0, CodecPolicy::new(host), "{case}");
                             assert_eq!(
                                 hardware.2,
-                                Some(H264Details::Decoder(
-                                    "VideoToolbox H.264 (hardware)".to_owned()
-                                )),
+                                Some(H264Details::Decoder(PLATFORM_DECODER.to_owned())),
                                 "{case}"
                             );
                         }
@@ -952,7 +965,7 @@ pub(crate) mod tests {
         assert!(tried > 0, "some conditions ask for the hardware decoder");
         assert_eq!(
             NotAvailable::NotBuilt.to_string(),
-            "no hardware decoder is built for this platform yet"
+            "no hardware decoder is built for this platform"
         );
     }
 

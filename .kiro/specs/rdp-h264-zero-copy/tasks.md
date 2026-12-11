@@ -223,7 +223,7 @@ Review record: the independent task-graph review ran twice. The first pass gave 
   - _Requirements: 9.2, 9.3, 9.4, 10.1, 10.2, 10.3_
 
 - [ ] 10. Step 2 on Linux
-- [ ] 10.1 (P) Surfaces from the VA-API decoder
+- [x] 10.1 (P) Surfaces from the VA-API decoder
   - A second output mode of the GStreamer decoder, behind the Linux hook of 7.2, that negotiates DMA-BUF when GStreamer offers it and returns surfaces (descriptors, offsets, pitches, modifier) that keep their buffer alive, with a download; otherwise the existing mode. `unsafe` stays in this module.
   - Done when on the reference machine it returns one picture per access unit and its downloads match Cisco's pictures on the spike's streams, and with an older GStreamer it yields planes as before.
   - _Boundary: gstreamer_

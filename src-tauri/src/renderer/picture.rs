@@ -26,11 +26,11 @@ pub enum Picture {
     /// end of the render thread's pass that drew it from its download, or,
     /// imported, once the GPU has done the submit that read it (task 8.3).
     #[cfg_attr(
-        all(not(test), target_os = "linux"),
+        all(not(test), all(target_os = "linux", not(feature = "vaapi"))),
         expect(
             dead_code,
-            reason = "the Windows (task 8.2) and macOS (task 9.2) decoders yield surfaces; \
-                      the VA-API decoder of task 10.1 will"
+            reason = "the Windows (task 8.2), macOS (task 9.2) and VA-API (task 10.1) \
+                      decoders yield surfaces; without the `vaapi` feature none does"
         )
     )]
     Surface(Box<dyn DecoderSurface>),
@@ -123,8 +123,12 @@ pub enum SurfaceHandle {
     /// device (task 10.2).
     #[cfg(target_os = "linux")]
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the VA-API decoder of task 10.1 makes them")
+        all(not(test), not(feature = "vaapi")),
+        expect(
+            dead_code,
+            reason = "the VA-API decoder of task 10.1 makes them; without the `vaapi` \
+                      feature nothing does"
+        )
     )]
     DmaBuf(super::import::vulkan::DmaBufNv12),
 }
@@ -142,11 +146,11 @@ const _: () = {
 pub enum PictureError {
     /// The decoder's reason.
     #[cfg_attr(
-        all(not(test), target_os = "linux"),
+        all(not(test), all(target_os = "linux", not(feature = "vaapi"))),
         expect(
             dead_code,
-            reason = "the Windows (task 8.2) and macOS (task 9.2) decoders download; \
-                      the VA-API decoder of task 10.1 will"
+            reason = "the Windows (task 8.2), macOS (task 9.2) and VA-API (task 10.1) \
+                      decoders download; without the `vaapi` feature none does"
         )
     )]
     #[error("the decoder's picture was not downloaded: {0}")]

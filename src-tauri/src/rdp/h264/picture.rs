@@ -1312,7 +1312,7 @@ mod tests {
                     )),
                 ),
                 "conversion on the GPU (no hardware decoder: no hardware decoder is built for \
-                 this platform yet)",
+                 this platform)",
             ),
         ];
         for (choice, line) in cases {

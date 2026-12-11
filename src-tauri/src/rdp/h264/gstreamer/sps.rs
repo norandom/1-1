@@ -217,6 +217,82 @@ fn buffering_for(max_num_ref_frames: u64) -> u64 {
     (max_num_ref_frames + 1).max(MIN_BUFFERING)
 }
 
+/// The coded size of the first SPS in `data` (Annex B), in pixels: the
+/// macroblock grid the decoder allocates its surfaces at, `None` when `data`
+/// carries no SPS or it does not parse. 16 pixels a macroblock, the height
+/// doubled for interlaced pictures; the visible size (the caps) can be
+/// smaller, cropped (spec rdp-h264-zero-copy, task 10.1: the VA-API
+/// decoder's DMA-BUF is allocated at this size).
+///
+/// Walks the same fields as [`rewrite_sps`], reading them: profile,
+/// parameter set id, the high-profile fields, frame number and picture
+/// order counts, references, and then the three size fields.
+pub fn coded_size(data: &[u8]) -> Option<(u32, u32)> {
+    let (start, end) = split_annex_b(data)
+        .into_iter()
+        .find(|&(start, end)| end > start && data[start] & 0x1f == 7)?;
+    let rbsp = unescape(&data[start + 1..end]);
+    let mut r = Reader {
+        data: &rbsp,
+        bit: 0,
+    };
+
+    let profile_idc = r.read(8)?;
+    r.read(16)?; // constraint flags, level_idc
+    r.read_ue()?; // seq_parameter_set_id
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        let chroma_format_idc = r.read_ue()?;
+        if chroma_format_idc == 3 {
+            r.read(1)?; // separate_colour_plane_flag
+        }
+        r.read_ue()?;
+        r.read_ue()?;
+        r.read(1)?;
+        if r.read(1)? == 1 {
+            for i in 0..if chroma_format_idc == 3 { 12 } else { 8 } {
+                if r.read(1)? == 1 {
+                    let size = if i < 6 { 16 } else { 64 };
+                    let (mut last, mut next) = (8i64, 8i64);
+                    for _ in 0..size {
+                        if next != 0 {
+                            let delta = r.read_se()?;
+                            next = (last + delta + 256) % 256;
+                        }
+                        last = if next == 0 { last } else { next };
+                    }
+                }
+            }
+        }
+    }
+    r.read_ue()?; // log2_max_frame_num_minus4
+    match r.read_ue()? {
+        0 => {
+            r.read_ue()?;
+        }
+        1 => {
+            r.read(1)?;
+            r.read_se()?;
+            r.read_se()?;
+            for _ in 0..r.read_ue()? {
+                r.read_se()?;
+            }
+        }
+        _ => {}
+    }
+    r.read_ue()?; // max_num_ref_frames
+    r.read(1)?; // gaps_in_frame_num_value_allowed_flag
+    let width_in_mbs = r.read_ue()? + 1;
+    let height_in_map_units = r.read_ue()? + 1;
+    let frames_only = r.read(1)?;
+    Some((
+        u32::try_from(width_in_mbs * 16).ok()?,
+        u32::try_from(height_in_map_units * (2 - frames_only) * 16).ok()?,
+    ))
+}
+
 fn copy_hrd(r: &mut Reader, w: &mut Writer) -> Option<()> {
     let count = r.copy_ue(w)? + 1;
     r.copy(w, 8)?;
@@ -294,6 +370,17 @@ impl Reader<'_> {
             }
         }
         Some((1 << zeros) - 1 + self.read(zeros)?)
+    }
+
+    /// A signed exp-Golomb code, as `copy_se` copies it: the mapping of
+    /// ITU-T H.264 clause 9.1, table 9-3.
+    fn read_se(&mut self) -> Option<i64> {
+        let code = self.read_ue()? as i64;
+        Some(if code % 2 == 1 {
+            (code + 1) / 2
+        } else {
+            -(code / 2)
+        })
     }
 
     fn copy(&mut self, w: &mut Writer, n: u32) -> Option<u64> {
@@ -503,5 +590,92 @@ mod tests {
         for value in [0, 1, 2, 3, 7, 16, 255, 65_535] {
             assert_eq!(r.read_ue(), Some(value));
         }
+    }
+
+    // ---- The coded size the SPS declares (task 10.1) ----
+
+    /// An SPS NAL unit with the fields `coded_size` reads: profile 66
+    /// (baseline, so no high-profile fields), no VUI, and the size fields
+    /// the arguments give: `width_in_mbs` × `height_in_map_units`
+    /// macroblocks, `frame_mbs_only` as `frame_mbs_only_flag`.
+    fn sps_with_size(width_in_mbs: u64, height_in_map_units: u64, frame_mbs_only: u64) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.put(66, 8); // profile_idc
+        w.put(0, 16); // constraint flags, level_idc
+        w.put_ue(0); // seq_parameter_set_id
+        w.put_ue(0); // log2_max_frame_num_minus4
+        w.put_ue(2); // pic_order_cnt_type: neither of the two with payloads
+        w.put_ue(0); // max_num_ref_frames
+        w.put(0, 1); // gaps_in_frame_num_value_allowed_flag
+        w.put_ue(width_in_mbs - 1);
+        w.put_ue(height_in_map_units - 1);
+        w.put(frame_mbs_only, 1);
+        let mut nal = vec![0x67];
+        nal.extend(&w.bytes);
+        nal
+    }
+
+    fn annex_b_first_sps(nal: &[u8]) -> Vec<u8> {
+        let mut unit = vec![0, 0, 0, 1];
+        unit.extend(nal);
+        unit
+    }
+
+    // The coded size is the macroblock grid the decoder allocates its
+    // surfaces at: 16 pixels a macroblock, the height doubled when the
+    // pictures are interlaced. The real SPS of `tiny-136x88` declares
+    // 9x6 macroblocks with cropping to the visible 136x88.
+    #[test]
+    fn the_coded_size_is_the_macroblock_grid() {
+        for (width_in_mbs, height_in_map_units, frame_mbs_only, expected) in [
+            (9u64, 6u64, 1u64, (144u32, 96u32)),
+            (120, 68, 1, (1920, 1088)),
+            (10, 6, 0, (160, 192)),
+            (1, 1, 1, (16, 16)),
+        ] {
+            let sps = sps_with_size(width_in_mbs, height_in_map_units, frame_mbs_only);
+            let unit = annex_b_first_sps(&sps);
+            assert_eq!(
+                coded_size(&unit),
+                Some(expected),
+                "{width_in_mbs}x{height_in_map_units} macroblocks, \
+                 frame_mbs_only {frame_mbs_only}"
+            );
+        }
+    }
+
+    // The coded size of the streams the decoder is tested with: the four
+    // real SPS of the other tests (1920x1080 pictures cropped into
+    // 1920x1088 surfaces) and the two fixtures, Annex B streams that begin
+    // with their SPS: `tiny-136x88` declares 9x6 macroblocks and crops to
+    // the visible 136x88, `tiny-96x64` needs no cropping.
+    #[test]
+    fn the_coded_size_of_real_streams_and_fixtures() {
+        for (nal, expected) in [
+            (hex(OPENH264_BASELINE).as_slice(), (1920u32, 1088u32)),
+            (hex(FFMPEG_VAAPI_MAIN).as_slice(), (1920, 1088)),
+            (hex(X264_HIGH).as_slice(), (1920, 1088)),
+            (hex(VAH264LPENC_HIGH).as_slice(), (1920, 1088)),
+        ] {
+            assert_eq!(coded_size(&annex_b_first_sps(nal)), Some(expected));
+        }
+        let tiny = include_bytes!("../media_foundation/fixtures/tiny-136x88.264");
+        let small = include_bytes!("../media_foundation/fixtures/tiny-96x64.264");
+        assert_eq!(coded_size(tiny), Some((144, 96)));
+        assert_eq!(coded_size(small), Some((96, 64)));
+    }
+
+    // Without an SPS there is no coded size, and an SPS that does not parse
+    // is not one: a stream of a slice alone, an empty one, and the SPS of
+    // the first test cut before its size fields.
+    #[test]
+    fn without_a_parsable_sps_there_is_no_coded_size() {
+        assert_eq!(coded_size(&[]), None);
+        assert_eq!(coded_size(&annex_b(&[&[0x65, 0x88, 0x84]])), None);
+        assert_eq!(
+            coded_size(&hex(&OPENH264_BASELINE[..12])),
+            None,
+            "a cut SPS does not parse"
+        );
     }
 }

@@ -56,3 +56,40 @@ Its tests run on the machine's GPU, and all pass:
 - Windows and Linux builds. Every change is `cfg`-gated to macOS except the search test, which behaves there as before; the portable checks in CI own the confirmation and have not run on these commits yet.
 - Lesscode: the step tooling is absent on this machine, so `step plan` was not run on the files of the changes, among them the shared `import::features`, which Windows and macOS both use. No fault was noticed in review of that function's change.
 - The wgpu 31 notes of the handover (occlusion reads on the render thread, P3 colour comparison with the canvas) were not re-checked; they are older than this spec and untouched by it.
+
+# What was run and checked on Linux (step 2, task 10.1 of group 10)
+
+Written on 11 December 2026, on the reference machine, by the session that built task 10.1: Intel graphics with the iHD VA driver (`renderD128`, an AMD device on `renderD129` is present but was not the decode target), GStreamer 1.28.2 with the va plugin, libva 2.23.0. The gates are those of the working rules, run from `src-tauri`.
+
+## The decoder
+
+`rdp/h264/gstreamer.rs` grew its second output mode, behind the Linux hook of 7.2: `vah264dec` through the existing FFI, negotiated with `video/x-raw(memory:DMABuf),format=DMA_DRM` on the appsink. What the machine forced on the design, and what the tests pin:
+
+- `vah264dec` errors with "DMABuf caps negotiated without the mandatory support of VideoMeta" unless downstream answers the allocation query with VideoMeta; the appsink's sink pad does, through a pad probe on this one pipeline (the read-back pipeline keeps its old handling).
+- The buffer is Intel Y-tiled NV12 (modifier `0x100000000000002`); GStreamer's own allocator refuses to mmap non-linear modifiers, so the download takes VA-API's image copy — the same detiling copy the read-back mode takes out of its decoder — through the GStreamer-exported handles (`gst_va_buffer_peek_display`, unwrapped with `gst_va_display_get_va_dpy`) and libva. The libva 2.23 `VAImage`/`VAImageFormat` layout is transcribed in the FFI, pinned with compile-time asserts, and was checked against the distribution's `libva-dev` `va.h` and at runtime (the format is 48 bytes with its reserved words, and the chroma plane's offset is `offsets[1]`).
+- The surfaces are `SurfaceHandle::DmaBuf`: per-plane DRM descriptor, offset and pitch from the video meta, DRM fourcc and modifier from the caps, the coded size from the SPS (`sps::coded_size`); the `ffi::Sample` keeps the buffer alive, and a surface outlives its decoder.
+
+## The machine tests
+
+All strict (they fail loudly, never skip), all pass; `ONE_ONE_H264_STREAMS` holds the spike stream (120 access units, 1920x1080 `testsrc2`, x264, no B frames):
+
+- Every picture of the stream equals Cisco's, bit for bit, as it does for both fixtures (136x88, 96x64) — as downloaded surfaces and, after `use_planes`, as planes.
+- A resolution change remakes the stream and the old pictures live on; `use_planes` gives planes for good, across a `reset` too (the `reset` keeps the pipeline state — a documented difference from VideoToolbox, which remakes its session; the host restarts with an IDR in any case).
+- An access unit without a picture is an error naming `vah264dec`, a truncated IDR an error too; caps that do not parse give the read-back planes decoder — the "older GStreamer" clause of the done-when, covered structurally: any `StartFailed` falls back and is logged (no pre-1.24 install was at hand).
+- A surface outlives its decoder, held by its GStreamer buffer, and downloads on another thread.
+- The read-back regression with the same stream (`vaapi_returns_every_picture_and_matches_cisco`) passes unchanged.
+
+The search test of `connection.rs` (`a_hardware_decoder_that_cannot_be_made_leaves_the_search_as_before`) was updated as on macOS: where the Linux hook makes a decoder (an unnamed adapter, GStreamer and a VA-API device present) the search takes the hardware path, named "VA-API (GStreamer vah264dec, DMA-BUF)"; where it cannot (named adapters, or no GStreamer, as in the CI container) the search is as before. `NotBuilt`'s reason lost its "yet" — Linux has its decoder built now.
+
+## The gates
+
+`cargo fmt`, `cargo clippy --all-targets -- -D warnings` (exit 0; one manifest-level note about an unused dependency, older than this change), `cargo test --doc`: clean. `cargo nextest run`: **1098 passed, 0 failed, 24 skipped** — baseline before the task on this machine: 1093 passed, 17 skipped; +5 non-ignored tests, +7 ignored machine tests. `cargo check --no-default-features --all-targets`: no dead-code warnings; the renderer's allowances are gated to Linux without the `vaapi` feature (the review's finding, remediated before the commit).
+
+## What was not checked
+
+- No session against a real H.264 host (`ONE_ONE_H264_PICTURE=nocopy` is 10.2's done-when, the session checks of 10.3).
+- The AMD device on `renderD129` was not exercised as the decode target; the tests run on the device GStreamer picks, the Intel iHD one.
+- No machine with an actually older GStreamer; the fallback is covered by the caps-that-do-not-parse test and the unchanged read-back tests.
+- The Hyprland and KDE sessions, and the measurements of 10.3.
+- Windows and macOS builds: every change sits in the Linux-gated `gstreamer` module or at the 7.2 seams, where macOS set the precedent; the portable checks in CI own the confirmation.
+- The frontend gates were not run; no frontend file changed.

@@ -22,10 +22,11 @@ use crate::renderer::picture::PictureSize;
 
 /// One plane of a DMA-BUF: a descriptor of the buffer, closed when dropped,
 /// where the plane starts in the buffer and the distance between its rows,
-/// both in bytes.
+/// both in bytes. Made by the VA-API decoder (task 10.1); only task 10.2's
+/// import reads the fields.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the VA-API decoder of task 10.1 makes them")
+    expect(dead_code, reason = "only task 10.2's import reads the fields")
 )]
 #[derive(Debug)]
 pub struct DmaBufPlane {
@@ -36,8 +37,12 @@ pub struct DmaBufPlane {
 
 impl DmaBufPlane {
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the VA-API decoder of task 10.1 makes them")
+        all(not(test), not(feature = "vaapi")),
+        expect(
+            dead_code,
+            reason = "the VA-API decoder of task 10.1 makes them; without the `vaapi` \
+                      feature nothing does"
+        )
     )]
     pub fn new(fd: OwnedFd, offset: u64, stride: u64) -> Self {
         Self { fd, offset, stride }
@@ -47,10 +52,11 @@ impl DmaBufPlane {
 /// A picture of the VA-API decoder in DMA-BUF memory: NV12, one descriptor
 /// per plane (a duplicate when both planes are in one buffer, since each
 /// plane is imported on its own), the DRM format modifier of the buffer, and
-/// its coded size, at least the surface's visible size.
+/// its coded size, at least the surface's visible size. Made by the VA-API
+/// decoder (task 10.1); only task 10.2's import reads the fields.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the VA-API decoder of task 10.1 makes them")
+    expect(dead_code, reason = "only task 10.2's import reads the fields")
 )]
 #[derive(Debug)]
 pub struct DmaBufNv12 {
@@ -62,8 +68,12 @@ pub struct DmaBufNv12 {
 
 impl DmaBufNv12 {
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the VA-API decoder of task 10.1 makes them")
+        all(not(test), not(feature = "vaapi")),
+        expect(
+            dead_code,
+            reason = "the VA-API decoder of task 10.1 makes them; without the `vaapi` \
+                      feature nothing does"
+        )
     )]
     pub fn new(luma: DmaBufPlane, chroma: DmaBufPlane, modifier: u64, coded: PictureSize) -> Self {
         Self {

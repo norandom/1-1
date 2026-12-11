@@ -3,8 +3,9 @@
 //! 7.2): one hook per platform, each made for the adapter that renders the
 //! native layer: on Windows the system's decoder (task 8.2,
 //! `media_foundation`); on macOS the system's decoder through VideoToolbox
-//! (task 9.2, `video_toolbox`); on Linux "not available" until its task
-//! fills the hook in (10.1, the VA-API decoder of `gstreamer`).
+//! (task 9.2, `video_toolbox`); on Linux the VA-API decoder of GStreamer
+//! in its surfaces mode (task 10.1, `gstreamer`), where the `vaapi`
+//! feature is built.
 //!
 //! A decoder that cannot be made is not an error of the connection: the
 //! search goes on to the decoders of `rdp-terminal-graphics`, and the
@@ -31,14 +32,22 @@ use crate::renderer::display_path::RenderAdapter;
 /// that was found, as before step 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotAvailable {
-    /// This platform's hardware decoder is not built yet, or never will be
-    /// (a platform without step 2, requirement 7.2).
+    /// This platform's hardware decoder is not built (a platform without
+    /// step 2, requirement 7.2; Linux without the `vaapi` feature).
     #[cfg_attr(
-        all(any(windows, target_os = "macos"), not(test)),
+        all(
+            not(test),
+            any(
+                windows,
+                target_os = "macos",
+                all(target_os = "linux", feature = "vaapi")
+            )
+        ),
         expect(
             dead_code,
-            reason = "Windows has its decoder (task 8.2) and macOS its VideoToolbox one \
-                       (task 9.2); Linux answers this until 10.1"
+            reason = "Windows has its decoder (task 8.2), macOS its VideoToolbox one \
+                       (task 9.2) and Linux the VA-API one (task 10.1); without the \
+                       `vaapi` feature and in the tests this answer is made"
         )
     )]
     NotBuilt,
@@ -51,16 +60,22 @@ pub enum NotAvailable {
     /// layer has no GPU device yet, so no adapter is known.
     #[cfg(target_os = "macos")]
     VideoToolbox(super::video_toolbox::Unavailable),
+    /// The VA-API decoder could not be made for the layer (task 10.1): the
+    /// coarse reason; which part of GStreamer failed is in the log.
+    #[cfg(all(target_os = "linux", feature = "vaapi"))]
+    Vaapi(super::gstreamer::NotMade),
 }
 
 impl fmt::Display for NotAvailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotBuilt => f.write_str("no hardware decoder is built for this platform yet"),
+            Self::NotBuilt => f.write_str("no hardware decoder is built for this platform"),
             #[cfg(windows)]
             Self::MediaFoundation(why) => write!(f, "{why}"),
             #[cfg(target_os = "macos")]
             Self::VideoToolbox(why) => write!(f, "{why}"),
+            #[cfg(all(target_os = "linux", feature = "vaapi"))]
+            Self::Vaapi(why) => write!(f, "{why}"),
         }
     }
 }

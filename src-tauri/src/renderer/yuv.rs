@@ -34,11 +34,11 @@ pub enum Chroma {
     Planar { u: Vec<u8>, v: Vec<u8> },
     /// NV12: U and V interleaved in one plane.
     #[cfg_attr(
-        all(not(test), target_os = "linux"),
+        all(not(test), all(target_os = "linux", not(feature = "vaapi"))),
         expect(
             dead_code,
-            reason = "the Windows (task 8.2) and macOS (task 9.2) decoders hand NV12; \
-                      the VA-API decoder of task 10.1 will"
+            reason = "the Windows (task 8.2), macOS (task 9.2) and VA-API (task 10.1) \
+                      decoders hand NV12; without the `vaapi` feature none does"
         )
     )]
     Interleaved(Vec<u8>),
