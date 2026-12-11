@@ -12,7 +12,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - Done when the pin store tests show an old file, a legacy entry, an unknown kind and an unreadable file each giving the stated result, and the existing review tests pass
   - _Boundary: PinStore identity kinds_
   - _Requirements: 1.6, 2.5, 2.6_
-- [ ] 1.2 (P) Add a desktop size that is within bounds by construction
+- [x] 1.2 (P) Add a desktop size that is within bounds by construction
   - A size announced by a server is accepted up to 8192 on each axis and refused above it or at zero, with the announced numbers in the error text
   - A size the client chooses itself is saturated into the same bound
   - The session's placeholder picture is sized from such a value only, so its byte count cannot overflow

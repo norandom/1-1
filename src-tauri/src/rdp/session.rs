@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::rdp::client::{ConnectionOutcome, SessionCommand};
 use crate::rdp::clipboard::SessionClipboardBackend;
 use crate::rdp::codec_policy::{CodecErrorPolicy, CopyDamage};
-use crate::rdp::display::FrameBuffer;
+use crate::rdp::display::{DesktopSize, FrameBuffer};
 use crate::rdp::frame_batch;
 use crate::rdp::frame_delivery::{FrameDelivery, FrameReceipt};
 use crate::rdp::frame_transport::{
@@ -847,6 +847,7 @@ impl SessionActor {
             config.display_width.unwrap_or(1920),
             config.display_height.unwrap_or(1080),
         );
+        let placeholder_size = DesktopSize::requested(width, height);
 
         Self {
             id,
@@ -865,8 +866,8 @@ impl SessionActor {
             width,
             height,
             connected_at: None,
-            frame_buffer: FrameBuffer::generate_mock_frame(width, height),
-            frame_packet_scratch: Vec::with_capacity((width * height * 4) as usize),
+            frame_buffer: FrameBuffer::generate_mock_frame(placeholder_size),
+            frame_packet_scratch: Vec::with_capacity(placeholder_size.rgba_len()),
             delivery: FrameDelivery::new(),
             cmd_rx,
             info_tx,
@@ -3104,7 +3105,8 @@ impl SessionActor {
         if let Some((width, height)) = self.pending_resize.take() {
             self.width = width;
             self.height = height;
-            self.frame_buffer = FrameBuffer::generate_mock_frame(width, height);
+            self.frame_buffer =
+                FrameBuffer::generate_mock_frame(DesktopSize::requested(width, height));
             self.publish_info();
         }
         self.delivery.reset();
@@ -3160,7 +3162,8 @@ impl SessionActor {
                     log::info!("Session {} resized to {}x{}", self.id, width, height);
                     self.width = width;
                     self.height = height;
-                    self.frame_buffer = FrameBuffer::generate_mock_frame(width, height);
+                    self.frame_buffer =
+                        FrameBuffer::generate_mock_frame(DesktopSize::requested(width, height));
                     self.publish_info();
                     if self.send_mock_frame().is_err() {
                         return DisconnectReason::ConnectionLost;
@@ -4253,7 +4256,8 @@ impl SessionManager {
         if let Some(handle) = state.handles.get(session_id) {
             let info = handle.info_rx.borrow().clone();
             // Generate a mock frame on demand with the session's current dimensions
-            let fb = FrameBuffer::generate_mock_frame(info.width, info.height);
+            let fb =
+                FrameBuffer::generate_mock_frame(DesktopSize::requested(info.width, info.height));
             Some(fb.to_base64_png())
         } else {
             None
