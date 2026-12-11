@@ -6,7 +6,7 @@
 //! rewrites every PDU, so the library sees that variant while the wire
 //! carries the encrypted one:
 //!
-//! - the client's GCC security block offers 40-, 56- and 128-bit RC4;
+//! - the client's GCC security block offers 128-bit RC4 alone;
 //! - the server's answer (method, random, certificate) is taken out and shown
 //!   to the library as "no encryption";
 //! - the Security Exchange PDU is sent before the Client Info PDU;
@@ -27,7 +27,7 @@ mod tests;
 
 pub use stream::LegacyStream;
 
-use crypto::{Method, SessionKeys};
+use crypto::SessionKeys;
 
 /// Basic security header flags ([MS-RDPBCGR] 2.2.8.1.1.2.1).
 mod sec {
@@ -63,6 +63,10 @@ const SEND_DATA_INDICATION: u8 = 26;
 const CS_SECURITY: u16 = 0xC002;
 const SC_SECURITY: u16 = 0x0C02;
 const SC_MESSAGE_CHANNEL: u16 = 0x0C04;
+
+/// The one encryption method 1-1 offers and accepts: 128-bit RC4
+/// (`ENCRYPTION_METHOD_128BIT`, [MS-RDPBCGR] 2.2.1.4.3).
+const RC4_128: u32 = 0x02;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -259,9 +263,8 @@ impl ServerKey {
 /// What the server chose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Negotiated {
-    /// RC4 key strength in bits.
-    pub bits: u32,
-    /// `encryptionLevel`: 1 low, 2 client compatible, 3 high.
+    /// `encryptionLevel`: 1 low, 2 client compatible, 3 high. The method is
+    /// always 128-bit RC4: the offer names it alone and no other is accepted.
     pub level: u32,
 }
 
@@ -286,6 +289,9 @@ pub struct Transcoder {
     /// selects none: PDUs then pass unchanged.
     active: Option<Active>,
     negotiated: Option<Negotiated>,
+    /// The refusal that ended the exchange, if one did. Every later PDU
+    /// fails with it, so nothing further is written or read.
+    refused: Option<String>,
     /// For tests: the client random instead of a fresh one.
     client_random: Option<[u8; 32]>,
 }
@@ -298,18 +304,20 @@ impl Transcoder {
 
     /// A PDU from the library, as it goes to the server.
     pub fn outgoing(&mut self, pdu: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        if let Some(error) = &self.refused {
+            return Err(error.clone());
+        }
         if pdu[0] != TPKT_VERSION {
             return self.fast_path_out(pdu, out);
         }
         if self.active.is_none() {
             out.extend_from_slice(pdu);
-            // MCS Connect Initial: offer the RC4 methods.
+            // MCS Connect Initial: offer 128-bit RC4 alone.
             if pdu.get(X224_DATA..X224_DATA + 2) == Some(&[0x7F, 0x65][..]) {
                 let start = out.len() - pdu.len();
                 for (kind, at, length) in gcc_blocks(pdu, b"Duca") {
                     if kind == CS_SECURITY && length >= 4 {
-                        out[start + at..start + at + 4]
-                            .copy_from_slice(&Method::OFFERED.to_le_bytes());
+                        out[start + at..start + at + 4].copy_from_slice(&RC4_128.to_le_bytes());
                     }
                 }
             }
@@ -388,6 +396,9 @@ impl Transcoder {
 
     /// A PDU from the server, as the library gets it.
     pub fn incoming(&mut self, pdu: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        if let Some(error) = &self.refused {
+            return Err(error.clone());
+        }
         if pdu[0] != TPKT_VERSION {
             return self.fast_path_in(pdu, out);
         }
@@ -483,9 +494,14 @@ impl Transcoder {
         if method == 0 && level == 0 {
             return Ok(());
         }
-        let method = Method::from_wire(method).ok_or_else(|| {
-            format!("the server requires an encryption method 1-1 lacks ({method:#x}, FIPS?)")
-        })?;
+        if method != RC4_128 {
+            let error = format!(
+                "the server selected {}, but 1-1 offers 128-bit RC4 only",
+                selected_method(method)
+            );
+            self.refused = Some(error.clone());
+            return Err(error);
+        }
         let random_len = u32_at(block, 8).ok_or(cut)? as usize;
         let certificate_len = u32_at(block, 12).ok_or(cut)? as usize;
         if random_len != SERVER_RANDOM {
@@ -514,14 +530,10 @@ impl Transcoder {
         // Eight bytes of padding follow the encrypted random.
         exchange.resize(exchange.len() + 8, 0);
 
-        let negotiated = Negotiated {
-            bits: method.bits(),
-            level,
-        };
+        let negotiated = Negotiated { level };
         log::info!(
-            "Legacy RDP security: {}-bit RC4, encryption level {}, server key {} bits \
+            "Legacy RDP security: 128-bit RC4, encryption level {}, server key {} bits \
              (not authenticated)",
-            negotiated.bits,
             negotiated.level,
             key.modulus.len() * 8,
         );
@@ -530,7 +542,7 @@ impl Transcoder {
         copy[at..at + 8].fill(0);
         self.negotiated = Some(negotiated);
         self.active = Some(Active {
-            keys: SessionKeys::derive(&client_random, &server_random, method),
+            keys: SessionKeys::derive(&client_random, &server_random),
             exchange: Some(exchange),
             io_channel: None,
             message_channel,
@@ -538,5 +550,16 @@ impl Transcoder {
             encrypt_licensing: false,
         });
         Ok(())
+    }
+}
+
+/// The method the server selected, as the refusal names it: the strength
+/// where the protocol defines one, the raw value where it does not.
+fn selected_method(method: u32) -> String {
+    match method {
+        0x01 => "40-bit RC4".into(),
+        0x08 => "56-bit RC4".into(),
+        0x10 => "FIPS".into(),
+        other => format!("encryption method {other:#x}"),
     }
 }

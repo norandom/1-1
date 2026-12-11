@@ -4,60 +4,10 @@ use md5::{Digest as _, Md5};
 use num_bigint::BigUint;
 use sha1::{Digest as _, Sha1};
 
-/// The salt that reduces a 128-bit key to 40 bits; its first byte alone
-/// reduces one to 56 bits ([MS-RDPBCGR] 5.3.5.1).
-const SALT_40: [u8; 3] = [0xD1, 0x26, 0x9E];
 /// A key is replaced after this many packets (5.3.7).
 const PACKETS_PER_KEY: u32 = 4096;
 const PAD_36: [u8; 40] = [0x36; 40];
 const PAD_5C: [u8; 48] = [0x5C; 48];
-
-/// The RC4 strength the server selected (`encryptionMethod`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Method {
-    Bit40,
-    Bit56,
-    Bit128,
-}
-
-impl Method {
-    /// The methods 1-1 offers: `40BIT | 128BIT | 56BIT`. FIPS (3DES) is not.
-    pub const OFFERED: u32 = 0x01 | 0x02 | 0x08;
-
-    pub fn from_wire(value: u32) -> Option<Self> {
-        match value {
-            0x01 => Some(Self::Bit40),
-            0x02 => Some(Self::Bit128),
-            0x08 => Some(Self::Bit56),
-            _ => None,
-        }
-    }
-
-    pub fn bits(self) -> u32 {
-        match self {
-            Self::Bit40 => 40,
-            Self::Bit56 => 56,
-            Self::Bit128 => 128,
-        }
-    }
-
-    /// Bytes of key material RC4 and the MAC use.
-    fn key_len(self) -> usize {
-        match self {
-            Self::Bit128 => 16,
-            Self::Bit40 | Self::Bit56 => 8,
-        }
-    }
-
-    /// Weakens a derived key to the method's strength.
-    fn salt(self, key: &mut [u8; 16]) {
-        match self {
-            Self::Bit40 => key[..3].copy_from_slice(&SALT_40),
-            Self::Bit56 => key[0] = SALT_40[0],
-            Self::Bit128 => {}
-        }
-    }
-}
 
 pub struct Rc4 {
     state: [u8; 256],
@@ -129,8 +79,9 @@ pub struct SessionKeys {
 }
 
 impl SessionKeys {
-    /// Non-FIPS key derivation ([MS-RDPBCGR] 5.3.5.1).
-    pub fn derive(client: &[u8; 32], server: &[u8; 32], method: Method) -> Self {
+    /// Non-FIPS key derivation ([MS-RDPBCGR] 5.3.5.1). 1-1 negotiates
+    /// 128-bit RC4 only, so no key is ever weakened by a salt.
+    pub fn derive(client: &[u8; 32], server: &[u8; 32]) -> Self {
         let mut pre_master = [0u8; 48];
         pre_master[..24].copy_from_slice(&client[..24]);
         pre_master[24..].copy_from_slice(&server[..24]);
@@ -139,22 +90,18 @@ impl SessionKeys {
 
         let mut mac = [0u8; 16];
         mac.copy_from_slice(&blob[..16]);
-        let mut decrypt = md5(&[&blob[16..32], client, server]);
-        let mut encrypt = md5(&[&blob[32..48], client, server]);
-        method.salt(&mut mac);
-        method.salt(&mut decrypt);
-        method.salt(&mut encrypt);
+        let decrypt = md5(&[&blob[16..32], client, server]);
+        let encrypt = md5(&[&blob[32..48], client, server]);
         Self {
-            mac: MacKey { key: mac, method },
-            encrypt: Cipher::new(encrypt, method),
-            decrypt: Cipher::new(decrypt, method),
+            mac: MacKey { key: mac },
+            encrypt: Cipher::new(encrypt),
+            decrypt: Cipher::new(decrypt),
         }
     }
 }
 
 /// One direction's RC4 stream with its key updates.
 pub struct Cipher {
-    method: Method,
     initial: [u8; 16],
     current: [u8; 16],
     rc4: Rc4,
@@ -165,12 +112,11 @@ pub struct Cipher {
 }
 
 impl Cipher {
-    fn new(key: [u8; 16], method: Method) -> Self {
+    fn new(key: [u8; 16]) -> Self {
         Self {
-            method,
             initial: key,
             current: key,
-            rc4: Rc4::new(&key[..method.key_len()]),
+            rc4: Rc4::new(&key),
             uses: 0,
             total: 0,
         }
@@ -191,27 +137,24 @@ impl Cipher {
 
     /// The session key update of [MS-RDPBCGR] 5.3.7.
     fn update_key(&mut self) {
-        let len = self.method.key_len();
-        let inner = sha1(&[&self.initial[..len], &PAD_36, &self.current[..len]]);
-        let mut next = md5(&[&self.initial[..len], &PAD_5C, &inner]);
-        Rc4::new(&next[..len]).apply(&mut next[..len]);
-        self.method.salt(&mut next);
+        let inner = sha1(&[&self.initial, &PAD_36, &self.current]);
+        let mut next = md5(&[&self.initial, &PAD_5C, &inner]);
+        Rc4::new(&next).apply(&mut next);
         self.current = next;
-        self.rc4 = Rc4::new(&next[..len]);
+        self.rc4 = Rc4::new(&next);
         self.uses = 0;
     }
 }
 
 pub struct MacKey {
     key: [u8; 16],
-    method: Method,
 }
 
 impl MacKey {
     /// The 8-byte data signature over plaintext ([MS-RDPBCGR] 5.3.6.1);
     /// `packets_before` makes it the salted variant (5.3.6.1.1).
     pub fn sign(&self, data: &[u8], packets_before: Option<u32>) -> [u8; 8] {
-        let key = &self.key[..self.method.key_len()];
+        let key = &self.key;
         let length = (data.len() as u32).to_le_bytes();
         let counter = packets_before.map(u32::to_le_bytes);
         let inner = match &counter {

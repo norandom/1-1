@@ -56,7 +56,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Requirements: 1.7, 1.8, 2.10_
 
 - [ ] 3. Legacy security, hardened
-- [ ] 3.1 Offer and accept 128-bit encryption only
+- [x] 3.1 Offer and accept 128-bit encryption only
   - The legacy offer names 128-bit RC4 alone; the 40- and 56-bit key paths are removed
   - A server answer of 40 bits, 56 bits, FIPS or an unknown method fails the exchange with the selected strength in the text, before anything further is written
   - Done when the scripted-server tests show the offer bytes, the four refusals with nothing written after the server's answer, and the 128-bit vectors still passing

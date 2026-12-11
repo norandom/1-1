@@ -4,7 +4,7 @@
 
 use num_bigint::BigUint;
 
-use super::crypto::{Cipher, MacKey, Method, Rc4, SessionKeys};
+use super::crypto::{Cipher, MacKey, Rc4, SessionKeys};
 use super::*;
 
 /// A throwaway 512-bit RSA key (little-endian modulus and private exponent).
@@ -126,7 +126,7 @@ struct Server {
 
 impl Server {
     /// Recovers the client random from the Security Exchange PDU.
-    fn from_exchange(pdu: &[u8], method: Method) -> Self {
+    fn from_exchange(pdu: &[u8]) -> Self {
         let send = SendData::parse(pdu, SEND_DATA_REQUEST).expect("a send data request");
         assert_eq!(send.channel, IO_CHANNEL);
         assert_eq!(&send.data[..4], &[0x01, 0, 0, 0], "SEC_EXCHANGE_PKT");
@@ -139,7 +139,7 @@ impl Server {
         let mut client_random = random.to_bytes_le();
         client_random.resize(32, 0);
         assert_eq!(client_random, CLIENT_RANDOM);
-        let keys = SessionKeys::derive(&CLIENT_RANDOM, &SERVER_RANDOM, method);
+        let keys = SessionKeys::derive(&CLIENT_RANDOM, &SERVER_RANDOM);
         // What the client encrypts with, the server decrypts with.
         Self {
             mac: keys.mac,
@@ -197,12 +197,12 @@ fn transcoder() -> Transcoder {
 }
 
 /// Runs the handshake up to the Client Info PDU; returns the scripted server.
-fn connect(transcoder: &mut Transcoder, method: u32, level: u32) -> Server {
+fn connect(transcoder: &mut Transcoder, level: u32) -> Server {
     let mut wire = Vec::new();
     transcoder.outgoing(&connect_initial(), &mut wire).unwrap();
     let mut seen = Vec::new();
     transcoder
-        .incoming(&connect_response(method, level), &mut seen)
+        .incoming(&connect_response(0x02, level), &mut seen)
         .unwrap();
 
     // Client Info: INFO_PKT header, then the body.
@@ -210,8 +210,7 @@ fn connect(transcoder: &mut Transcoder, method: u32, level: u32) -> Server {
     let mut wire = Vec::new();
     transcoder.outgoing(&info, &mut wire).unwrap();
     let exchange_len = pdu_length(&wire).unwrap().unwrap();
-    let mut server =
-        Server::from_exchange(&wire[..exchange_len], Method::from_wire(method).unwrap());
+    let mut server = Server::from_exchange(&wire[..exchange_len]);
     let (flags, body) = server.open_slow_path(&wire[exchange_len..], IO_CHANNEL);
     assert_eq!(flags, 0x40 | sec::ENCRYPT);
     assert_eq!(body, b"client info");
@@ -247,19 +246,13 @@ fn the_client_offers_rc4_and_the_library_sees_no_encryption() {
         .into_iter()
         .find(|(kind, ..)| *kind == CS_SECURITY)
         .unwrap();
-    assert_eq!(u32_at(&sent, at), Some(0x0B), "40-, 56- and 128-bit RC4");
+    assert_eq!(u32_at(&sent, at), Some(0x02), "128-bit RC4 alone");
     assert_eq!(u32_at(&sent, at + 4), Some(0), "no French-locale methods");
 
     let response = connect_response(0x02, 2);
     let seen = incoming(&mut transcoder, &response);
     assert_eq!(seen.len(), response.len(), "rewritten in place");
-    assert_eq!(
-        transcoder.negotiated(),
-        Some(Negotiated {
-            bits: 128,
-            level: 2
-        })
-    );
+    assert_eq!(transcoder.negotiated(), Some(Negotiated { level: 2 }));
     let (_, at, length) = gcc_blocks(&seen, b"McDn")
         .into_iter()
         .find(|(kind, ..)| *kind == SC_SECURITY)
@@ -272,9 +265,9 @@ fn the_client_offers_rc4_and_the_library_sees_no_encryption() {
 
 #[test]
 fn a_session_encrypts_and_decrypts_in_both_directions() {
-    for (method, level) in [(0x02, 2), (0x01, 3), (0x08, 2)] {
+    for level in [2, 3] {
         let mut transcoder = transcoder();
-        let mut server = connect(&mut transcoder, method, level);
+        let mut server = connect(&mut transcoder, level);
 
         // Licensing: the header stays, without the encryption flag.
         let license = server.slow_path(IO_CHANNEL, sec::LICENSE_PKT, b"valid client", false);
@@ -328,7 +321,7 @@ fn a_session_encrypts_and_decrypts_in_both_directions() {
 #[test]
 fn a_low_encryption_level_leaves_server_data_readable() {
     let mut transcoder = transcoder();
-    let mut server = connect(&mut transcoder, 0x02, 1);
+    let mut server = connect(&mut transcoder, 1);
     // Level low: the server sends a header without encryption.
     let plain = from_server(IO_CHANNEL, &[&[0, 0, 0, 0][..], b"demand active"].concat());
     assert_eq!(
@@ -349,13 +342,13 @@ fn client_licensing_is_encrypted_only_when_the_server_asks() {
     let license = from_client(IO_CHANNEL, &[&[0x80, 0, 0, 0][..], b"new license"].concat());
 
     let mut transcoder = transcoder();
-    let mut server = connect(&mut transcoder, 0x02, 2);
+    let mut server = connect(&mut transcoder, 2);
     let request = server.slow_path(IO_CHANNEL, sec::LICENSE_PKT, b"request", false);
     incoming(&mut transcoder, &request);
     assert_eq!(outgoing(&mut transcoder, &license), license);
 
     let mut transcoder = self::transcoder();
-    let mut server = connect(&mut transcoder, 0x02, 2);
+    let mut server = connect(&mut transcoder, 2);
     let flags = sec::LICENSE_PKT | sec::LICENSE_ENCRYPT_CS;
     let request = server.slow_path(IO_CHANNEL, flags, b"request", false);
     incoming(&mut transcoder, &request);
@@ -369,7 +362,7 @@ fn client_licensing_is_encrypted_only_when_the_server_asks() {
 #[test]
 fn keys_are_replaced_after_4096_packets_in_each_direction() {
     let mut transcoder = transcoder();
-    let mut server = connect(&mut transcoder, 0x02, 2);
+    let mut server = connect(&mut transcoder, 2);
     incoming(
         &mut transcoder,
         &server.slow_path(IO_CHANNEL, 0, b"demand", false),
@@ -386,7 +379,7 @@ fn keys_are_replaced_after_4096_packets_in_each_direction() {
 #[test]
 fn a_changed_packet_is_refused() {
     let mut transcoder = transcoder();
-    let mut server = connect(&mut transcoder, 0x02, 2);
+    let mut server = connect(&mut transcoder, 2);
     let mut update = server.fast_path(b"bitmap update", false);
     *update.last_mut().unwrap() ^= 1;
     let error = transcoder.incoming(&update, &mut Vec::new()).unwrap_err();
@@ -406,12 +399,27 @@ fn a_server_without_encryption_is_passed_through() {
 }
 
 #[test]
-fn fips_is_refused_with_a_reason() {
-    let mut transcoder = transcoder();
-    let error = transcoder
-        .incoming(&connect_response(0x10, 4), &mut Vec::new())
-        .unwrap_err();
-    assert!(error.contains("FIPS"), "{error}");
+fn a_server_that_selects_anything_but_128_bits_is_refused() {
+    for (method, strength) in [
+        (0x01, "40-bit"),
+        (0x08, "56-bit"),
+        (0x10, "FIPS"),
+        (0x20, "0x20"),
+    ] {
+        let mut transcoder = transcoder();
+        outgoing(&mut transcoder, &connect_initial());
+        let error = transcoder
+            .incoming(&connect_response(method, 2), &mut Vec::new())
+            .unwrap_err();
+        assert!(error.contains(strength), "{method:#x}: {error}");
+
+        // Nothing is written after the server's answer: not the Security
+        // Exchange, not the Client Info PDU that carries the password.
+        let info = from_client(IO_CHANNEL, &[&[0x40, 0, 0, 0][..], b"client info"].concat());
+        let error = transcoder.outgoing(&info, &mut Vec::new()).unwrap_err();
+        assert!(error.contains(strength), "{method:#x}: {error}");
+        assert_eq!(transcoder.negotiated(), None, "{method:#x}");
+    }
 }
 
 #[test]
@@ -471,7 +479,7 @@ async fn the_stream_transcodes_pdus_that_arrive_in_pieces() {
     stream.flush().await.unwrap();
     let mut exchange = vec![0; 13 + 1 + 8 + 72];
     far.read_exact(&mut exchange).await.unwrap();
-    let mut server = Server::from_exchange(&exchange, Method::Bit128);
+    let mut server = Server::from_exchange(&exchange);
     let mut encrypted = vec![0; info.len() + SIGNATURE];
     far.read_exact(&mut encrypted).await.unwrap();
     assert_eq!(
