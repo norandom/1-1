@@ -9,17 +9,17 @@ use super::crypto::{Cipher, MacKey, Rc4, SessionKeys};
 use super::*;
 
 /// A throwaway 512-bit RSA key (little-endian modulus and private exponent).
-const MODULUS: &str = "e345b4bb90f6459aba5cfeb2c2351281bec8e653da97db22c4551eb56f928f2f\
+pub(crate) const MODULUS: &str = "e345b4bb90f6459aba5cfeb2c2351281bec8e653da97db22c4551eb56f928f2f\
                        da1645f60fca2a01667f1d180306391f5b65a8795819a74f4eb69e6c58e053a3";
-const PRIVATE: &str = "91d049145d1132fb5e638df47a32c2ed85795d687e257ac6765da8c24e5b9ca1\
+pub(crate) const PRIVATE: &str = "91d049145d1132fb5e638df47a32c2ed85795d687e257ac6765da8c24e5b9ca1\
                        e462ca215c97217584a30f19809676623070065bdb0abd4448844be842f6b642";
-const SERVER_RANDOM: [u8; 32] = [0x5A; 32];
+pub(crate) const SERVER_RANDOM: [u8; 32] = [0x5A; 32];
 const CLIENT_RANDOM: [u8; 32] = [0xC3; 32];
-const IO_CHANNEL: u16 = 1003;
+pub(crate) const IO_CHANNEL: u16 = 1003;
 const MESSAGE_CHANNEL: u16 = 1006;
 const DRIVE_CHANNEL: u16 = 1004;
 
-fn hex(text: &str) -> Vec<u8> {
+pub(crate) fn hex(text: &str) -> Vec<u8> {
     (0..text.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
@@ -71,8 +71,10 @@ fn connect_initial() -> Vec<u8> {
     x224_data(&mcs)
 }
 
-fn proprietary_certificate() -> Vec<u8> {
-    let mut modulus = hex(MODULUS);
+/// The RDP proprietary certificate of the given little-endian modulus,
+/// padded as the format appends, with the scripted exponent.
+pub(crate) fn proprietary_certificate(modulus: &[u8]) -> Vec<u8> {
+    let mut modulus = modulus.to_vec();
     modulus.resize(72, 0);
     let mut key = b"RSA1".to_vec();
     for value in [72u32, 512, 63, 65537] {
@@ -95,7 +97,7 @@ fn proprietary_certificate() -> Vec<u8> {
 fn security_block(method: u32, level: u32) -> Vec<u8> {
     let mut body = [method.to_le_bytes(), level.to_le_bytes()].concat();
     if method != 0 {
-        let certificate = proprietary_certificate();
+        let certificate = proprietary_certificate(&hex(MODULUS));
         body.extend_from_slice(&32u32.to_le_bytes());
         body.extend_from_slice(&(certificate.len() as u32).to_le_bytes());
         body.extend_from_slice(&SERVER_RANDOM);
@@ -119,15 +121,17 @@ fn connect_response(method: u32, level: u32) -> Vec<u8> {
 }
 
 /// The server's half of the session.
-struct Server {
+pub(crate) struct Server {
     mac: MacKey,
     encrypt: Cipher,
     decrypt: Cipher,
 }
 
 impl Server {
-    /// Recovers the client random from the Security Exchange PDU.
-    fn from_exchange(pdu: &[u8]) -> Self {
+    /// Recovers the client random from the Security Exchange PDU. The
+    /// transcoder's tests inject their own random; the real client sends a
+    /// fresh one, which the decryption round-trip proves either way.
+    pub(crate) fn from_exchange(pdu: &[u8]) -> Self {
         let send = SendData::parse(pdu, SEND_DATA_REQUEST).expect("a send data request");
         assert_eq!(send.channel, IO_CHANNEL);
         assert_eq!(&send.data[..4], &[0x01, 0, 0, 0], "SEC_EXCHANGE_PKT");
@@ -139,8 +143,8 @@ impl Server {
         );
         let mut client_random = random.to_bytes_le();
         client_random.resize(32, 0);
-        assert_eq!(client_random, CLIENT_RANDOM);
-        let keys = SessionKeys::derive(&CLIENT_RANDOM, &SERVER_RANDOM);
+        let client_random: [u8; 32] = client_random.try_into().expect("a 32-byte random");
+        let keys = SessionKeys::derive(&client_random, &SERVER_RANDOM);
         // What the client encrypts with, the server decrypts with.
         Self {
             mac: keys.mac,
@@ -182,7 +186,7 @@ impl Server {
         (flags, body)
     }
 
-    fn open_slow_path(&mut self, pdu: &[u8], channel: u16) -> (u16, Vec<u8>) {
+    pub(crate) fn open_slow_path(&mut self, pdu: &[u8], channel: u16) -> (u16, Vec<u8>) {
         let send = SendData::parse(pdu, SEND_DATA_REQUEST).expect("a send data request");
         assert_eq!(send.channel, channel);
         assert_eq!(pdu_length(pdu), Ok(Some(pdu.len())), "TPKT length");
@@ -592,7 +596,7 @@ fn x509_certificate_chain() -> Vec<u8> {
 
 #[test]
 fn the_key_id_is_the_same_for_both_certificate_forms() {
-    let proprietary = ServerKey::parse(&proprietary_certificate()).unwrap();
+    let proprietary = ServerKey::parse(&proprietary_certificate(&hex(MODULUS))).unwrap();
     let x509 = ServerKey::parse(&x509_certificate_chain()).unwrap();
     assert_eq!(&proprietary.modulus, &x509.modulus, "the modulus itself");
     assert_eq!(proprietary.exponent, x509.exponent);

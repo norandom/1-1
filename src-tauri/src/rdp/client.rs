@@ -12,8 +12,10 @@ use crate::rdp::h264::connection::{
     FindDecoder, GraphicsInForce, H264Details, NotOffered, graphics_in_force,
 };
 use crate::rdp::h264::picture::{HostDecoder, PictureConditions};
+use crate::rdp::legacy_security::{KeyMatch, LegacyReport, LegacyTrust};
 use crate::rdp::network_metrics::{MeasuredStream, NetworkCounters};
 use crate::rdp::peer_identity::{self, ConnectionTarget};
+use crate::rdp::session::LegacyIdentity;
 use crate::store::connections::ConnectionConfig;
 
 /// Commands that can be sent to a running session actor.
@@ -121,9 +123,15 @@ pub enum ConnectionOutcome {
         share: Vec<crate::rdp::folder_share::status::ShareStatusCell>,
     },
     /// A session under Standard RDP Security, for a host whose Security
-    /// setting is Legacy. The server is not authenticated, so no folder is
-    /// shared with it.
+    /// setting is Legacy. The identity field says whether the host's key
+    /// was confirmed for this connection; no folder is shared over it,
+    /// whatever the identity.
     RealSessionLegacy {
+        #[allow(
+            dead_code,
+            reason = "reported by task 3.4 as the session's security state"
+        )]
+        identity: LegacyIdentity,
         connection_result: Box<ConnectionResult>,
         framed: Box<LegacyFramed>,
         network_counters: std::sync::Arc<NetworkCounters>,
@@ -433,8 +441,61 @@ fn negotiation_failure_text(error: &connector::ConnectorError) -> String {
     }
 }
 
+/// How a legacy session signs in, decided from the saved identity before a
+/// socket opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LegacySignIn {
+    /// A legacy key is confirmed: the password is sent, as it is today.
+    WithPassword,
+    /// Nothing is confirmed: no password is sent, and the user signs in on
+    /// the host's own screen.
+    OnHostScreen,
+}
+
+/// The sign-in and the exchange trust a legacy host's connection uses, or
+/// the refusal a confirmed identity of the wrong kind gives. A confirmed
+/// legacy key signs in with the password and binds the exchange to that
+/// key; without one, no password leaves this machine; a confirmed TLS or
+/// unknown entry never belonged to a legacy host.
+fn legacy_sign_in(
+    saved: &peer_identity::SavedIdentity,
+    endpoint: &peer_identity::Endpoint,
+) -> std::result::Result<(LegacySignIn, LegacyTrust), peer_identity::IdentityRefusal> {
+    let endpoint = peer_identity::endpoint_key(endpoint);
+    match saved {
+        peer_identity::SavedIdentity::Legacy(key) => {
+            Ok((LegacySignIn::WithPassword, LegacyTrust::Pinned(*key)))
+        }
+        peer_identity::SavedIdentity::None => {
+            Ok((LegacySignIn::OnHostScreen, LegacyTrust::Unpinned))
+        }
+        peer_identity::SavedIdentity::Tls(pin) => Err(peer_identity::IdentityRefusal::Changed {
+            endpoint,
+            kind: peer_identity::KeyKind::LegacyRsa,
+            observed_fingerprint: None,
+            confirmed_fingerprint: Some(peer_identity::fingerprint(&pin.spki_sha256())),
+        }),
+        peer_identity::SavedIdentity::Unknown => Err(peer_identity::IdentityRefusal::Changed {
+            endpoint,
+            kind: peer_identity::KeyKind::LegacyRsa,
+            observed_fingerprint: None,
+            confirmed_fingerprint: None,
+        }),
+    }
+}
+
+/// What a connected legacy session says about the host's identity: the
+/// exchange saw the confirmed key, or nothing was confirmed for it.
+fn legacy_identity(report: &LegacyReport) -> LegacyIdentity {
+    match report.get().map(|seen| seen.matched) {
+        Some(KeyMatch::Confirmed) => LegacyIdentity::Confirmed,
+        _ => LegacyIdentity::Unconfirmed,
+    }
+}
+
 /// The rest of a connection under Standard RDP Security: no TLS upgrade, the
 /// RC4 layer of `rdp/legacy_security.rs` between the library and the socket.
+#[allow(clippy::too_many_arguments)]
 async fn finish_legacy_connection(
     config: &ConnectionConfig,
     mut connector: ClientConnector,
@@ -442,17 +503,24 @@ async fn finish_legacy_connection(
     network_counters: std::sync::Arc<NetworkCounters>,
     codec_policy: std::sync::Arc<crate::rdp::codec_policy::CodecErrorPolicy>,
     share: Vec<crate::store::share_grants::ShareGrant>,
+    trust: LegacyTrust,
+    endpoint: String,
 ) -> ConnectionOutcome {
     log::warn!(
-        "Connecting to {} with legacy RDP security: weak encryption, host not authenticated",
+        "Connecting to {} with legacy RDP security: weak encryption, 128-bit RC4",
         config.host
     );
-    // The session path passes no confirmed key here until task 3.3 decides
-    // the sign-in and the trust from the saved identity.
+    // The confirmed key the exchange refuses a different one against; the
+    // fingerprints the refusal then carries.
+    let confirmed_key = match trust {
+        LegacyTrust::Pinned(key) => Some(key),
+        LegacyTrust::Unpinned | LegacyTrust::Discover => None,
+    };
+    let report: LegacyReport = std::sync::Arc::new(std::sync::OnceLock::new());
     let stream = crate::rdp::legacy_security::LegacyStream::new(
         MeasuredStream::new(tcp_stream, network_counters.clone()),
-        crate::rdp::legacy_security::LegacyTrust::Unpinned,
-        std::sync::Arc::new(std::sync::OnceLock::new()),
+        trust,
+        report.clone(),
     );
     let mut framed = TokioFramed::new(stream);
     let should_upgrade = match ironrdp_tokio::connect_begin(&mut framed, &mut connector).await {
@@ -479,6 +547,23 @@ async fn finish_legacy_connection(
     {
         Ok(result) => result,
         Err(e) => {
+            // A key other than the confirmed one ends the attempt as a
+            // changed identity, with both fingerprints; anything else keeps
+            // its failure text.
+            if let Some(seen) = report.get()
+                && seen.matched == KeyMatch::Different
+            {
+                let refusal = peer_identity::IdentityRefusal::Changed {
+                    endpoint,
+                    kind: peer_identity::KeyKind::LegacyRsa,
+                    observed_fingerprint: Some(peer_identity::fingerprint(&seen.key.0)),
+                    confirmed_fingerprint: confirmed_key
+                        .as_ref()
+                        .map(|key| peer_identity::fingerprint(&key.0)),
+                };
+                log::warn!("{refusal}");
+                return ConnectionOutcome::IdentityRefused(refusal);
+            }
             log::warn!("RDP connection finalize failed: {:?}", e);
             return ConnectionOutcome::Failed(format!("RDP connection finalize failed: {e}"));
         }
@@ -488,21 +573,23 @@ async fn finish_legacy_connection(
         connection_result.desktop_size.width,
         connection_result.desktop_size.height
     );
-    // A folder goes only to a server whose identity was checked, and this
-    // mode has none to check.
+    // A folder goes only to a server whose identity was checked; Legacy
+    // security's weak encryption keeps every folder local, confirmed key
+    // or not (requirement 2.12).
     let share = share
         .iter()
         .map(|_| {
             let status = crate::rdp::folder_share::status::ShareStatusCell::default();
             status.set(crate::rdp::folder_share::status::ShareState::Unverified {
-                reason: "Folders are not shared over legacy RDP security: the host is not \
-                         authenticated."
+                reason: "Folders are not shared over legacy RDP security: the encryption is \
+                         weak."
                     .into(),
             });
             status
         })
         .collect();
     ConnectionOutcome::RealSessionLegacy {
+        identity: legacy_identity(&report),
         connection_result: Box::new(connection_result),
         framed: Box::new(framed),
         network_counters,
@@ -551,6 +638,24 @@ pub(crate) async fn attempt_rdp_connection_with_share(
         }
     };
     let share = trust.share;
+    // Task 3.3: how a legacy host signs in comes from the saved identity.
+    // A confirmed legacy key signs in with the password and binds the
+    // exchange to that key; without one the host signs in on its own
+    // screen and no password is sent; a confirmed TLS or unknown entry
+    // never matched a legacy host and refuses before a socket opens.
+    let legacy = config.host_profile.security == crate::store::connections::SecurityLayer::Legacy;
+    let (legacy_sign_in, legacy_trust) = if legacy {
+        match legacy_sign_in(&saved_identity, &target.endpoint) {
+            Ok((sign_in, trust)) => (sign_in, trust),
+            Err(refusal) => {
+                log::warn!("{refusal}");
+                return ConnectionOutcome::IdentityRefused(refusal);
+            }
+        }
+    } else {
+        // A TLS host signs in with the password as before.
+        (LegacySignIn::WithPassword, LegacyTrust::Unpinned)
+    };
     let tcp_stream = match tcp_connect(&target).await {
         Ok(s) => s,
         Err(e) => {
@@ -614,7 +719,14 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     }
     log::info!("Advertising {codecs}");
 
-    // Step 2: Create ClientConnector and begin negotiation
+    // Step 2: Create ClientConnector and begin negotiation. The config is
+    // built with the password only for a legacy host whose key was
+    // confirmed; an unconfirmed one gets no password and no automatic
+    // sign-in.
+    let password = match (legacy, legacy_sign_in) {
+        (true, LegacySignIn::OnHostScreen) => "",
+        _ => password,
+    };
     let connector_config =
         build_connector_config_with_codecs(config, password, width, height, codecs);
     let client_addr = tcp_stream
@@ -647,9 +759,7 @@ pub(crate) async fn attempt_rdp_connection_with_share(
     crate::rdp::egfx::attach_to_connector(&mut connector, &codec_policy, graphics_channel);
 
     let network_counters = std::sync::Arc::new(NetworkCounters::default());
-    if config.host_profile.security == crate::store::connections::SecurityLayer::Legacy {
-        // Task 3.3 enforces legacy trust against `saved_identity`.
-        let _ = saved_identity;
+    if legacy {
         return finish_legacy_connection(
             config,
             connector,
@@ -657,6 +767,8 @@ pub(crate) async fn attempt_rdp_connection_with_share(
             network_counters,
             codec_policy,
             share,
+            legacy_trust,
+            peer_identity::endpoint_key(&target.endpoint),
         )
         .await;
     }
@@ -1576,5 +1688,344 @@ mod tests {
                 endpoint: format!("127.0.0.1:{port}"),
             })
         );
+    }
+
+    // ============ Task 3.3: the legacy sign-in from the confirmed key ============
+
+    /// The scripted legacy server in `legacy_security::tests`.
+    use crate::rdp::legacy_security::tests as legacy;
+
+    fn legacy_host_config(port: u16) -> ConnectionConfig {
+        serde_json::from_value(serde_json::json!({
+            "id": "legacy-host",
+            "name": "Legacy Host",
+            "host": "127.0.0.1",
+            "port": port,
+            "username": "alice",
+            "createdAt": "2026-12-11T00:00:00Z",
+            "updatedAt": "2026-12-11T00:00:00Z",
+            "hostProfile": {"security": "legacy"}
+        }))
+        .unwrap()
+    }
+
+    async fn run_test_legacy_attempt(
+        config: &ConnectionConfig,
+        identity: peer_identity::SavedIdentity,
+    ) -> ConnectionOutcome {
+        attempt_rdp_connection_with_share(
+            config,
+            Some("super-secret-password"),
+            1024,
+            768,
+            ConnectionTrust {
+                identity: Ok(identity),
+                share: Vec::new(),
+            },
+            &|| Err(NotOffered::NotInstalled),
+            crate::renderer::display_path::Showing {
+                path: crate::renderer::display_path::Path::Canvas,
+                adapter: crate::renderer::display_path::RenderAdapter::NotYet,
+            },
+            None,
+            HostDecoder::Usable,
+        )
+        .await
+    }
+
+    /// Reads one whole TPKT PDU off the wire.
+    async fn read_tpkt(stream: &mut TcpStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt as _;
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).await.unwrap();
+        let length = u16::from_be_bytes([header[2], header[3]]);
+        let mut pdu = vec![0u8; usize::from(length)];
+        pdu[..4].copy_from_slice(&header);
+        stream.read_exact(&mut pdu[4..]).await.unwrap();
+        pdu
+    }
+
+    async fn write_tpkt(stream: &mut TcpStream, pdu: &[u8]) {
+        use tokio::io::AsyncWriteExt as _;
+        stream.write_all(pdu).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    /// The scripted legacy host's X.224 answer and MCS Connect Response,
+    /// presenting the given certificate under 128-bit RC4. The channel
+    /// list lets the client skip the channel-join exchange.
+    async fn legacy_negotiation(mut stream: TcpStream, certificate: Vec<u8>) -> TcpStream {
+        use ironrdp_pdu::gcc::{
+            ConferenceCreateResponse, EncryptionLevel, EncryptionMethod, RdpVersion,
+            ServerCoreData, ServerCoreOptionalData, ServerEarlyCapabilityFlags, ServerGccBlocks,
+            ServerNetworkData, ServerSecurityData,
+        };
+        use ironrdp_pdu::mcs::{ConnectResponse, DomainParameters};
+        use ironrdp_pdu::nego::{ConnectionConfirm, ResponseFlags, SecurityProtocol};
+        use ironrdp_pdu::x224::{X224, X224Data};
+
+        // X.224: the host answers with standard security alone.
+        read_tpkt(&mut stream).await;
+        let confirm = X224(ConnectionConfirm::Response {
+            flags: ResponseFlags::empty(),
+            protocol: SecurityProtocol::empty(),
+        });
+        write_tpkt(&mut stream, &ironrdp_core::encode_vec(&confirm).unwrap()).await;
+
+        // MCS Connect Response: the host's key.
+        read_tpkt(&mut stream).await;
+        let blocks = ServerGccBlocks {
+            core: ServerCoreData {
+                version: RdpVersion::V10_6,
+                optional_data: ServerCoreOptionalData {
+                    client_requested_protocols: Some(SecurityProtocol::empty()),
+                    early_capability_flags: Some(
+                        ServerEarlyCapabilityFlags::SKIP_CHANNELJOIN_SUPPORTED,
+                    ),
+                },
+            },
+            network: ServerNetworkData {
+                channel_ids: vec![1004],
+                io_channel: legacy::IO_CHANNEL,
+            },
+            security: ServerSecurityData {
+                encryption_method: EncryptionMethod::BIT_128,
+                encryption_level: EncryptionLevel::ClientCompatible,
+                server_random: Some(legacy::SERVER_RANDOM),
+                server_cert: certificate,
+            },
+            message_channel: None,
+            multi_transport_channel: None,
+        };
+        let response = ConnectResponse {
+            conference_create_response: ConferenceCreateResponse::new(1001, blocks).unwrap(),
+            called_connect_id: 0,
+            domain_parameters: DomainParameters::target(),
+        };
+        let wrapper = X224(X224Data {
+            data: ironrdp_core::encode_vec(&response).unwrap().into(),
+        });
+        write_tpkt(&mut stream, &ironrdp_core::encode_vec(&wrapper).unwrap()).await;
+        stream
+    }
+
+    /// The scripted legacy host up to the sign-in: the negotiation, the
+    /// user confirm, then the Client Info PDU the client sent, decrypted.
+    async fn legacy_host_through_sign_in(
+        mut stream: TcpStream,
+        certificate: Vec<u8>,
+    ) -> ironrdp_pdu::rdp::ClientInfoPdu {
+        use ironrdp_pdu::mcs::AttachUserConfirm;
+        use ironrdp_pdu::x224::X224;
+
+        stream = legacy_negotiation(stream, certificate).await;
+        // Erect Domain and Attach User Request, then the user confirm.
+        read_tpkt(&mut stream).await;
+        read_tpkt(&mut stream).await;
+        let confirm = X224(AttachUserConfirm {
+            result: 0,
+            initiator_id: 1001,
+        });
+        write_tpkt(&mut stream, &ironrdp_core::encode_vec(&confirm).unwrap()).await;
+
+        // The Security Exchange, then the encrypted Client Info PDU.
+        let exchange = read_tpkt(&mut stream).await;
+        let mut server = legacy::Server::from_exchange(&exchange);
+        let client_info = read_tpkt(&mut stream).await;
+        let (_, body) = server.open_slow_path(&client_info, legacy::IO_CHANNEL);
+        // The user data behind the security header the client sent; its
+        // INFO_PKT header was split off on the way out, so it goes back on.
+        let mut pdu = vec![0x40, 0, 0, 0];
+        pdu.extend_from_slice(&body);
+        ironrdp_core::decode(&pdu).unwrap()
+    }
+
+    fn legacy_key_id() -> peer_identity::LegacyKeyId {
+        peer_identity::LegacyKeyId::of(&legacy::hex(legacy::MODULUS), 65537)
+    }
+
+    /// A modulus the client did not confirm: the same length, one byte
+    /// flipped, so the certificate still parses.
+    fn other_legacy_key_id() -> peer_identity::LegacyKeyId {
+        let mut modulus = legacy::hex(legacy::MODULUS);
+        modulus[0] ^= 1;
+        peer_identity::LegacyKeyId::of(&modulus, 65537)
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_legacy_host_gets_no_password_and_no_automatic_sign_in() {
+        use ironrdp_pdu::rdp::client_info::ClientInfoFlags;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            legacy_host_through_sign_in(
+                stream,
+                legacy::proprietary_certificate(&legacy::hex(legacy::MODULUS)),
+            )
+            .await
+        });
+
+        let outcome = run_test_legacy_attempt(
+            &legacy_host_config(port),
+            peer_identity::SavedIdentity::None,
+        )
+        .await;
+
+        let info = server_task.await.unwrap();
+        assert_eq!(
+            info.client_info.credentials.password, "",
+            "no key confirmed, so no password is sent"
+        );
+        assert!(
+            !info.client_info.flags.contains(ClientInfoFlags::AUTOLOGON),
+            "without a password there is no automatic sign-in"
+        );
+        assert!(
+            !matches!(outcome, ConnectionOutcome::IdentityRefused(_)),
+            "an unconfirmed legacy host still connects"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_legacy_key_signs_in_with_the_password() {
+        use ironrdp_pdu::rdp::client_info::ClientInfoFlags;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            legacy_host_through_sign_in(
+                stream,
+                legacy::proprietary_certificate(&legacy::hex(legacy::MODULUS)),
+            )
+            .await
+        });
+
+        let outcome = run_test_legacy_attempt(
+            &legacy_host_config(port),
+            peer_identity::SavedIdentity::Legacy(legacy_key_id()),
+        )
+        .await;
+
+        let info = server_task.await.unwrap();
+        assert_eq!(
+            info.client_info.credentials.password, "super-secret-password",
+            "the confirmed key is what a password is sent for"
+        );
+        assert!(
+            info.client_info.flags.contains(ClientInfoFlags::AUTOLOGON),
+            "the password signs in automatically, as it does today"
+        );
+        assert!(
+            !matches!(outcome, ConnectionOutcome::IdentityRefused(_)),
+            "the confirmed key was accepted"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_saved_tls_identity_refuses_a_legacy_host_without_a_connection() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(AtomicBool::new(false));
+        let saw_accept = std::sync::Arc::clone(&accepted);
+        let guard = tokio::spawn(async move {
+            if listener.accept().await.is_ok() {
+                saw_accept.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let target = ConnectionTarget::new("127.0.0.1", port).unwrap();
+        let pin =
+            peer_identity::ConfirmedPin::from_operator_confirmation(peer_identity::ObservedPeer {
+                endpoint: target.endpoint,
+                spki_sha256: [7; 32],
+            });
+        let outcome = run_test_legacy_attempt(
+            &legacy_host_config(port),
+            peer_identity::SavedIdentity::Tls(pin),
+        )
+        .await;
+        guard.abort();
+
+        assert!(
+            !accepted.load(Ordering::SeqCst),
+            "a TLS identity never belonged to a legacy host: no socket opens"
+        );
+        match outcome {
+            ConnectionOutcome::IdentityRefused(peer_identity::IdentityRefusal::Changed {
+                endpoint,
+                kind,
+                observed_fingerprint,
+                confirmed_fingerprint,
+            }) => {
+                assert_eq!(endpoint, format!("127.0.0.1:{port}"));
+                assert_eq!(kind, peer_identity::KeyKind::LegacyRsa);
+                assert_eq!(observed_fingerprint, None, "nothing was observed");
+                assert!(confirmed_fingerprint.is_some());
+            }
+            ConnectionOutcome::IdentityRefused(other) => {
+                panic!("expected a Changed refusal, got {other}")
+            }
+            _ => panic!("expected a Changed refusal, got a non-refusal outcome"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_legacy_key_is_the_changed_identity_outcome() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut modulus = legacy::hex(legacy::MODULUS);
+            modulus[0] ^= 1;
+            let mut stream =
+                legacy_negotiation(stream, legacy::proprietary_certificate(&modulus)).await;
+            // Nothing follows the server's answer: a different key than the
+            // confirmed one stops the exchange before anything is written.
+            use tokio::io::AsyncReadExt as _;
+            let mut any = [0u8; 1];
+            let read =
+                tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut any))
+                    .await;
+            matches!(read, Ok(Ok(n)) if n > 0)
+        });
+
+        let outcome = run_test_legacy_attempt(
+            &legacy_host_config(port),
+            peer_identity::SavedIdentity::Legacy(legacy_key_id()),
+        )
+        .await;
+
+        assert!(
+            !server_task.await.unwrap(),
+            "no byte after the server's key, the Security Exchange least of all"
+        );
+        match outcome {
+            ConnectionOutcome::IdentityRefused(peer_identity::IdentityRefusal::Changed {
+                endpoint,
+                kind,
+                observed_fingerprint,
+                confirmed_fingerprint,
+            }) => {
+                assert_eq!(endpoint, format!("127.0.0.1:{port}"));
+                assert_eq!(kind, peer_identity::KeyKind::LegacyRsa);
+                assert_eq!(
+                    observed_fingerprint,
+                    Some(peer_identity::fingerprint(&other_legacy_key_id().0))
+                );
+                assert_eq!(
+                    confirmed_fingerprint,
+                    Some(peer_identity::fingerprint(&legacy_key_id().0))
+                );
+            }
+            ConnectionOutcome::IdentityRefused(other) => {
+                panic!("expected a Changed refusal, got {other}")
+            }
+            _ => panic!("expected a Changed refusal, got a non-refusal outcome"),
+        }
     }
 }

@@ -70,7 +70,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - Done when the tests show the Security Exchange following for a matching key and for no confirmed key, and no byte after the server's answer for a different key and for discovery, with the report set in every case
   - _Boundary: Legacy transcoder trust_
   - _Requirements: 2.4, 2.9_
-- [ ] 3.3 Decide the legacy sign-in from the confirmed key
+- [x] 3.3 Decide the legacy sign-in from the confirmed key
   - With a confirmed legacy key the connection is built with the password and bound to that key; with none it is built without any password and automatic sign-in; with a confirmed TLS or unknown entry it is refused before a socket opens
   - A different key ends the attempt as a changed identity with both fingerprints; a successful attempt says whether the identity is confirmed, and the session takes that value mechanically until 3.4; no folder is attached in any case; the log states strength, key size and confirmed or not
   - Done when the scripted legacy host sees an empty password without the automatic sign-in flag for an unconfirmed host and the password for a confirmed one, a saved TLS identity refuses a Legacy host without a connection, and a second server key gives the changed-identity outcome

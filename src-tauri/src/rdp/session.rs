@@ -1690,6 +1690,8 @@ impl SessionActor {
                 ))
             }
             ConnectionOutcome::RealSessionLegacy {
+                // Task 3.4 reports it as the session's security state.
+                identity: _,
                 connection_result,
                 framed,
                 codec_policy,
@@ -3095,6 +3097,8 @@ impl SessionActor {
                     ))
                 }
                 ConnectionOutcome::RealSessionLegacy {
+                    // Task 3.4 reports it as the session's security state.
+                    identity: _,
                     connection_result,
                     framed,
                     codec_policy,

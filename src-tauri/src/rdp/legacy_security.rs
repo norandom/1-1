@@ -22,8 +22,10 @@
 
 mod crypto;
 mod stream;
+/// The scripted legacy server, shared with `client::tests`: the throwaway
+/// key, the certificate builder and the server side of the exchange.
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use stream::LegacyStream;
 
@@ -33,10 +35,6 @@ use crypto::SessionKeys;
 #[derive(Default)]
 pub(crate) enum LegacyTrust {
     /// The confirmed key; any other ends the connection.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "constructed by task 3.3 for the confirmed key")
-    )]
     Pinned(LegacyKeyId),
     /// No key is confirmed; the caller sends no password.
     #[default]
