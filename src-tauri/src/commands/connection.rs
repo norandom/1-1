@@ -230,11 +230,3 @@ pub async fn has_saved_password(
         .get_password(&id)
         .map(|password| password.is_some())
 }
-
-#[tauri::command]
-pub async fn get_connection_password(
-    id: String,
-    cred_store: State<'_, CredentialStore>,
-) -> Result<Option<String>, String> {
-    cred_store.get_password(&id)
-}

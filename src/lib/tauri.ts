@@ -259,14 +259,6 @@ export async function hasSavedPassword(id: string): Promise<boolean> {
   return await invoke<boolean>('has_saved_password', { id });
 }
 
-export async function getConnectionPassword(id: string): Promise<string | null> {
-  try {
-    return await invoke<string>('get_connection_password', { id });
-  } catch {
-    return null;
-  }
-}
-
 // ── Imports (task 6.6: library/folder destination, always non-mock) ──
 
 export async function importRdpFile(

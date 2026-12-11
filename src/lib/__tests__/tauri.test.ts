@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import type { CascadedIds, ConnectionSummary, DeletionReport, Folder, Library, LibraryTree } from '../../types';
 
+import * as tauri from '../tauri';
 import {
   connect,
   reviewServerIdentity,
@@ -18,6 +19,7 @@ import {
   deleteLibrary,
   duplicateConnection,
   getLibraryStatus,
+  hasSavedPassword,
   importRdpFile,
   importSshConfig,
   listDescendants,
@@ -27,6 +29,12 @@ import {
   renameFolder,
   renameLibrary,
 } from '../tauri';
+
+const tauriSources = import.meta.glob('../tauri.ts', {
+  query: '?raw',
+  import: 'default',
+  eager: true,
+}) as Record<string, string>;
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 
@@ -324,5 +332,54 @@ describe('connection wrappers (task 6.6, Req 1.1-1.5/10.19)', () => {
       libraryId: 'lib-1',
       folderId: null,
     });
+  });
+});
+
+function invokedCommands(code: string): string[] {
+  const matches = code.matchAll(/\binvoke(?:\s*<[^()]*>)?\s*\(\s*(['"`])([^'"`]+)\1/g);
+  return Array.from(matches, (m) => m[2]);
+}
+
+function invokeCallCount(code: string): number {
+  return Array.from(code.matchAll(/\binvoke\s*[<(]/g)).length;
+}
+
+describe('password access boundary (security-hardening task 5.1, Req 3.5)', () => {
+  it('keeps hasSavedPassword invoking only has_saved_password', async () => {
+    invokeMock.mockResolvedValueOnce(true);
+    await expect(hasSavedPassword('conn-1')).resolves.toBe(true);
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith('has_saved_password', { id: 'conn-1' });
+
+    invokeMock.mockReset();
+    invokeMock.mockResolvedValueOnce(false);
+    await expect(hasSavedPassword('conn-2')).resolves.toBe(false);
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith('has_saved_password', { id: 'conn-2' });
+  });
+
+  it('exposes no wrapper in tauri.ts that invokes a password command other than has_saved_password', () => {
+    const source = tauriSources['../tauri.ts'];
+    expect(source).toBeTruthy();
+
+    const commands = invokedCommands(source);
+    expect(commands.length).toBeGreaterThan(0);
+    expect(commands.length).toBe(invokeCallCount(source));
+
+    const passwordCommands = commands.filter((cmd) => /password/i.test(cmd));
+    expect(passwordCommands).toEqual(['has_saved_password']);
+
+    const exportedPasswordWrappers = Object.keys(tauri).filter((name) => /password/i.test(name));
+    expect(exportedPasswordWrappers).toEqual(['hasSavedPassword']);
+  });
+
+  it('would catch a wrapper that invokes a password-returning command', () => {
+    const sample = `
+      export async function getConnectionPassword(id: string): Promise<string | null> {
+        return await invoke<string>('get_connection_password', { id });
+      }
+    `;
+    expect(invokedCommands(sample)).toEqual(['get_connection_password']);
+    expect(invokeCallCount('invoke(dynamicName)')).toBe(1);
+    expect(invokedCommands('invoke(dynamicName)')).toEqual([]);
+    expect(invokeCallCount("invoke<import('../types').Secret>('get_connection_password')")).toBe(1);
   });
 });

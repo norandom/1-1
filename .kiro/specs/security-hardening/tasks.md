@@ -119,7 +119,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Requirements: 5.6, 5.7_
 
 - [ ] 5. Restrict the app window
-- [ ] 5.1 (P) Remove the window's access to saved passwords
+- [x] 5.1 (P) Remove the window's access to saved passwords
   - The command that returns a saved password, its registration and its wrapper are removed; asking whether a password is saved stays
   - Done when a frontend test shows that no wrapper invokes a password-returning command and both type checks pass
   - _Boundary: Password command removal_

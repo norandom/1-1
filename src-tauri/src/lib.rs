@@ -234,7 +234,6 @@ pub fn run() {
             commands::folder_share::revoke_folder_share,
             commands::connection::import_rdp_file,
             commands::connection::test_connection,
-            commands::connection::get_connection_password,
             commands::connection::has_saved_password,
             commands::launch::take_launch_args,
             commands::launch::copy_text,
