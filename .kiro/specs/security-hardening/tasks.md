@@ -1,85 +1,177 @@
-# Security hardening implementation plan
+# Implementation Plan
 
-Task 1 closes the high findings (session-path peer verification). Task 2 hardens legacy mode without removing it. Tasks 3–6 close the low findings. Task 7 is the regression gate. Each leaf is a focused implementation or test session.
+Group 1 lays the shared types. Group 2 closes the high findings on the TLS session path. Group 3 hardens Legacy security. Group 4 bounds what a server can ask for. Group 5 restricts the app window. Group 6 is the window's side of groups 2, 3 and 1.3. Group 7 validates the whole. Work is test-first; a group ends with every sub-task checked, reviewed and committed, then holds (steering, workflow).
 
-- [ ] 1. Verify the server before credentials on the session path
-- [ ] 1.1 Verify on the session socket before `connect_finalize`
-  - In `rdp/client.rs`, after `peer_identity::handshake`, look up the endpoint's pin (`PinStore::lookup`) and call `SignedTls::verify` (pin match or system-root chain + endpoint name) BEFORE `ironrdp_tokio::connect_finalize`; on failure return `ConnectionOutcome::Failed` with endpoint + observed fingerprint, releasing no credential and attaching no share.
-  - Fixtures: self-signed MITM endpoint refuses credentials; CA-chain-valid endpoint connects; pinned endpoint accepts exactly the pinned key.
-  - _Boundary: rdp/client.rs connect seam_
-  - _Requirements: 1.1, 1.2, 1.5_
-- [ ] 1.2 Re-verify on every reconnect
-  - The reconnect loop in `rdp/session.rs` goes through the same connect path, so verification reruns per socket; pin mismatch ends the session with a distinct error.
-  - Test: scripted server that rotates its key between attempts; second attempt fails closed.
-  - _Boundary: rdp/session.rs reconnect loop_
+- [ ] 1. Foundation: the values the other groups build on
+- [ ] 1.1 Give a saved server identity a kind
+  - A saved identity is either a TLS key or a legacy key; a file written before this change reads as TLS keys, and an entry of a kind this build does not know matches nothing while the rest of the file still reads
+  - The session's read returns none, a TLS key, a legacy key or an unknown entry, and a file that cannot be read stays an error
+  - The read used by folder shares and credential tests returns nothing for a legacy entry
+  - The review is split into selecting the host and offering an observed key of either kind, with the key size for a legacy key; confirm and cancel behave as before
+  - The identity values shared with the connection path (kind, saved identity, legacy key identifier, observed identity) are defined with it; until 3.5 the review command bridges select, today's TLS discovery and offer, so the review works unchanged
+  - Done when the pin store tests show an old file, a legacy entry, an unknown kind and an unreadable file each giving the stated result, and the existing review tests pass
+  - _Boundary: PinStore identity kinds_
+  - _Requirements: 1.6, 2.5, 2.6_
+- [ ] 1.2 (P) Add a desktop size that is within bounds by construction
+  - A size announced by a server is accepted up to 8192 on each axis and refused above it or at zero, with the announced numbers in the error text
+  - A size the client chooses itself is saturated into the same bound
+  - The session's placeholder picture is sized from such a value only, so its byte count cannot overflow
+  - The placeholder picture and its four callers in the session move to the bounded size; nothing else in the session changes here
+  - Done when the unit tests accept 8192 x 8192, refuse 8193 on either axis, 65535 x 65535 and a zero axis, and a placeholder asked for at the largest 32-bit size is built at the bound
+  - _Boundary: DesktopSize, placeholder picture and its callers_
+  - _Requirements: 5.2, 5.4, 5.5_
+- [ ] 1.3 (P) Make the accent colour a validated value in the backend
+  - An accent is kept only as `#rgb`, `#rrggbb` or `#rrggbbaa` in either case; anything else reads as no accent without failing the host or the library
+  - Applies to hosts created, changed and imported through the window and to hosts read from the saved library
+  - The library store's create and update paths and the tests that compare accents move to the validated value
+  - Done when a host with `url(...)`, a named colour or a declaration list as accent loads with no accent and all other fields intact, and valid accents round-trip unchanged in the stored file
+  - _Boundary: ColorAccent, library store_
+  - _Requirements: 6.1, 6.2_
+
+- [ ] 2. The server proves its identity on the session's TLS connection
+- [ ] 2.1 Release the TLS stream only for an accepted identity
+  - After the handshake the connection is accepted by chain and name when nothing is confirmed, and only by the confirmed key when one is; a confirmed legacy or unknown entry refuses a TLS connection as changed
+  - A refusal states the address, the kind, the presented fingerprint and, for a change, the confirmed one, and its text holds no credential
+  - The accepted connection gives out the stream and the CredSSP key; the credential test and the trusted discovery move to it with their behaviour unchanged
+  - The unverified release stays for the session path and the folder attachment until 2.2 removes it, so this task builds on its own
+  - Done when the peer identity tests cover self-signed without a pin, CA-valid for the name, CA-valid for another name, matching pin, pin with a CA-valid other key, and a legacy entry, and the credential test suite passes
+  - _Boundary: VerifiedTls and IdentityRefusal_
   - _Depends: 1.1_
-  - _Requirements: 1.4_
-- [ ] 1.3 Surface the review flow from verification failures
-  - The failure error and the session details name the endpoint and fingerprint and point to `review_server_identity`; confirming there stores the pin and the next attempt accepts it.
-  - Test: review → confirm → connect succeeds; cancel leaves prior trust unchanged.
-  - _Boundary: commands/peer_identity.rs + identity dialog_
+  - _Requirements: 1.2, 1.3, 1.5, 1.11, 2.6_
+- [ ] 2.2 Check the identity on the session path before sign-in
+  - An attempt receives what it may trust, the saved identity or the error of reading it together with the folder grants, in place of the grants alone
+  - Unreadable identities refuse the attempt before a socket opens; a refused identity ends the attempt with a typed outcome, before the drive channel is decided and before sign-in begins
+  - The folder attachment takes the accepted connection, and the unverified release of the stream is removed
+  - The connection without a session, used by probes, trusts chain and name only
+  - Integration: every caller and test stand-in of the attempt (the session and its test modules, the baseline probes, the deletion command) takes the new trust value mechanically; until 2.3 the session passes "nothing confirmed" and treats a refusal as an ordinary failure
+  - Done when a scripted TLS host with a self-signed certificate and no confirmed identity receives no byte after the handshake and the outcome is the refusal, the same host with its key confirmed reaches sign-in, with a folder grant present no drive channel was built on refusal, the folder share suite passes and no unverified release remains
+  - _Boundary: Client connect path, share attachment, callers of the attempt_
   - _Depends: 1.1_
-  - _Requirements: 1.3, 1.6_
-- [ ] 2. Harden legacy mode (kept for old systems)
-- [ ] 2.1 Offer only 128-bit RC4 in the legacy exchange
-  - `Method::OFFERED` becomes `128BIT` only; if the server selects 40/56-bit, refuse with an explanation. Keep the FIPS refusal.
-  - Tests: method matrix 40/56/128/FIPS.
-  - _Boundary: rdp/legacy_security.rs_
-  - _Requirements: 2.2_
-- [ ] 2.2 Pin the legacy server key
-  - Extend the pin store to v2 records with `kind: "tls-spki" | "legacy-rsa"` (v1 files read as tls-spki); fingerprint = SHA-256 over modulus+exponent as presented. Review/confirm flow confirms legacy keys for the endpoint; rotation refuses credentials.
-  - Tests: v1 file migration, unknown kind inert, legacy pin confirm/rotate.
-  - _Boundary: rdp/peer_identity/pins.rs + commands/peer_identity.rs_
-  - _Depends: 1.3_
-  - _Requirements: 2.3, 2.5_
-- [ ] 2.3 Gate legacy autologon on a confirmed pin
-  - In legacy mode, `autologon` is true only when a confirmed legacy pin exists for the endpoint; otherwise connect without autologon (server login screen), no shares, warning shown. Keep shares withheld in legacy regardless.
-  - Tests: pin present → autologon; pin absent → no autologon; key changed → refuse credentials.
-  - _Boundary: rdp/client.rs build_connector_config + rdp/legacy_security.rs_
-  - _Depends: 2.2_
-  - _Requirements: 2.4, 2.7_
-- [ ] 2.4 Persistent legacy indicator in the session UI
-  - While a legacy session runs, the session chrome shows "Legacy security — weak encryption" (plus pin-verified state); the connect-time warning text stays.
-  - _Boundary: src/components/session/ + SessionInfo_
+  - _Requirements: 1.1, 1.4, 1.6_
+- [ ] 2.3 Let the session read trust per attempt and end for good on a refusal
+  - The session reads the saved identity on every attempt, reconnects included, from a source the connect command builds on the pin store
+  - A refused identity at connect or during a reconnect ends the session without another attempt and leaves the refusal and its text in the session's details; a connected session reports its security as TLS
+  - Done when the session tests show one read per attempt, no further attempt after a refusal on the first try and inside the reconnect loop, and an unreadable store reaching the details as such
+  - _Boundary: Session actor additions_
+  - _Requirements: 1.7, 1.8, 2.10_
+
+- [ ] 3. Legacy security, hardened
+- [ ] 3.1 Offer and accept 128-bit encryption only
+  - The legacy offer names 128-bit RC4 alone; the 40- and 56-bit key paths are removed
+  - A server answer of 40 bits, 56 bits, FIPS or an unknown method fails the exchange with the selected strength in the text, before anything further is written
+  - Done when the scripted-server tests show the offer bytes, the four refusals with nothing written after the server's answer, and the 128-bit vectors still passing
+  - _Boundary: Legacy transcoder trust_
+  - _Requirements: 2.2, 2.3_
+- [ ] 3.2 Enforce or report the server's legacy key inside the exchange
+  - The legacy key has a stable identifier over its modulus and exponent, the same for the proprietary and the X.509 form of one key
+  - The stream is created with one of three trusts: the confirmed key, none, or discovery; it leaves what it saw (key, size, match) for its creator
+  - A different key than the confirmed one, and discovery, stop before the Security Exchange is sent
+  - The session path's one caller passes "no confirmed key" until 3.3
+  - Done when the tests show the Security Exchange following for a matching key and for no confirmed key, and no byte after the server's answer for a different key and for discovery, with the report set in every case
+  - _Boundary: Legacy transcoder trust_
+  - _Requirements: 2.4, 2.9_
+- [ ] 3.3 Decide the legacy sign-in from the confirmed key
+  - With a confirmed legacy key the connection is built with the password and bound to that key; with none it is built without any password and automatic sign-in; with a confirmed TLS or unknown entry it is refused before a socket opens
+  - A different key ends the attempt as a changed identity with both fingerprints; a successful attempt says whether the identity is confirmed, and the session takes that value mechanically until 3.4; no folder is attached in any case; the log states strength, key size and confirmed or not
+  - Done when the scripted legacy host sees an empty password without the automatic sign-in flag for an unconfirmed host and the password for a confirmed one, a saved TLS identity refuses a Legacy host without a connection, and a second server key gives the changed-identity outcome
+  - _Boundary: Client connect path_
+  - _Depends: 1.1, 2.2_
+  - _Requirements: 2.1, 2.6, 2.7, 2.8, 2.9, 2.12_
+- [ ] 3.4 Carry the legacy state through the session
+  - A connected legacy session reports its security as Legacy with the identity confirmed or not; a refused legacy identity is terminal like a TLS one, at connect and in the reconnect loop
+  - Done when the session tests show the legacy security state in the details for both cases and no further attempt after a changed legacy key
+  - _Boundary: Session actor additions_
   - _Depends: 2.3_
-  - _Requirements: 2.1, 2.6_
-- [ ] 3. Harden the webview
-- [ ] 3.1 Set a CSP in tauri.conf.json
-  - `app.security.csp`: `default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'`. Verify the dev and built app render and function with no console CSP violations.
-  - _Boundary: src-tauri/tauri.conf.json_
-  - _Requirements: 3.1_
-- [ ] 3.2 Remove the unused `get_connection_password` command
-  - Remove the command from `commands/connection.rs`, its registration in `lib.rs`, and the wrapper in `src/lib/tauri.ts`; grep proves no caller. `has_saved_password` stays.
-  - _Boundary: commands + lib.rs + src/lib/tauri.ts_
-  - _Requirements: 3.2, 3.3_
-- [ ] 4. Confine shared folders against traversal
-- [ ] 4.1 Normalize and confine remote drive paths
-  - In `rdp/folder_share.rs` (and the unix/worker backends), normalize each server path: reject absolute paths, drive letters, `..`; resolve handle-relative under the bound grant root; rename destinations checked the same way; unknown/outside-root → the same denial result as other denials (no existence oracle).
-  - Tests: `..`, `%2e`-style encoded traversal, absolute, rename destination, symlink swap inside root.
-  - _Boundary: rdp/folder_share.rs, folder_share/unix.rs, worker.rs_
-  - _Requirements: 4.1, 4.2, 4.3, 4.4_
-- [ ] 5. Clamp server-controlled sizes
-- [ ] 5.1 Clamp announced desktop size before allocation
-  - In `rdp/session.rs` (initial connect and reactivation paths) clamp width/height to 8192×8192 with checked arithmetic before `DecodedImage`/framebuffer allocation; `rdp/display.rs` mock frame uses checked/saturating sizing and refuses above the cap.
-  - Tests: 8192×8192 ok, u32::MAX rejected, overflow cannot wrap.
-  - _Boundary: rdp/session.rs, rdp/display.rs_
-  - _Requirements: 5.1, 5.2, 5.4_
-- [ ] 5.2 Answer unknown drive device ids without work
-  - `folder_share/unix.rs` device-id routing returns a protocol error for unknown ids without per-request allocation or filesystem I/O.
-  - _Boundary: rdp/folder_share/unix.rs_
-  - _Requirements: 5.3, 5.4_
-- [ ] 6. Validate colorAccent everywhere
-- [ ] 6.1 Rust-side validation
-  - `store/connections.rs` validates `colorAccent` on create/update/import (`#rgb|#rrggbb|#rrggbbaa`), storing null otherwise; `parse_rdp_file` and command-line import paths included.
-  - _Boundary: store/connections.rs_
-  - _Requirements: 6.1, 6.3_
-- [ ] 6.2 Frontend validation before render
-  - `src/types.ts` + `ConnectionForm.tsx`/`QuickConnect.tsx` apply the same rule to the stored value before using it in `style`.
-  - _Boundary: src/types.ts, connection form components_
-  - _Depends: 6.1_
-  - _Requirements: 6.2, 6.3_
-- [ ] 7. Regression gate
-  - Run `cargo nextest run`, `cargo test --doc`, `npx vitest run`, `npx tsc --noEmit`, `cargo clippy -- -D warnings`, `cargo fmt --check`; then re-run the Sunfire Review scan and confirm the 3 high + 2 medium findings are closed and the low findings of tasks 3–6 are closed.
-  - _Boundary: whole repo_
-  - _Depends: 1, 2, 3, 4, 5, 6_
-  - _Requirements: all_
+  - _Requirements: 2.9, 2.10_
+- [ ] 3.5 Review the identity of a legacy host
+  - The review observes a host's key by its Security setting: TLS discovery as today, or the legacy exchange up to the server's key with no credential and nothing sent after it; it replaces the bridge of 1.1
+  - The review returns the key's kind and, for a legacy key, its size; confirming saves it as the address's identity
+  - Done when a review of the scripted legacy host returns a legacy key with its size while the host saw no Security Exchange, a connection after confirming signs in with the password, and a second server key is refused as changed
+  - _Boundary: Identity review, Client connect path, review command_
+  - _Depends: 1.1, 3.2, 3.3_
+  - _Requirements: 2.4, 2.5_
+
+- [ ] 4. Bound what a server can ask for
+- [ ] 4.1 Refuse an oversized desktop at connect, reconnect and reactivation
+  - The announced size is checked before the session reserves a picture for it, at all three places
+  - A refusal ends the session with the size in the error and without a reconnect
+  - Done when a scripted reactivation to 9000 x 100 and a connection result of 65535 x 65535 each end the session with that error and no further attempt, and sizes within the bound behave as before
+  - _Boundary: Session actor additions_
+  - _Depends: 1.2, 2.3_
+  - _Requirements: 5.1, 5.3_
+- [ ] 4.2 (P) Refuse share paths that leave the folder before any file call
+  - Paths for open, create, directory listing and rename target are checked as text after separators are normalised: a dot or dot-dot part, a rooted form or a drive or device prefix gets the access-denied reply of the request's shape and reaches neither the link count nor the drive backend
+  - Done when each refused spelling, with back and forward slashes, gets access denied while a recording backend saw nothing, and `%2e%2e` stays an ordinary name inside the folder
+  - _Boundary: Share path gate_
+  - _Requirements: 4.2, 4.4, 4.5_
+- [ ] 4.3 Pin that links and mounts inside a shared folder are not followed
+  - Tests on the real drive backend show that a link or junction inside the folder that points outside, also one swapped in after the share began, is refused for open, list and rename with the same status whether or not its target exists
+  - On Windows the link count verifies that what it opened lies below the shared folder and otherwise refuses the change
+  - Done when the Unix tests pass on this machine and the Windows tests and the link-count check compile under their platform condition and pass on the native Windows job; where that job was not run, the validation notes say "not checked on Windows"
+  - _Boundary: Share path gate_
+  - _Requirements: 4.1, 4.3_
+- [ ] 4.4 Answer requests for unknown drive devices at admission
+  - A drive or device-control request for a device 1-1 did not announce gets an invalid-device reply at once, takes no slot and is not queued; the Unix router replies the same instead of staying silent
+  - One log line per session mentions such requests
+  - Not parallel with 4.3: both add to the Unix share tests
+  - Done when ten thousand such requests each get the reply, the count of open requests stays zero, a following valid request is served and one log line was written
+  - _Boundary: Share worker admission_
+  - _Requirements: 5.6, 5.7_
+
+- [ ] 5. Restrict the app window
+- [ ] 5.1 (P) Remove the window's access to saved passwords
+  - The command that returns a saved password, its registration and its wrapper are removed; asking whether a password is saved stays
+  - Done when a frontend test shows that no wrapper invokes a password-returning command and both type checks pass
+  - _Boundary: Password command removal_
+  - _Requirements: 3.5_
+- [ ] 5.2 (P) Set the window's content security policy
+  - The released policy allows scripts, styles, fonts and images from the bundle, inline-data images, and connections to the backend only; plugins, base changes, form targets and embedding are forbidden
+  - The development policy adds only what the development server needs
+  - Done when the configuration carries both policies as the design lists them and the app starts in development and as a release build on this machine without a policy violation in the console on the start screen
+  - _Boundary: Window policy_
+  - _Requirements: 3.1, 3.2, 3.4_
+
+- [ ] 6. The window's side
+- [ ] 6.1 Show a refused identity with review and connect again
+  - The session's details in the window carry the security state and the refusal; the error view shows the address, what happened, the presented fingerprint and for a change the confirmed one
+  - "Review server identity" opens the existing review for the host; after a confirmation the main action is "Connect again", which connects the host from the same view; for unreadable identities only the message and "Connect again" appear
+  - Done when the component tests show each cause's text and fingerprints, the review opening, and the main action changing after a confirmation and calling the connect action
+  - _Boundary: IdentityRefusalPanel_
+  - _Depends: 2.3_
+  - _Requirements: 1.5, 1.9, 1.10, 2.9_
+- [ ] 6.2 Mark legacy sessions
+  - A legacy session's tab carries a badge named "Legacy security: weak encryption"; the status bar states for the active legacy session whether the host's identity is confirmed and, if not, that no password was sent and how to change that
+  - A TLS session shows neither
+  - Done when the component tests show badge and both texts for a legacy session and nothing for a TLS session, and a test or the walk of 7.2 shows the badge in fullscreen and with the sidebar, toolbar and bottom bar hidden
+  - _Boundary: SecurityStatus and tab badge_
+  - _Depends: 3.4_
+  - _Requirements: 2.10, 2.11_
+- [ ] 6.3 Show a legacy key in the identity review
+  - The review names a legacy key as such with its size and warns below 2048 bits that the key itself is weak; a TLS key looks as before
+  - Done when the dialog test shows the label, the size and the warning for a 512-bit legacy key and neither for a TLS key
+  - _Boundary: Identity review_
+  - _Depends: 3.5_
+  - _Requirements: 2.4_
+- [ ] 6.4 (P) Apply the accent rule wherever the window shows or writes an accent
+  - One function decides whether a value is an accent; the dashboard card, the host form and quick connect show the default for anything else, and the translucent variant is derived only from a six-digit value
+  - A host command line is written and read without an accent that fails the rule
+  - Done when the frontend tests use the same accepted and refused values as the backend test and a bad stored accent renders the default
+  - _Boundary: color-accent_
+  - _Requirements: 6.3, 6.4_
+
+- [ ] 7. Validation
+- [ ] 7.1 Run the gates and remove what the change made stale
+  - All Rust tests with nextest and the doc tests, clippy with warnings denied, the format check, the frontend tests and the type check pass
+  - No comment or log text still says that a desktop permits self-signed hosts or that the legacy host is simply "not authenticated"; a search of the log statements added by this specification finds no password
+  - Done when every gate is green on this machine and the search results are recorded in the specification's validation notes
+  - _Depends: 2.3, 3.5, 4.1, 4.2, 4.3, 4.4, 5.1, 5.2, 6.1, 6.2, 6.3, 6.4_
+  - _Requirements: 1.11_
+- [ ] 7.2 Check the built app against real hosts
+  - The release build is walked through connect, session, settings, import, folder share review and update check with the console open on macOS, and on Windows and Linux where a machine is at hand; any system not checked is named as not checked
+  - A lab host with a self-signed certificate is refused, reviewed and connected again from the session view; the lab legacy host signs in on its own screen before its key is confirmed and automatically after
+  - Precondition: a person at the window and the two lab hosts; a step whose host or person is missing is named as not checked, like a system that was not at hand
+  - A legacy session keeps its badge in fullscreen and with the sidebar, toolbar and bottom bar hidden
+  - If a style element is blocked, the documented fallback for styles is applied and noted, and the gates of 7.1 and the start check of 5.2 are run again
+  - Done when the validation notes list each step with its result per system, and the open findings of the scan are matched against the tasks that closed them, with the scan to be run again by the maintainer
+  - _Depends: 7.1_
+  - _Requirements: 1.9, 1.10, 2.7, 2.8, 2.10, 3.3_
