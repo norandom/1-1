@@ -91,7 +91,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Depends: 1.1, 3.2, 3.3_
   - _Requirements: 2.4, 2.5_
 
-- [ ] 4. Bound what a server can ask for
+- [x] 4. Bound what a server can ask for
 - [x] 4.1 Refuse an oversized desktop at connect, reconnect and reactivation
   - The announced size is checked before the session reserves a picture for it, at all three places
   - A refusal ends the session with the size in the error and without a reconnect
@@ -110,7 +110,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - Done when the Unix tests pass on this machine and the Windows tests and the link-count check compile under their platform condition and pass on the native Windows job; where that job was not run, the validation notes say "not checked on Windows"
   - _Boundary: Share path gate_
   - _Requirements: 4.1, 4.3_
-- [ ] 4.4 Answer requests for unknown drive devices at admission
+- [x] 4.4 Answer requests for unknown drive devices at admission
   - A drive or device-control request for a device 1-1 did not announce gets an invalid-device reply at once, takes no slot and is not queued; the Unix router replies the same instead of staying silent
   - One log line per session mentions such requests
   - Not parallel with 4.3: both add to the Unix share tests

@@ -5,12 +5,13 @@ use super::{BindError, DriveRouter, UnixBoundRoot, link_count, open_folder};
 use crate::rdp::folder_share::{ShareBackend, ShareRoot, identity_of};
 use ironrdp_rdpdr::backend::RdpdrBackend;
 use ironrdp_rdpdr::pdu::efs::{
-    Boolean, CreateDisposition, CreateOptions, DesiredAccess, DeviceCloseRequest,
-    DeviceCreateRequest, DeviceIoRequest, DeviceReadRequest, DeviceWriteRequest, FileAttributes,
-    FileDispositionInformation, FileEndOfFileInformation, FileInformationClass,
-    FileInformationClassLevel, FileRenameInformation, MajorFunction, MinorFunction,
-    SecurityInformation, ServerDriveIoRequest, ServerDriveQueryDirectoryRequest,
-    ServerDriveSetInformationRequest, ServerDriveSetSecurityRequest, SharedAccess,
+    AnyIoCtlCode, Boolean, CreateDisposition, CreateOptions, DecodedDeviceControlRequest,
+    DesiredAccess, DeviceCloseRequest, DeviceControlRequest, DeviceCreateRequest, DeviceIoRequest,
+    DeviceReadRequest, DeviceWriteRequest, FileAttributes, FileDispositionInformation,
+    FileEndOfFileInformation, FileInformationClass, FileInformationClassLevel,
+    FileRenameInformation, MajorFunction, MinorFunction, SecurityInformation, ServerDriveIoRequest,
+    ServerDriveQueryDirectoryRequest, ServerDriveSetInformationRequest,
+    ServerDriveSetSecurityRequest, SharedAccess,
 };
 use ironrdp_rdpdr_native::backend::NixRdpdrBackend;
 use std::collections::HashMap;
@@ -20,6 +21,7 @@ use std::time::Duration;
 
 const SUCCESS: u32 = 0;
 const NO_SUCH_FILE: u32 = 0xC000_000F;
+const INVALID_DEVICE_REQUEST: u32 = 0xC000_0010;
 const ACCESS_DENIED: u32 = 0xC000_0022;
 const MEDIA_WRITE_PROTECTED: u32 = 0xC000_00A2;
 const FIRST: u32 = 27;
@@ -891,4 +893,145 @@ fn symlinks_pointing_outside_are_refused_for_open_list_and_rename() {
     assert_eq!(fs::read(outside.join("secret.txt")).unwrap(), b"outside");
     assert!(!outside.join("moved.txt").exists());
     assert_eq!(fs::read(share.join("data.bin")).unwrap(), CONTENT);
+}
+
+#[test]
+fn drive_router_replies_invalid_device_request_for_unknown_devices_without_per_request_logs() {
+    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::thread::ThreadId;
+
+    struct Capture(Mutex<Vec<(ThreadId, String)>>);
+    impl log::Log for Capture {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((std::thread::current().id(), record.args().to_string()));
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    static CAPTURE: OnceLock<&'static Capture> = OnceLock::new();
+    let capture = *CAPTURE.get_or_init(|| {
+        let capture: &'static Capture = Box::leak(Box::new(Capture(Mutex::new(Vec::new()))));
+        log::set_logger(capture).expect("no other logger in this test process");
+        log::set_max_level(log::LevelFilter::Warn);
+        capture
+    });
+
+    let (_dir, base) = real_dir();
+    let share = base.join("share0");
+    fs::create_dir(&share).unwrap();
+    fs::write(share.join("data.bin"), CONTENT).unwrap();
+    let bound = bind(&share).unwrap();
+    let mut router = DriveRouter::new(HashMap::from([(
+        FIRST,
+        Box::new(NixRdpdrBackend::new(bound.file_base().to_owned())) as Box<dyn RdpdrBackend>,
+    )]));
+
+    let me = std::thread::current().id();
+    let before = capture
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .len();
+
+    let unknown = FIRST + 99;
+    for completion_id in 1..=10u32 {
+        let io_replies = router
+            .handle_drive_io_request(ServerDriveIoRequest::DeviceReadRequest(DeviceReadRequest {
+                device_io_request: DeviceIoRequest {
+                    device_id: unknown,
+                    file_id: 1,
+                    completion_id,
+                    major_function: MajorFunction::Read,
+                    minor_function: MinorFunction::from(0),
+                },
+                length: 16,
+                offset: 0,
+            }))
+            .unwrap();
+        assert_eq!(
+            io_replies.len(),
+            1,
+            "router replies instead of staying silent"
+        );
+        let bytes = io_replies[0].encode_unframed_pdu().unwrap();
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!(
+            (word(4), word(8), word(12)),
+            (unknown, completion_id, INVALID_DEVICE_REQUEST)
+        );
+
+        let ctrl_replies = router
+            .handle_drive_device_control(DecodedDeviceControlRequest {
+                request: DeviceControlRequest {
+                    header: DeviceIoRequest {
+                        device_id: unknown,
+                        file_id: 1,
+                        completion_id: completion_id + 100,
+                        major_function: MajorFunction::DeviceControl,
+                        minor_function: MinorFunction::from(0),
+                    },
+                    output_buffer_length: 0,
+                    input_buffer_length: 0,
+                    io_control_code: AnyIoCtlCode(0),
+                },
+                input_buffer: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            ctrl_replies.len(),
+            1,
+            "router replies to unknown device control"
+        );
+        let bytes = ctrl_replies[0].encode_unframed_pdu().unwrap();
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!(
+            (word(4), word(8), word(12)),
+            (unknown, completion_id + 100, INVALID_DEVICE_REQUEST)
+        );
+    }
+
+    let records = capture.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let warnings: Vec<_> = records[before..]
+        .iter()
+        .filter(|(thread, _)| *thread == me)
+        .map(|(_, line)| line.clone())
+        .collect();
+    assert!(
+        warnings.is_empty(),
+        "DriveRouter must not log per unknown-device request (got {warnings:#?})"
+    );
+
+    // Announced drive still serves requests normally after unknown-device traffic.
+    let valid_replies = router
+        .handle_drive_io_request(ServerDriveIoRequest::ServerCreateDriveRequest(
+            DeviceCreateRequest {
+                device_io_request: DeviceIoRequest {
+                    device_id: FIRST,
+                    file_id: 0,
+                    completion_id: 500,
+                    major_function: MajorFunction::Create,
+                    minor_function: MinorFunction::from(0),
+                },
+                desired_access: DesiredAccess::GENERIC_READ,
+                allocation_size: 0,
+                file_attributes: FileAttributes::empty(),
+                shared_access: SharedAccess::FILE_SHARE_READ,
+                create_disposition: CreateDisposition::FILE_OPEN,
+                create_options: CreateOptions::empty(),
+                path: r"\data.bin".into(),
+            },
+        ))
+        .unwrap();
+    assert_eq!(valid_replies.len(), 1);
+    let bytes = valid_replies[0].encode_unframed_pdu().unwrap();
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    assert_eq!((word(4), word(8), word(12)), (FIRST, 500, SUCCESS));
 }

@@ -24,7 +24,7 @@ use ironrdp_pdu::PduResult;
 use ironrdp_rdpdr::Rdpdr;
 use ironrdp_rdpdr::backend::RdpdrBackend;
 use ironrdp_rdpdr::pdu::efs::{
-    AnyIoCtlCode, DecodedDeviceControlRequest, DeviceControlRequest, DeviceIoRequest,
+    AnyIoCtlCode, DecodedDeviceControlRequest, DeviceControlRequest, DeviceIoRequest, NtStatus,
     PrinterIoRequest, ServerDeviceAnnounceResponse, ServerDriveIoRequest,
 };
 use ironrdp_rdpdr::pdu::esc::{ScardCall, ScardIoCtlCode};
@@ -290,35 +290,12 @@ impl DriveRouter {
     }
 
     fn drive(&mut self, device_id: u32) -> Option<&mut Box<dyn RdpdrBackend>> {
-        let drive = self.drives.get_mut(&device_id);
-        if drive.is_none() {
-            log::warn!("folder share: request for unknown device {device_id}");
-        }
-        drive
+        self.drives.get_mut(&device_id)
     }
 
     /// Any drive, for the device classes none of them serve.
     fn any(&mut self) -> Option<&mut Box<dyn RdpdrBackend>> {
         self.drives.values_mut().next()
-    }
-}
-
-fn io_request(req: &ServerDriveIoRequest) -> &DeviceIoRequest {
-    match req {
-        ServerDriveIoRequest::ServerCreateDriveRequest(r) => &r.device_io_request,
-        ServerDriveIoRequest::ServerDriveQueryInformationRequest(r) => &r.device_io_request,
-        ServerDriveIoRequest::DeviceCloseRequest(r) => &r.device_io_request,
-        ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(r) => &r.device_io_request,
-        ServerDriveIoRequest::ServerDriveNotifyChangeDirectoryRequest(r) => &r.device_io_request,
-        ServerDriveIoRequest::ServerDriveQueryVolumeInformationRequest(r) => &r.device_io_request,
-        ServerDriveIoRequest::DeviceControlRequest(r) => &r.header,
-        ServerDriveIoRequest::DeviceReadRequest(r) => &r.device_io_request,
-        ServerDriveIoRequest::DeviceWriteRequest(r) => &r.device_io_request,
-        ServerDriveIoRequest::DeviceFlushBuffersRequest(r) => &r.device_io_request,
-        ServerDriveIoRequest::ServerDriveSetInformationRequest(r) => &r.device_io_request,
-        ServerDriveIoRequest::ServerDriveLockControlRequest(r) => &r.device_io_request,
-        ServerDriveIoRequest::ServerDriveQuerySecurityRequest(r) => &r.device_io_request,
-        ServerDriveIoRequest::ServerDriveSetSecurityRequest(r) => &r.device_io_request,
     }
 }
 
@@ -364,9 +341,14 @@ impl RdpdrBackend for DriveRouter {
     }
 
     fn handle_drive_io_request(&mut self, req: ServerDriveIoRequest) -> PduResult<Vec<SvcMessage>> {
-        let device_id = io_request(&req).device_id;
-        self.drive(device_id)
-            .map_or(Ok(Vec::new()), |d| d.handle_drive_io_request(req))
+        let device_id = super::worker::io_request(&req).device_id;
+        match self.drive(device_id) {
+            Some(drive) => drive.handle_drive_io_request(req),
+            None => Ok(vec![super::worker::error_reply(
+                &req,
+                NtStatus::INVALID_DEVICE_REQUEST,
+            )?]),
+        }
     }
 
     fn handle_drive_device_control(
@@ -374,8 +356,13 @@ impl RdpdrBackend for DriveRouter {
         req: DecodedDeviceControlRequest<AnyIoCtlCode>,
     ) -> PduResult<Vec<SvcMessage>> {
         let device_id = req.request.header.device_id;
-        self.drive(device_id)
-            .map_or(Ok(Vec::new()), |d| d.handle_drive_device_control(req))
+        match self.drive(device_id) {
+            Some(drive) => drive.handle_drive_device_control(req),
+            None => Ok(vec![super::worker::control_error(
+                &req.request.header,
+                NtStatus::INVALID_DEVICE_REQUEST,
+            )]),
+        }
     }
 
     fn poll_deferred_messages(&mut self) -> PduResult<Vec<SvcMessage>> {

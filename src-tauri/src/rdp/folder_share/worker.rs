@@ -34,7 +34,7 @@ use ironrdp_rdpdr::pdu::esc::{ScardCall, ScardIoCtlCode};
 use ironrdp_rdpdr::pdu::esp::PortIoRequest;
 use ironrdp_svc::SvcMessage;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard, mpsc},
     thread,
     time::Duration,
@@ -157,6 +157,11 @@ pub(crate) struct WorkerBackend {
     drive_security: bool,
     /// What each drive achieved, by device ID, for the session details.
     statuses: HashMap<u32, ShareStatusCell>,
+    /// Device IDs 1-1 announced on this session; requests for any other device
+    /// are answered at admission without taking a slot or queueing (Req 5.6, 5.7).
+    announced_devices: HashSet<u32>,
+    /// Whether the once-per-session warning for unknown devices has been written.
+    logged_unknown_device: bool,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -216,14 +221,28 @@ impl WorkerBackend {
             ready,
             drive_security,
             statuses: HashMap::new(),
+            announced_devices: HashSet::new(),
+            logged_unknown_device: false,
             worker: Some(worker),
         }
     }
 
-    /// Record each drive's protocol evidence in its status (task 5.3).
+    /// Record each drive's protocol evidence in its status (task 5.3) and
+    /// register those device IDs as the session's announced drives.
     pub(crate) fn with_statuses(mut self, statuses: HashMap<u32, ShareStatusCell>) -> Self {
+        self.announced_devices = statuses.keys().copied().collect();
         self.statuses = statuses;
         self
+    }
+
+    fn note_unknown_device(&mut self, device_id: u32) {
+        if !self.logged_unknown_device {
+            self.logged_unknown_device = true;
+            log::warn!(
+                "Folder share: refused request for unannounced device {device_id}; \
+                 further unknown-device requests in this session will be answered quietly"
+            );
+        }
     }
 
     fn status(&self, device_id: u32) -> Option<&ShareStatusCell> {
@@ -507,6 +526,10 @@ impl RdpdrBackend for WorkerBackend {
 
     fn handle_drive_io_request(&mut self, req: ServerDriveIoRequest) -> PduResult<Vec<SvcMessage>> {
         let io = io_request(&req).clone();
+        if !self.announced_devices.contains(&io.device_id) {
+            self.note_unknown_device(io.device_id);
+            return Ok(vec![error_reply(&req, NtStatus::INVALID_DEVICE_REQUEST)?]);
+        }
         if std::env::var_os("ONE_ONE_SHARE_TRACE").is_some() {
             let path = match &req {
                 ServerDriveIoRequest::ServerCreateDriveRequest(create) => create.path.as_str(),
@@ -546,6 +569,13 @@ impl RdpdrBackend for WorkerBackend {
         req: DecodedDeviceControlRequest<AnyIoCtlCode>,
     ) -> PduResult<Vec<SvcMessage>> {
         let header = req.request.header.clone();
+        if !self.announced_devices.contains(&header.device_id) {
+            self.note_unknown_device(header.device_id);
+            return Ok(vec![control_error(
+                &header,
+                NtStatus::INVALID_DEVICE_REQUEST,
+            )]);
+        }
         if let Err(status) = self.admit(&header, 0) {
             if let Some(cell) = self.status(header.device_id) {
                 cell.replied(Some(u32::from(header.major_function)), u32::from(status));
@@ -642,7 +672,7 @@ pub(crate) fn io_request(req: &ServerDriveIoRequest) -> &DeviceIoRequest {
     }
 }
 
-fn control_error(header: &DeviceIoRequest, status: NtStatus) -> SvcMessage {
+pub(super) fn control_error(header: &DeviceIoRequest, status: NtStatus) -> SvcMessage {
     SvcMessage::from(RdpdrPdu::DeviceControlResponse(DeviceControlResponse {
         device_io_reply: DeviceIoResponse::new(header.clone(), status),
         output_buffer: None,
