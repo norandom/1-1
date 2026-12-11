@@ -23,6 +23,8 @@
 
 use crate::rdp::peer_identity::host_endpoint_key;
 use crate::store::atomic_write::write_atomic;
+#[cfg(test)]
+use crate::store::connections::ColorAccent;
 use crate::store::connections::{ConnectionConfig, ConnectionInput};
 use crate::store::share_grants::ShareGrantStore;
 use chrono::{DateTime, Utc};
@@ -5112,7 +5114,7 @@ mod unification_tests {
         assert_eq!(alpha.port, 3389);
         assert_eq!(alpha.username, "admin");
         assert_eq!(alpha.domain, "CORP");
-        assert_eq!(alpha.color_accent, Some("#ff0000".to_string()));
+        assert_eq!(alpha.color_accent, ColorAccent::parse("#ff0000"));
         assert_eq!(alpha.tags, vec!["prod".to_string(), "dc".to_string()]);
         assert_eq!(alpha.display_width, Some(2560));
         assert_eq!(alpha.display_height, Some(1440));
@@ -5611,7 +5613,7 @@ mod connection_crud_tests {
         input.port = 3390;
         input.username = "admin".into();
         input.domain = "DOM".into();
-        input.color_accent = Some("#ff8800".into());
+        input.color_accent = ColorAccent::parse("#ff8800");
         input.tags = vec!["tag1".into()];
         input.display_width = Some(1920);
         input.display_height = Some(1080);
@@ -5623,7 +5625,7 @@ mod connection_crud_tests {
         assert_eq!(fetched.port, 3390);
         assert_eq!(fetched.username, "admin");
         assert_eq!(fetched.domain, "DOM");
-        assert_eq!(fetched.color_accent, Some("#ff8800".to_string()));
+        assert_eq!(fetched.color_accent, ColorAccent::parse("#ff8800"));
         assert_eq!(fetched.tags, vec!["tag1".to_string()]);
         assert_eq!(fetched.display_width, Some(1920));
         assert_eq!(fetched.display_height, Some(1080));
@@ -5847,7 +5849,7 @@ mod connection_crud_tests {
         rich.port = 3390;
         rich.username = "admin".into();
         rich.domain = "CORP".into();
-        rich.color_accent = Some("#ff8800".into());
+        rich.color_accent = ColorAccent::parse("#ff8800");
         rich.tags = vec!["prod".into(), "rdp".into()];
         rich.display_width = Some(2560);
         rich.display_height = Some(1440);
@@ -5862,7 +5864,7 @@ mod connection_crud_tests {
         assert_eq!(reloaded.port, 3390);
         assert_eq!(reloaded.username, "admin");
         assert_eq!(reloaded.domain, "CORP");
-        assert_eq!(reloaded.color_accent, Some("#ff8800".to_string()));
+        assert_eq!(reloaded.color_accent, ColorAccent::parse("#ff8800"));
         assert_eq!(reloaded.tags, vec!["prod".to_string(), "rdp".to_string()]);
         assert_eq!(reloaded.display_width, Some(2560));
         assert_eq!(reloaded.display_height, Some(1440));
@@ -5932,7 +5934,7 @@ mod connection_crud_tests {
             ..sample("Web", "web.invalid")
         };
         input.username = "svc".into();
-        input.color_accent = Some("#00ff00".into());
+        input.color_accent = ColorAccent::parse("#00ff00");
         input.tags = vec!["prod".into()];
         input.display_width = Some(1920);
         let source = store.create_connection(input).unwrap();
@@ -5944,7 +5946,7 @@ mod connection_crud_tests {
         assert_eq!(first.host, "web.invalid");
         assert_eq!(first.port, source.port);
         assert_eq!(first.username, "svc");
-        assert_eq!(first.color_accent, Some("#00ff00".to_string()));
+        assert_eq!(first.color_accent, ColorAccent::parse("#00ff00"));
         assert_eq!(first.tags, vec!["prod".to_string()]);
         assert_eq!(first.display_width, Some(1920));
         assert_eq!(first.library_id, library.id, "same library");
@@ -6040,6 +6042,137 @@ mod connection_crud_tests {
             Err(LibraryStoreError::WriteBlocked { .. })
         ));
         assert_eq!(fs::read(&path).unwrap(), MALFORMED.as_bytes());
+    }
+
+    #[test]
+    fn library_drops_invalid_accents_on_load_and_round_trips_valid_accents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        let lib_id = "11111111-1111-4111-8111-111111111111";
+        let now = "2026-01-01T00:00:00Z";
+        let doc = serde_json::json!({
+            "version": 2,
+            "libraries": [{
+                "id": lib_id,
+                "name": "Work",
+                "createdAt": now,
+                "updatedAt": now,
+            }],
+            "folders": [],
+            "connections": [
+                {
+                    "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                    "name": "UrlHost",
+                    "host": "url.invalid",
+                    "port": 3390,
+                    "username": "alice",
+                    "domain": "CORP",
+                    "colorAccent": "url(https://evil.example/x)",
+                    "tags": ["imported"],
+                    "createdAt": now,
+                    "updatedAt": now,
+                    "libraryId": lib_id,
+                },
+                {
+                    "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                    "name": "NamedHost",
+                    "host": "named.invalid",
+                    "port": 3391,
+                    "colorAccent": "red",
+                    "createdAt": now,
+                    "updatedAt": now,
+                    "libraryId": lib_id,
+                },
+                {
+                    "id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                    "name": "DeclHost",
+                    "host": "decl.invalid",
+                    "port": 3392,
+                    "colorAccent": "#fff; background: url(x)",
+                    "createdAt": now,
+                    "updatedAt": now,
+                    "libraryId": lib_id,
+                },
+                {
+                    "id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+                    "name": "ValidHost",
+                    "host": "valid.invalid",
+                    "port": 3393,
+                    "colorAccent": "#AbC123",
+                    "createdAt": now,
+                    "updatedAt": now,
+                    "libraryId": lib_id,
+                },
+            ]
+        });
+        fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        let store = store_at(dir.path());
+        assert_eq!(store.status(), StoreStatus::Ready);
+
+        let url_host = store
+            .get_connection("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+            .unwrap()
+            .unwrap();
+        assert_eq!(url_host.name, "UrlHost");
+        assert_eq!(url_host.host, "url.invalid");
+        assert_eq!(url_host.port, 3390);
+        assert_eq!(url_host.username, "alice");
+        assert_eq!(url_host.domain, "CORP");
+        assert_eq!(url_host.tags, vec!["imported".to_string()]);
+        assert_eq!(url_host.color_accent, None);
+
+        let named_host = store
+            .get_connection("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+            .unwrap()
+            .unwrap();
+        assert_eq!(named_host.name, "NamedHost");
+        assert_eq!(named_host.color_accent, None);
+
+        let decl_host = store
+            .get_connection("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+            .unwrap()
+            .unwrap();
+        assert_eq!(decl_host.name, "DeclHost");
+        assert_eq!(decl_host.color_accent, None);
+
+        let valid_host = store
+            .get_connection("dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+            .unwrap()
+            .unwrap();
+        assert_eq!(valid_host.color_accent, ColorAccent::parse("#AbC123"));
+
+        // Creating and updating valid accents persists them unchanged in the stored file;
+        // saving also drops the previously invalid stored accent from the file.
+        let mut short = sample("Short", "short.invalid");
+        short.color_accent = ColorAccent::parse("#abc");
+        let created_short = store.create_connection(short).unwrap();
+
+        let mut alpha = sample("Alpha", "alpha.invalid");
+        alpha.color_accent = ColorAccent::parse("#001122Ff");
+        let updated_alpha = store
+            .update_connection(&created_short.id, alpha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated_alpha.color_accent, ColorAccent::parse("#001122Ff"));
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("url(https://evil.example/x)"));
+        assert!(!raw.contains("#fff; background: url(x)"));
+        let stored: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let conns = stored["connections"].as_array().unwrap();
+        let saved_valid = conns
+            .iter()
+            .find(|c| c["id"] == "dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+            .unwrap();
+        assert_eq!(saved_valid["colorAccent"], "#AbC123");
+        let saved_alpha = conns.iter().find(|c| c["id"] == created_short.id).unwrap();
+        assert_eq!(saved_alpha["colorAccent"], "#001122Ff");
+        let saved_url = conns
+            .iter()
+            .find(|c| c["id"] == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+            .unwrap();
+        assert!(saved_url["colorAccent"].is_null());
     }
 }
 

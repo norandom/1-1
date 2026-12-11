@@ -2,7 +2,7 @@
 
 Group 1 lays the shared types. Group 2 closes the high findings on the TLS session path. Group 3 hardens Legacy security. Group 4 bounds what a server can ask for. Group 5 restricts the app window. Group 6 is the window's side of groups 2, 3 and 1.3. Group 7 validates the whole. Work is test-first; a group ends with every sub-task checked, reviewed and committed, then holds (steering, workflow).
 
-- [ ] 1. Foundation: the values the other groups build on
+- [x] 1. Foundation: the values the other groups build on
 - [x] 1.1 Give a saved server identity a kind
   - A saved identity is either a TLS key or a legacy key; a file written before this change reads as TLS keys, and an entry of a kind this build does not know matches nothing while the rest of the file still reads
   - The session's read returns none, a TLS key, a legacy key or an unknown entry, and a file that cannot be read stays an error
@@ -20,7 +20,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - Done when the unit tests accept 8192 x 8192, refuse 8193 on either axis, 65535 x 65535 and a zero axis, and a placeholder asked for at the largest 32-bit size is built at the bound
   - _Boundary: DesktopSize, placeholder picture and its callers_
   - _Requirements: 5.2, 5.4, 5.5_
-- [ ] 1.3 (P) Make the accent colour a validated value in the backend
+- [x] 1.3 (P) Make the accent colour a validated value in the backend
   - An accent is kept only as `#rgb`, `#rrggbb` or `#rrggbbaa` in either case; anything else reads as no accent without failing the host or the library
   - Applies to hosts created, changed and imported through the window and to hosts read from the saved library
   - The library store's create and update paths and the tests that compare accents move to the validated value

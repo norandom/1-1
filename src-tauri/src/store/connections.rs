@@ -9,7 +9,7 @@
 //! CRUD through its single-lock transaction core (see `store::library`).
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -292,6 +292,46 @@ impl Default for HostProfile {
     }
 }
 
+/// `#rgb`, `#rrggbb` or `#rrggbbaa`, ASCII hex digits in either case.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct ColorAccent(String);
+
+impl ColorAccent {
+    /// Parse an accent colour in `#rgb`, `#rrggbb`, or `#rrggbbaa` hex form.
+    pub fn parse(value: &str) -> Option<Self> {
+        let bytes = value.as_bytes();
+        if bytes.first() == Some(&b'#')
+            && matches!(bytes.len(), 4 | 7 | 9)
+            && bytes[1..].iter().all(u8::is_ascii_hexdigit)
+        {
+            Some(Self(value.to_string()))
+        } else {
+            None
+        }
+    }
+
+    /// Borrow the validated hex colour string.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "ColorAccent API method; serialized directly via serde(transparent)"
+        )
+    )]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// For `Option<ColorAccent>` fields: any other value reads as `None`.
+fn lenient_accent<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ColorAccent>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| v.as_str().and_then(ColorAccent::parse)))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionConfig {
@@ -303,8 +343,8 @@ pub struct ConnectionConfig {
     pub username: String,
     #[serde(default)]
     pub domain: String,
-    #[serde(default)]
-    pub color_accent: Option<String>,
+    #[serde(default, deserialize_with = "lenient_accent")]
+    pub color_accent: Option<ColorAccent>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -350,8 +390,8 @@ pub struct ConnectionInput {
     pub username: String,
     #[serde(default)]
     pub domain: String,
-    #[serde(default)]
-    pub color_accent: Option<String>,
+    #[serde(default, deserialize_with = "lenient_accent")]
+    pub color_accent: Option<ColorAccent>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -851,5 +891,136 @@ mod tests {
         let default_input = ssh_host_to_connection_input(&without_port);
         assert_eq!(default_input.port, 3389);
         assert_eq!(default_input.username, "");
+    }
+
+    #[test]
+    fn color_accent_accepts_hex_formats_and_rejects_everything_else() {
+        for valid in [
+            "#abc",
+            "#ABC",
+            "#aBc",
+            "#ff8800",
+            "#FF8800",
+            "#aB12cD",
+            "#11223344",
+            "#AABBCCDD",
+            "#12ab34EF",
+        ] {
+            let parsed = ColorAccent::parse(valid).unwrap_or_else(|| {
+                panic!("expected valid hex color {valid:?} to parse");
+            });
+            assert_eq!(parsed.as_str(), valid);
+        }
+
+        for invalid in [
+            "url(https://evil.example/x)",
+            "red",
+            "#fff; background: url(x)",
+            "ff0000",
+            "#12",
+            "#1234",
+            "#12345",
+            "#1234567",
+            "#123456789",
+            "#zzzzzz",
+            " #ff0000 ",
+            "",
+            "#",
+            "#ff0000\n",
+        ] {
+            assert_eq!(
+                ColorAccent::parse(invalid),
+                None,
+                "expected invalid accent {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn color_accent_deserializes_leniently_and_round_trips_valid_values() {
+        for valid in ["#abc", "#AbC123", "#001122Ff"] {
+            let input_json = serde_json::json!({
+                "name": "ValidHost",
+                "host": "valid.invalid",
+                "port": 3390,
+                "colorAccent": valid,
+            });
+            let input: ConnectionInput = serde_json::from_value(input_json).unwrap();
+            assert_eq!(input.color_accent, ColorAccent::parse(valid));
+            let input_out = serde_json::to_value(&input).unwrap();
+            assert_eq!(input_out["colorAccent"], valid);
+
+            let cfg_json = serde_json::json!({
+                "id": "11111111-1111-4111-8111-111111111111",
+                "name": "ValidHost",
+                "host": "valid.invalid",
+                "port": 3390,
+                "colorAccent": valid,
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "libraryId": "lib-1",
+            });
+            let cfg: ConnectionConfig = serde_json::from_value(cfg_json).unwrap();
+            assert_eq!(cfg.color_accent, ColorAccent::parse(valid));
+            let cfg_out = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(cfg_out["colorAccent"], valid);
+        }
+
+        for invalid in [
+            serde_json::json!("url(https://evil.example/x)"),
+            serde_json::json!("red"),
+            serde_json::json!("#fff; background: url(x)"),
+            serde_json::json!("ff0000"),
+            serde_json::json!("#12"),
+            serde_json::json!("#1234"),
+            serde_json::json!("#12345"),
+            serde_json::json!("#1234567"),
+            serde_json::json!("#123456789"),
+            serde_json::json!("#zzzzzz"),
+            serde_json::json!(" #ff0000 "),
+            serde_json::json!(123),
+            serde_json::json!(true),
+            serde_json::json!(null),
+            serde_json::json!({"hex": "#ff0000"}),
+            serde_json::json!(["#ff0000"]),
+        ] {
+            let input: ConnectionInput = serde_json::from_value(serde_json::json!({
+                "name": "Host",
+                "host": "host.invalid",
+                "port": 3391,
+                "colorAccent": invalid,
+            }))
+            .unwrap();
+            assert_eq!(input.name, "Host");
+            assert_eq!(input.host, "host.invalid");
+            assert_eq!(input.port, 3391);
+            assert_eq!(input.color_accent, None);
+
+            let cfg: ConnectionConfig = serde_json::from_value(serde_json::json!({
+                "id": "11111111-1111-4111-8111-111111111111",
+                "name": "Host",
+                "host": "host.invalid",
+                "port": 3391,
+                "colorAccent": invalid,
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "libraryId": "lib-1",
+            }))
+            .unwrap();
+            assert_eq!(cfg.id, "11111111-1111-4111-8111-111111111111");
+            assert_eq!(cfg.name, "Host");
+            assert_eq!(cfg.host, "host.invalid");
+            assert_eq!(cfg.port, 3391);
+            assert_eq!(cfg.library_id, "lib-1");
+            assert_eq!(cfg.color_accent, None);
+        }
+
+        // Absent field reads as None as well.
+        let absent_input: ConnectionInput = serde_json::from_value(serde_json::json!({
+            "name": "Host",
+            "host": "host.invalid",
+        }))
+        .unwrap();
+        assert_eq!(absent_input.color_accent, None);
     }
 }
