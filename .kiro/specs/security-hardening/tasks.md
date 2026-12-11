@@ -62,7 +62,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - Done when the scripted-server tests show the offer bytes, the four refusals with nothing written after the server's answer, and the 128-bit vectors still passing
   - _Boundary: Legacy transcoder trust_
   - _Requirements: 2.2, 2.3_
-- [ ] 3.2 Enforce or report the server's legacy key inside the exchange
+- [x] 3.2 Enforce or report the server's legacy key inside the exchange
   - The legacy key has a stable identifier over its modulus and exponent, the same for the proprietary and the X.509 form of one key
   - The stream is created with one of three trusts: the confirmed key, none, or discovery; it leaves what it saw (key, size, match) for its creator
   - A different key than the confirmed one, and discovery, stop before the Security Exchange is sent

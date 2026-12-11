@@ -3,6 +3,7 @@
 //! key, derives the keys, and encrypts and decrypts as a server would.
 
 use num_bigint::BigUint;
+use std::sync::{Arc, OnceLock};
 
 use super::crypto::{Cipher, MacKey, Rc4, SessionKeys};
 use super::*;
@@ -194,6 +195,30 @@ fn transcoder() -> Transcoder {
         client_random: Some(CLIENT_RANDOM),
         ..Transcoder::default()
     }
+}
+
+/// A transcoder that trusts the server's key as `trust` says and reports
+/// what the exchange saw into `report`.
+fn transcoder_with(trust: LegacyTrust, report: LegacyReport) -> Transcoder {
+    Transcoder {
+        client_random: Some(CLIENT_RANDOM),
+        trust,
+        report: Some(report),
+        ..Transcoder::default()
+    }
+}
+
+/// The scripted server's key, as the identifier sees it.
+fn key_id() -> LegacyKeyId {
+    crate::rdp::peer_identity::LegacyKeyId::of(&hex(MODULUS), 65537)
+}
+
+fn fresh_report() -> LegacyReport {
+    Arc::new(OnceLock::new())
+}
+
+fn client_info() -> Vec<u8> {
+    from_client(IO_CHANNEL, &[&[0x40, 0, 0, 0][..], b"client info"].concat())
 }
 
 /// Runs the handshake up to the Client Info PDU; returns the scripted server.
@@ -415,11 +440,171 @@ fn a_server_that_selects_anything_but_128_bits_is_refused() {
 
         // Nothing is written after the server's answer: not the Security
         // Exchange, not the Client Info PDU that carries the password.
-        let info = from_client(IO_CHANNEL, &[&[0x40, 0, 0, 0][..], b"client info"].concat());
-        let error = transcoder.outgoing(&info, &mut Vec::new()).unwrap_err();
+        let info = client_info();
+        let mut wire = Vec::new();
+        let error = transcoder.outgoing(&info, &mut wire).unwrap_err();
         assert!(error.contains(strength), "{method:#x}: {error}");
+        assert!(wire.is_empty(), "{method:#x}: no byte was written");
         assert_eq!(transcoder.negotiated(), None, "{method:#x}");
     }
+}
+
+#[test]
+fn a_matching_or_absent_confirmed_key_sends_the_exchange() {
+    for trust in [LegacyTrust::Pinned(key_id()), LegacyTrust::Unpinned] {
+        let expected = if matches!(trust, LegacyTrust::Pinned(_)) {
+            KeyMatch::Confirmed
+        } else {
+            KeyMatch::NotConfirmed
+        };
+        let report = fresh_report();
+        let mut transcoder = transcoder_with(trust, report.clone());
+        // connect() asserts the Security Exchange and the Client Info PDU
+        // went out and reached the scripted server.
+        let mut server = connect(&mut transcoder, 2);
+        let seen = report.get().unwrap();
+        assert_eq!(seen.key, key_id());
+        assert_eq!(seen.key_bits, 512);
+        assert_eq!(seen.matched, expected);
+        // The server's first I/O PDU ends licensing; after it the client's
+        // plain data PDUs are encrypted whole.
+        let demand = server.slow_path(IO_CHANNEL, 0, b"demand active", false);
+        incoming(&mut transcoder, &demand);
+        let confirm = outgoing(&mut transcoder, &from_client(IO_CHANNEL, b"confirm active"));
+        assert_eq!(
+            server.open_slow_path(&confirm, IO_CHANNEL).1,
+            b"confirm active"
+        );
+    }
+}
+
+#[test]
+fn a_different_key_than_the_confirmed_one_stops_before_the_exchange() {
+    let report = fresh_report();
+    let confirmed = crate::rdp::peer_identity::LegacyKeyId([0x99; 32]);
+    let mut transcoder = transcoder_with(LegacyTrust::Pinned(confirmed), report.clone());
+    outgoing(&mut transcoder, &connect_initial());
+    let error = transcoder
+        .incoming(&connect_response(0x02, 2), &mut Vec::new())
+        .unwrap_err();
+    assert!(error.contains("changed"), "{error}");
+
+    // No byte after the server's answer: the Security Exchange least of
+    // all, and the Client Info PDU that carries the password.
+    let info = client_info();
+    let mut wire = Vec::new();
+    let error = transcoder.outgoing(&info, &mut wire).unwrap_err();
+    assert!(error.contains("changed"), "{error}");
+    assert!(wire.is_empty(), "nothing was written");
+    let seen = report.get().unwrap();
+    assert_eq!(seen.key, key_id());
+    assert_eq!(seen.key_bits, 512);
+    assert_eq!(seen.matched, KeyMatch::Different);
+}
+
+#[test]
+fn discovery_stops_after_the_server_key() {
+    let report = fresh_report();
+    let mut transcoder = transcoder_with(LegacyTrust::Discover, report.clone());
+    outgoing(&mut transcoder, &connect_initial());
+    let error = transcoder
+        .incoming(&connect_response(0x02, 2), &mut Vec::new())
+        .unwrap_err();
+    assert!(error.contains("discovery"), "{error}");
+
+    // No Security Exchange, no credential of any kind.
+    let info = client_info();
+    let mut wire = Vec::new();
+    let error = transcoder.outgoing(&info, &mut wire).unwrap_err();
+    assert!(error.contains("discovery"), "{error}");
+    assert!(wire.is_empty(), "nothing was written");
+    let seen = report.get().unwrap();
+    assert_eq!(seen.key, key_id());
+    assert_eq!(seen.key_bits, 512);
+    assert_eq!(seen.matched, KeyMatch::NotConfirmed);
+}
+
+/// The scripted server's key as an X.509 certificate chain, built by hand:
+/// structurally valid but unsigned, which is all the exchange reads of it.
+fn x509_certificate_chain() -> Vec<u8> {
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if content.len() < 0x80 {
+            out.push(content.len() as u8);
+        } else {
+            let length = content.len().to_be_bytes();
+            let at = length.iter().position(|byte| *byte != 0).unwrap();
+            out.push(0x80 | (length.len() - at) as u8);
+            out.extend_from_slice(&length[at..]);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+    fn sequence(parts: &[&[u8]]) -> Vec<u8> {
+        let content = parts.concat();
+        tlv(0x30, &content)
+    }
+    /// An INTEGER of `bytes`, big-endian, minimally encoded.
+    fn integer(mut bytes: &[u8]) -> Vec<u8> {
+        while bytes.len() > 1 && bytes.first() == Some(&0) {
+            bytes = &bytes[1..];
+        }
+        if bytes.first().is_some_and(|byte| byte & 0x80 != 0) {
+            return tlv(0x02, &[&[0], bytes].concat());
+        }
+        tlv(0x02, bytes)
+    }
+    /// rsaEncryption and sha256WithRSAEncryption.
+    fn algorithm(oid: &[u8]) -> Vec<u8> {
+        tlv(0x30, &[oid, &[0x05, 0x00]].concat())
+    }
+    const RSA_ENCRYPTION: &[u8] = &[
+        0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01,
+    ];
+    const SHA256_WITH_RSA: &[u8] = &[
+        0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B,
+    ];
+
+    let mut modulus = hex(MODULUS);
+    modulus.reverse();
+    let key = sequence(&[&integer(&modulus), &integer(&[0x01, 0x00, 0x01])]);
+    let spki = sequence(&[
+        &algorithm(RSA_ENCRYPTION),
+        &tlv(0x03, &[&[0u8][..], &key].concat()),
+    ]);
+    let name = tlv(0x30, &[]);
+    let validity = sequence(&[&tlv(0x17, b"260101000000Z"), &tlv(0x17, b"491231235959Z")]);
+    let tbs = sequence(&[
+        &integer(&[1]),
+        &algorithm(SHA256_WITH_RSA),
+        &name,
+        &validity,
+        &name,
+        &spki,
+    ]);
+    let certificate = sequence(&[&tbs, &algorithm(SHA256_WITH_RSA), &tlv(0x03, &[0])]);
+    [2u32, 1, certificate.len() as u32]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .chain(certificate)
+        .collect()
+}
+
+#[test]
+fn the_key_id_is_the_same_for_both_certificate_forms() {
+    let proprietary = ServerKey::parse(&proprietary_certificate()).unwrap();
+    let x509 = ServerKey::parse(&x509_certificate_chain()).unwrap();
+    assert_eq!(&proprietary.modulus, &x509.modulus, "the modulus itself");
+    assert_eq!(proprietary.exponent, x509.exponent);
+    assert_eq!(
+        crate::rdp::peer_identity::LegacyKeyId::of(&proprietary.modulus, proprietary.exponent),
+        key_id()
+    );
+    assert_eq!(
+        crate::rdp::peer_identity::LegacyKeyId::of(&x509.modulus, x509.exponent),
+        key_id(),
+        "the X.509 form of the same key has the same identifier"
+    );
 }
 
 #[test]
@@ -449,7 +634,7 @@ async fn the_stream_transcodes_pdus_that_arrive_in_pieces() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let (near, mut far) = tokio::io::duplex(64 * 1024);
-    let mut stream = LegacyStream::new(near);
+    let mut stream = LegacyStream::new(near, LegacyTrust::Unpinned, fresh_report());
     // Same client random as the scripted server expects.
     stream.transcoder = transcoder();
 

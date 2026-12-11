@@ -29,6 +29,48 @@ pub use stream::LegacyStream;
 
 use crypto::SessionKeys;
 
+/// What the legacy exchange may trust the server's key with.
+#[derive(Default)]
+pub(crate) enum LegacyTrust {
+    /// The confirmed key; any other ends the connection.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "constructed by task 3.3 for the confirmed key")
+    )]
+    Pinned(LegacyKeyId),
+    /// No key is confirmed; the caller sends no password.
+    #[default]
+    Unpinned,
+    /// Stop after the server's key was read.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "constructed by task 3.5 for the key review")
+    )]
+    Discover,
+}
+
+/// Whether the server's key matched what was confirmed for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyMatch {
+    Confirmed,
+    NotConfirmed,
+    Different,
+}
+
+/// What the exchange saw, for the creator of the stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LegacyObservation {
+    pub(crate) key: LegacyKeyId,
+    /// The server RSA modulus's size in bits.
+    pub(crate) key_bits: u32,
+    pub(crate) matched: KeyMatch,
+}
+
+/// The observation, readable by the stream's creator after the exchange.
+pub(crate) type LegacyReport = std::sync::Arc<std::sync::OnceLock<LegacyObservation>>;
+
+use crate::rdp::peer_identity::{LegacyKeyId, fingerprint};
+
 /// Basic security header flags ([MS-RDPBCGR] 2.2.8.1.1.2.1).
 mod sec {
     pub const EXCHANGE_PKT: u16 = 0x0001;
@@ -292,6 +334,11 @@ pub struct Transcoder {
     /// The refusal that ended the exchange, if one did. Every later PDU
     /// fails with it, so nothing further is written or read.
     refused: Option<String>,
+    /// What the exchange may trust the server's legacy key with.
+    trust: LegacyTrust,
+    /// Where the exchange leaves what it saw; `None` for a transcoder
+    /// without a creator to report to.
+    report: Option<LegacyReport>,
     /// For tests: the client random instead of a fresh one.
     client_random: Option<[u8; 32]>,
 }
@@ -516,6 +563,50 @@ impl Transcoder {
             .ok_or(cut)?;
         let key = ServerKey::parse(certificate)?;
 
+        // The report is written before the trust decides, so the stream's
+        // creator sees what the exchange saw in every case.
+        let key_id = LegacyKeyId::of(&key.modulus, key.exponent);
+        let matched = match self.trust {
+            LegacyTrust::Pinned(expected) if expected == key_id => KeyMatch::Confirmed,
+            LegacyTrust::Pinned(_) => KeyMatch::Different,
+            LegacyTrust::Unpinned | LegacyTrust::Discover => KeyMatch::NotConfirmed,
+        };
+        if let Some(report) = &self.report {
+            let _ = report.set(LegacyObservation {
+                key: key_id,
+                key_bits: key.modulus.len() as u32 * 8,
+                matched,
+            });
+        }
+        log::info!(
+            "Legacy RDP security: 128-bit RC4, encryption level {}, server key {} bits, \
+             identity {}",
+            level,
+            key.modulus.len() * 8,
+            match matched {
+                KeyMatch::Confirmed => "confirmed",
+                KeyMatch::NotConfirmed => "not confirmed",
+                KeyMatch::Different => "different than the confirmed one",
+            },
+        );
+        if let LegacyTrust::Discover = self.trust {
+            let error = "legacy key discovery: stopped after the server's key, nothing was sent"
+                .to_string();
+            self.refused = Some(error.clone());
+            return Err(error);
+        }
+        if let LegacyTrust::Pinned(expected) = self.trust
+            && expected != key_id
+        {
+            let error = format!(
+                "the server's legacy key changed (presented {}, confirmed {})",
+                fingerprint(&key_id.0),
+                fingerprint(&expected.0),
+            );
+            self.refused = Some(error.clone());
+            return Err(error);
+        }
+
         let client_random = match self.client_random {
             Some(random) => random,
             None => {
@@ -531,12 +622,6 @@ impl Transcoder {
         exchange.resize(exchange.len() + 8, 0);
 
         let negotiated = Negotiated { level };
-        log::info!(
-            "Legacy RDP security: 128-bit RC4, encryption level {}, server key {} bits \
-             (not authenticated)",
-            negotiated.level,
-            key.modulus.len() * 8,
-        );
         // The library accepts only "no encryption" here; the rest of the
         // block stays and is not read.
         copy[at..at + 8].fill(0);

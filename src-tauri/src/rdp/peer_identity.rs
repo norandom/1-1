@@ -96,6 +96,26 @@ pub enum KeyKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LegacyKeyId(pub(crate) [u8; 32]);
 
+impl LegacyKeyId {
+    /// The identifier of one legacy RSA key: SHA-256 over the modulus as
+    /// presented — little-endian, without the padding either certificate
+    /// form appends — then the exponent as four little-endian bytes. Both
+    /// certificate forms of one key give the same identifier.
+    pub(crate) fn of(modulus_le: &[u8], exponent: u32) -> Self {
+        // The padding either certificate form appends — zeros at the
+        // modulus's most significant end in this little-endian form — is
+        // not part of the key.
+        let mut end = modulus_le.len();
+        while end > 0 && modulus_le[end - 1] == 0 {
+            end -= 1;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(&modulus_le[..end]);
+        hasher.update(exponent.to_le_bytes());
+        Self(hasher.finalize().into())
+    }
+}
+
 /// What is confirmed for one address, read once per connection attempt.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SavedIdentity {

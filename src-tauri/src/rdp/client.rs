@@ -447,10 +447,13 @@ async fn finish_legacy_connection(
         "Connecting to {} with legacy RDP security: weak encryption, host not authenticated",
         config.host
     );
-    let stream = crate::rdp::legacy_security::LegacyStream::new(MeasuredStream::new(
-        tcp_stream,
-        network_counters.clone(),
-    ));
+    // The session path passes no confirmed key here until task 3.3 decides
+    // the sign-in and the trust from the saved identity.
+    let stream = crate::rdp::legacy_security::LegacyStream::new(
+        MeasuredStream::new(tcp_stream, network_counters.clone()),
+        crate::rdp::legacy_security::LegacyTrust::Unpinned,
+        std::sync::Arc::new(std::sync::OnceLock::new()),
+    );
     let mut framed = TokioFramed::new(stream);
     let should_upgrade = match ironrdp_tokio::connect_begin(&mut framed, &mut connector).await {
         Ok(su) => su,

@@ -7,7 +7,7 @@ use std::task::{Context, Poll, ready};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::{Transcoder, pdu_length};
+use super::{LegacyReport, LegacyTrust, Transcoder, pdu_length};
 
 /// Encrypted bytes waiting for the socket before writes are held back.
 const WRITE_BACKLOG: usize = 256 * 1024;
@@ -29,10 +29,14 @@ pub struct LegacyStream<S> {
 }
 
 impl<S> LegacyStream<S> {
-    pub fn new(inner: S) -> Self {
+    pub fn new(inner: S, trust: LegacyTrust, report: LegacyReport) -> Self {
         Self {
             inner,
-            transcoder: Transcoder::default(),
+            transcoder: Transcoder {
+                trust,
+                report: Some(report),
+                ..Transcoder::default()
+            },
             received: Vec::new(),
             readable: Vec::new(),
             readable_at: 0,
