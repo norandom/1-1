@@ -25,6 +25,8 @@ pub mod frame_transport;
 /// rdp-terminal-graphics task 7: Cisco's OpenH264, pinned and downloaded
 /// only on the user's request.
 pub mod h264;
+/// The identity a review observes, TLS or legacy, without a credential.
+pub(crate) mod identity_review;
 pub mod idle_preview;
 pub mod legacy_security;
 pub mod network_metrics;

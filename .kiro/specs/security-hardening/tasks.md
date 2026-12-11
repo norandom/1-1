@@ -55,7 +55,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Boundary: Session actor additions_
   - _Requirements: 1.7, 1.8, 2.10_
 
-- [ ] 3. Legacy security, hardened
+- [x] 3. Legacy security, hardened
 - [x] 3.1 Offer and accept 128-bit encryption only
   - The legacy offer names 128-bit RC4 alone; the 40- and 56-bit key paths are removed
   - A server answer of 40 bits, 56 bits, FIPS or an unknown method fails the exchange with the selected strength in the text, before anything further is written
@@ -83,7 +83,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Boundary: Session actor additions_
   - _Depends: 2.3_
   - _Requirements: 2.9, 2.10_
-- [ ] 3.5 Review the identity of a legacy host
+- [x] 3.5 Review the identity of a legacy host
   - The review observes a host's key by its Security setting: TLS discovery as today, or the legacy exchange up to the server's key with no credential and nothing sent after it; it replaces the bridge of 1.1
   - The review returns the key's kind and, for a legacy key, its size; confirming saves it as the address's identity
   - Done when a review of the scripted legacy host returns a legacy key with its size while the host saw no Security Exchange, a connection after confirming signs in with the password, and a second server key is refused as changed

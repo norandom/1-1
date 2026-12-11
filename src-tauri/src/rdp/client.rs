@@ -382,6 +382,73 @@ pub(crate) fn active_stage_from_connection_result(
     .build()
 }
 
+/// The legacy exchange up to the server's key, for a review: no channel, no
+/// credential, and nothing sent after the server's key. Runs under the
+/// discovery timeout, like the TLS review.
+pub(crate) async fn discover_legacy_key(
+    target: &ConnectionTarget<'_>,
+    config: &ConnectionConfig,
+) -> std::io::Result<crate::rdp::legacy_security::LegacyObservation> {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let tcp_stream = tcp_connect(target)
+            .await
+            .map_err(|error| std::io::Error::other(error.0))?;
+        let client_addr = tcp_stream
+            .local_addr()
+            .unwrap_or_else(|_| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
+        let report: LegacyReport = std::sync::Arc::new(std::sync::OnceLock::new());
+        let stream = crate::rdp::legacy_security::LegacyStream::new(
+            MeasuredStream::new(tcp_stream, std::sync::Arc::default()),
+            LegacyTrust::Discover,
+            report.clone(),
+        );
+        let mut framed = TokioFramed::new(stream);
+        // A review connects with no password and no channels: nothing but
+        // the exchange happens on this connection.
+        let connector_config = build_connector_config_with_codecs(
+            config,
+            "",
+            1024,
+            768,
+            crate::rdp::codec_policy::CodecPolicy::new(config.host_profile.graphics),
+        );
+        let mut connector = ClientConnector::new(connector_config, client_addr);
+        let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
+            .await
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+        let mut network_client = ReqwestNetworkClient::new();
+        // The stream is built to stop at the server's key, so the failure
+        // is the designed stop; the report decides the outcome.
+        let stopped = ironrdp_tokio::connect_finalize(
+            upgraded,
+            connector,
+            &mut framed,
+            &mut network_client,
+            ServerName::new(config.host.clone()),
+            Vec::new(),
+            None,
+        )
+        .await;
+        match report.get() {
+            Some(seen) => Ok(*seen),
+            None => match stopped {
+                Err(error) => Err(std::io::Error::other(error.to_string())),
+                Ok(_) => Err(std::io::Error::other(
+                    "the legacy exchange ended without a server key",
+                )),
+            },
+        }
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "legacy key discovery timed out",
+        )
+    })?
+}
+
 /// Attempt to establish an IronRDP session.
 ///
 /// Follows the exact same pattern as the official IronRDP client:
@@ -2023,5 +2090,77 @@ mod tests {
             }
             _ => panic!("expected a Changed refusal, got a non-refusal outcome"),
         }
+    }
+
+    // ============ Task 3.5: the review of a legacy host's identity ============
+
+    #[tokio::test]
+    async fn a_legacy_review_returns_the_key_and_its_size_without_an_exchange() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = legacy_negotiation(
+                stream,
+                legacy::proprietary_certificate(&legacy::hex(legacy::MODULUS)),
+            )
+            .await;
+            // Nothing follows the server's key: a review sends no Security
+            // Exchange and no credential.
+            use tokio::io::AsyncReadExt as _;
+            let mut any = [0u8; 1];
+            let read =
+                tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut any))
+                    .await;
+            matches!(read, Ok(Ok(n)) if n > 0)
+        });
+
+        let config = legacy_host_config(port);
+        let observed = crate::rdp::identity_review::observe(&config)
+            .await
+            .expect("the review observes the legacy key");
+
+        assert!(
+            !server_task.await.unwrap(),
+            "no byte after the server's key"
+        );
+        assert_eq!(observed.kind, peer_identity::KeyKind::LegacyRsa);
+        assert_eq!(observed.key_bits, Some(512), "the key's size is reported");
+        assert_eq!(observed.sha256, legacy_key_id().0);
+        assert_eq!(
+            observed.endpoint,
+            ConnectionTarget::new("127.0.0.1", port).unwrap().endpoint
+        );
+    }
+
+    #[tokio::test]
+    async fn a_review_of_an_automatic_host_still_discovers_the_tls_key() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let mut tls = accept_one_tls_client(&listener).await;
+            let mut buf = [0u8; 64];
+            use tokio::io::AsyncReadExt as _;
+            let read = tls.read(&mut buf).await.unwrap();
+            drop(tls);
+            read
+        });
+
+        let config = test_tls_host_config(port);
+        let observed = crate::rdp::identity_review::observe(&config)
+            .await
+            .expect("TLS discovery as today");
+
+        assert!(
+            server_task.await.unwrap() == 0,
+            "a review sends no credential on TLS either"
+        );
+        assert_eq!(observed.kind, peer_identity::KeyKind::TlsSpki);
+        assert_eq!(observed.key_bits, None);
+        assert_eq!(observed.sha256, self_signed_spki_sha256());
+        assert_eq!(
+            observed.endpoint,
+            ConnectionTarget::new("127.0.0.1", port).unwrap().endpoint
+        );
     }
 }

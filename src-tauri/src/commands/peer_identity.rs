@@ -1,7 +1,6 @@
+use crate::rdp::identity_review::observe;
 use crate::rdp::peer_identity::pins::{IdentityReview, PinStore};
-use crate::rdp::peer_identity::{
-    ConnectionTarget, KeyKind, ObservedIdentity, discover, fingerprint,
-};
+use crate::rdp::peer_identity::{ConnectionTarget, fingerprint};
 use crate::store::library::LibraryStore;
 use tauri::State;
 use uuid::Uuid;
@@ -13,19 +12,12 @@ pub(crate) async fn review_server_identity(
     pins: State<'_, PinStore>,
 ) -> Result<IdentityReview, String> {
     let host = pins.select(&library, &id).map_err(|e| e.to_string())?;
-    let target = ConnectionTarget::new(&host.host, host.port).map_err(|e| e.to_string())?;
-    let peer = discover(&target).await.map_err(|e| e.to_string())?;
-    pins.offer(
-        &library,
-        &host,
-        ObservedIdentity {
-            endpoint: peer.endpoint,
-            kind: KeyKind::TlsSpki,
-            sha256: peer.spki_sha256,
-            key_bits: None,
-        },
-    )
-    .map_err(|e| e.to_string())
+    // Observes the host's key by its Security setting: TLS discovery for an
+    // Automatic host, the legacy exchange up to the server's key for a
+    // Legacy host. Neither sends a credential.
+    let observed = observe(&host).await.map_err(|e| e.to_string())?;
+    pins.offer(&library, &host, observed)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

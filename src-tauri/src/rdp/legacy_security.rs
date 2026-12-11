@@ -40,10 +40,6 @@ pub(crate) enum LegacyTrust {
     #[default]
     Unpinned,
     /// Stop after the server's key was read.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "constructed by task 3.5 for the key review")
-    )]
     Discover,
 }
 
