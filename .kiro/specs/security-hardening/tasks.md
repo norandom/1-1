@@ -28,7 +28,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Boundary: ColorAccent, library store_
   - _Requirements: 6.1, 6.2_
 
-- [ ] 2. The server proves its identity on the session's TLS connection
+- [x] 2. The server proves its identity on the session's TLS connection
 - [x] 2.1 Release the TLS stream only for an accepted identity
   - After the handshake the connection is accepted by chain and name when nothing is confirmed, and only by the confirmed key when one is; a confirmed legacy or unknown entry refuses a TLS connection as changed
   - A refusal states the address, the kind, the presented fingerprint and, for a change, the confirmed one, and its text holds no credential
@@ -48,7 +48,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Boundary: Client connect path, share attachment, callers of the attempt_
   - _Depends: 1.1_
   - _Requirements: 1.1, 1.4, 1.6_
-- [ ] 2.3 Let the session read trust per attempt and end for good on a refusal
+- [x] 2.3 Let the session read trust per attempt and end for good on a refusal
   - The session reads the saved identity on every attempt, reconnects included, from a source the connect command builds on the pin store
   - A refused identity at connect or during a reconnect ends the session without another attempt and leaves the refusal and its text in the session's details; a connected session reports its security as TLS
   - Done when the session tests show one read per attempt, no further attempt after a refusal on the first try and inside the reconnect loop, and an unreadable store reaching the details as such

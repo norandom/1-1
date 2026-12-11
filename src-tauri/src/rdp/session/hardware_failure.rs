@@ -340,6 +340,7 @@ impl Hosted {
             );
             super::connect_through(
                 Arc::new(|_| Vec::new()),
+                Arc::new(|_| Ok(crate::rdp::peer_identity::SavedIdentity::None)),
                 Arc::new(|| panic!("the test brings its own decoders")),
                 Arc::new(move || crate::renderer::display_path::Showing {
                     path: Path::Native,

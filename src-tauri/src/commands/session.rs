@@ -62,6 +62,20 @@ fn share_source(
     })
 }
 
+/// A connection's confirmed server identity, read again on every attempt.
+fn identity_source(app: AppHandle) -> crate::rdp::session::IdentitySource {
+    use crate::rdp::peer_identity::pins::PinStore;
+    use tauri::Manager as _;
+    Arc::new(move |endpoint| {
+        let Some(pins) = app.try_state::<PinStore>() else {
+            return Err(std::io::Error::other(
+                "Could not read the saved server identities.",
+            ));
+        };
+        pins.saved(endpoint)
+    })
+}
+
 /// The H.264 decoder of each connection attempt (spec rdp-terminal-graphics
 /// tasks 8 and 10): VA-API through GStreamer on Linux when it starts, else
 /// Cisco's library, loaded only from the path its status has just verified
@@ -234,10 +248,11 @@ pub async fn connect(
             config,
             password,
             frame_channel,
-            app,
+            app.clone(),
             auto_reconnect,
             native_frame,
             share_source(Arc::clone(&share_grants)),
+            identity_source(app),
             h264,
             display,
         )

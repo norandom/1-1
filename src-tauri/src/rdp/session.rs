@@ -116,6 +116,32 @@ pub struct SessionInfo {
     /// evidence, in the order the host lists them.
     #[serde(default)]
     pub folder_shares: Vec<crate::rdp::folder_share::status::ShareStatus>,
+    #[serde(default)]
+    pub security: Option<SessionSecurity>,
+    #[serde(default)]
+    pub identity_refusal: Option<crate::rdp::peer_identity::IdentityRefusal>,
+}
+
+/// How the active session's transport authenticates and protects the desktop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+pub enum SessionSecurity {
+    Tls,
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "constructed by task 3.4 for legacy sessions")
+    )]
+    Legacy {
+        identity: LegacyIdentity,
+    },
+}
+
+/// Whether a legacy session's server key had been confirmed before dialing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LegacyIdentity {
+    Confirmed,
+    Unconfirmed,
 }
 
 /// Lightweight handle to a running session actor.
@@ -154,6 +180,16 @@ pub(crate) type ConnectFn = Arc<
 /// attempt, so a reconnect sees a revoked or changed grant.
 pub(crate) type ShareSource =
     Arc<dyn Fn(&str) -> Vec<crate::store::share_grants::ShareGrant> + Send + Sync>;
+
+/// Where a connection attempt finds the host's confirmed server identity.
+/// Read on every attempt, like `ShareSource`.
+pub(crate) type IdentitySource = Arc<
+    dyn Fn(
+            &crate::rdp::peer_identity::Endpoint,
+        ) -> std::io::Result<crate::rdp::peer_identity::SavedIdentity>
+        + Send
+        + Sync,
+>;
 
 /// The display path that shows sessions now, and the adapter that renders
 /// the native layer (spec rdp-h264-zero-copy, task 7.2). Read on every
@@ -246,6 +282,7 @@ pub(crate) fn write_store_section(
 /// before (task 7.3).
 pub(crate) fn real_connect_with_shares(
     shares: ShareSource,
+    identities: IdentitySource,
     h264: crate::rdp::h264::connection::DecoderSource,
     display: DisplaySource,
     store: Option<std::sync::Weak<SharedFrame>>,
@@ -253,6 +290,7 @@ pub(crate) fn real_connect_with_shares(
 ) -> ConnectFn {
     connect_through(
         shares,
+        identities,
         h264,
         display,
         store,
@@ -318,6 +356,7 @@ fn attempt_connection<'a>(
 /// is `attempt`'s last argument.
 pub(crate) fn connect_through(
     shares: ShareSource,
+    identities: IdentitySource,
     h264: crate::rdp::h264::connection::DecoderSource,
     display: DisplaySource,
     store: Option<std::sync::Weak<SharedFrame>>,
@@ -326,11 +365,12 @@ pub(crate) fn connect_through(
 ) -> ConnectFn {
     Arc::new(move |config, password, width, height| {
         let share = shares(&config.id);
-        // Task 2.3 wires `IdentitySource` per attempt; until then pass "nothing confirmed".
-        let trust = crate::rdp::client::ConnectionTrust {
-            identity: Ok(crate::rdp::peer_identity::SavedIdentity::None),
-            share,
-        };
+        let identity =
+            match crate::rdp::peer_identity::ConnectionTarget::new(&config.host, config.port) {
+                Ok(target) => identities(&target.endpoint),
+                Err(_) => Ok(crate::rdp::peer_identity::SavedIdentity::None),
+            };
+        let trust = crate::rdp::client::ConnectionTrust { identity, share };
         let h264 = Arc::clone(&h264);
         let display = display();
         let store = store.clone();
@@ -423,6 +463,7 @@ mod share_source_tests {
                 seen.lock().unwrap().push(id.to_owned());
                 Vec::new()
             }),
+            Arc::new(|_| Ok(crate::rdp::peer_identity::SavedIdentity::None)),
             Arc::new(|| panic!("an Automatic host never asks for a decoder")),
             Arc::new(move || {
                 shown.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -469,6 +510,7 @@ mod share_source_tests {
         let recorded = Arc::clone(&seen);
         let connect = connect_through(
             Arc::new(|_| Vec::new()),
+            Arc::new(|_| Ok(crate::rdp::peer_identity::SavedIdentity::None)),
             Arc::new(|| panic!("the stand-in does not look for a decoder")),
             Arc::new(|| crate::renderer::display_path::Showing {
                 path: crate::renderer::display_path::Path::Canvas,
@@ -562,6 +604,7 @@ mod share_source_tests {
         let count = Arc::clone(&asked);
         let connect = real_connect_with_shares(
             Arc::new(|_| Vec::new()),
+            Arc::new(|_| Ok(crate::rdp::peer_identity::SavedIdentity::None)),
             Arc::new(move || {
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Err(crate::rdp::h264::connection::NotOffered::NotInstalled)
@@ -620,6 +663,7 @@ mod share_source_tests {
         );
         let connect = real_connect_with_shares(
             Arc::new(|_| Vec::new()),
+            Arc::new(|_| Ok(crate::rdp::peer_identity::SavedIdentity::None)),
             // A host set to H.264 makes the connection search for the
             // hardware decoder; the software one is missing here.
             Arc::new(|| Err(crate::rdp::h264::connection::NotOffered::NotInstalled)),
@@ -656,6 +700,78 @@ mod share_source_tests {
             search_told(),
             Some(HostDecoder::Usable),
             "and that it may be tried on a host where it did not"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_connection_attempt_reads_the_saved_identity_again() {
+        use crate::rdp::peer_identity::{ConnectionTarget, LegacyKeyId, SavedIdentity};
+
+        let config: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "host-id", "name": "Host", "host": "Desk.Example.", "port": 3391,
+            "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        let expected_endpoint = ConnectionTarget::new(&config.host, config.port)
+            .unwrap()
+            .endpoint;
+        let seen_endpoints = Arc::new(Mutex::new(Vec::new()));
+        let seen_identities = Arc::new(Mutex::new(Vec::new()));
+        let attempt_num = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connect = connect_through(
+            Arc::new(|_| Vec::new()),
+            Arc::new({
+                let endpoints = Arc::clone(&seen_endpoints);
+                let num = Arc::clone(&attempt_num);
+                move |endpoint: &crate::rdp::peer_identity::Endpoint| {
+                    endpoints.lock().unwrap().push(endpoint.clone());
+                    let n = num.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n == 0 {
+                        Ok(SavedIdentity::None)
+                    } else {
+                        Ok(SavedIdentity::Legacy(LegacyKeyId([0xAA; 32])))
+                    }
+                }
+            }),
+            Arc::new(|| panic!("the stand-in does not look for a decoder")),
+            Arc::new(|| crate::renderer::display_path::Showing {
+                path: crate::renderer::display_path::Path::Canvas,
+                adapter: crate::renderer::display_path::RenderAdapter::NotYet,
+            }),
+            None,
+            Arc::default(),
+            Arc::new({
+                let recorded = Arc::clone(&seen_identities);
+                move |_: &ConnectionConfig,
+                      _: Option<&str>,
+                      _: u32,
+                      _: u32,
+                      trust: crate::rdp::client::ConnectionTrust,
+                      _: &crate::rdp::h264::connection::DecoderSource,
+                      _: crate::renderer::display_path::Showing,
+                      _: Option<std::sync::Weak<SharedFrame>>,
+                      _: crate::rdp::h264::picture::HostDecoder| {
+                    recorded.lock().unwrap().push(trust.identity.unwrap());
+                    Box::pin(async { ConnectionOutcome::Failed("done".into()) })
+                }
+            }),
+        );
+
+        for _ in 0..2 {
+            let outcome = connect(config.clone(), None, 800, 600).await;
+            assert!(matches!(outcome, ConnectionOutcome::Failed(_)));
+        }
+
+        assert_eq!(
+            *seen_endpoints.lock().unwrap(),
+            [expected_endpoint.clone(), expected_endpoint]
+        );
+        assert_eq!(
+            *seen_identities.lock().unwrap(),
+            [
+                SavedIdentity::None,
+                SavedIdentity::Legacy(LegacyKeyId([0xAA; 32])),
+            ]
         );
     }
 }
@@ -822,6 +938,8 @@ struct SessionActor {
     failed_hosts: Arc<FailedHosts>,
     /// Whether this session reconnected for a failed hardware decoder.
     hardware_reconnect: HardwareReconnect,
+    security: Option<SessionSecurity>,
+    identity_refusal: Option<crate::rdp::peer_identity::IdentityRefusal>,
 }
 
 /// The one automatic reconnect a session makes when the hardware H.264
@@ -893,7 +1011,18 @@ impl SessionActor {
             share_backlog: VecDeque::new(),
             failed_hosts,
             hardware_reconnect: HardwareReconnect::Available,
+            security: None,
+            identity_refusal: None,
         }
+    }
+
+    fn record_identity_refusal(&mut self, refusal: crate::rdp::peer_identity::IdentityRefusal) {
+        let text = refusal.to_string();
+        self.security = None;
+        self.identity_refusal = Some(refusal);
+        self.state = SessionState::Error(text.clone());
+        self.last_error = Some(text);
+        self.publish_info();
     }
 
     /// The hardware H.264 decoder of this connection failed (`failed`, spec
@@ -1042,6 +1171,8 @@ impl SessionActor {
                 .iter()
                 .map(|status| status.get())
                 .collect(),
+            security: self.security.clone().filter(|_| connected),
+            identity_refusal: self.identity_refusal.clone(),
         }
     }
 
@@ -1550,6 +1681,8 @@ impl SessionActor {
             } => {
                 self.share_status = share;
                 self.network_counters = Some(network_counters);
+                self.security = Some(SessionSecurity::Tls);
+                self.identity_refusal = None;
                 Some((
                     *connection_result,
                     SessionTransport::Tls(framed),
@@ -1565,6 +1698,8 @@ impl SessionActor {
             } => {
                 self.share_status = share;
                 self.network_counters = Some(network_counters);
+                self.security = None;
+                self.identity_refusal = None;
                 Some((
                     *connection_result,
                     SessionTransport::Legacy(framed),
@@ -1575,16 +1710,17 @@ impl SessionActor {
                 connection_result,
                 framed,
                 codec_policy,
-            } => Some((
-                *connection_result,
-                SessionTransport::Local(framed),
-                codec_policy,
-            )),
+            } => {
+                self.security = Some(SessionSecurity::Tls);
+                self.identity_refusal = None;
+                Some((
+                    *connection_result,
+                    SessionTransport::Local(framed),
+                    codec_policy,
+                ))
+            }
             ConnectionOutcome::IdentityRefused(refusal) => {
-                let reason = refusal.to_string();
-                self.state = SessionState::Error(reason.clone());
-                self.last_error = Some(reason);
-                self.publish_info();
+                self.record_identity_refusal(refusal);
                 return;
             }
             ConnectionOutcome::Failed(reason) => {
@@ -2906,6 +3042,8 @@ impl SessionActor {
             self.network_counters = None;
             self.network = None;
             self.graphics = Default::default();
+            self.security = None;
+            self.identity_refusal = None;
             attempt += 1;
             self.reconnect_attempts = attempt;
             self.state = SessionState::Reconnecting;
@@ -2948,6 +3086,8 @@ impl SessionActor {
                 } => {
                     self.share_status = share;
                     self.network_counters = Some(network_counters);
+                    self.security = Some(SessionSecurity::Tls);
+                    self.identity_refusal = None;
                     Some((
                         *connection_result,
                         SessionTransport::Tls(framed),
@@ -2963,6 +3103,8 @@ impl SessionActor {
                 } => {
                     self.share_status = share;
                     self.network_counters = Some(network_counters);
+                    self.security = None;
+                    self.identity_refusal = None;
                     Some((
                         *connection_result,
                         SessionTransport::Legacy(framed),
@@ -2973,14 +3115,18 @@ impl SessionActor {
                     connection_result,
                     framed,
                     codec_policy,
-                } => Some((
-                    *connection_result,
-                    SessionTransport::Local(framed),
-                    codec_policy,
-                )),
+                } => {
+                    self.security = Some(SessionSecurity::Tls);
+                    self.identity_refusal = None;
+                    Some((
+                        *connection_result,
+                        SessionTransport::Local(framed),
+                        codec_policy,
+                    ))
+                }
                 ConnectionOutcome::IdentityRefused(refusal) => {
-                    self.last_error = Some(refusal.to_string());
-                    continue;
+                    self.record_identity_refusal(refusal);
+                    return;
                 }
                 ConnectionOutcome::Failed(reason) => {
                     self.last_error = Some(reason);
@@ -3810,6 +3956,7 @@ impl SessionManager {
         auto_reconnect: bool,
         shared_frame: Option<Arc<SharedFrame>>,
         shares: ShareSource,
+        identities: IdentitySource,
         h264: crate::rdp::h264::connection::DecoderSource,
         display: DisplaySource,
     ) -> Result<String, String> {
@@ -3821,7 +3968,14 @@ impl SessionManager {
             SessionEventSink::app(app_handle),
             auto_reconnect,
             shared_frame,
-            real_connect_with_shares(shares, h264, display, store, Arc::clone(&self.failed_hosts)),
+            real_connect_with_shares(
+                shares,
+                identities,
+                h264,
+                display,
+                store,
+                Arc::clone(&self.failed_hosts),
+            ),
         )
         .await
     }
@@ -3952,6 +4106,8 @@ impl SessionManager {
             max_reconnect_attempts: MAX_RECONNECT_ATTEMPTS,
             last_error: None,
             folder_shares: Vec::new(),
+            security: None,
+            identity_refusal: None,
         };
         let (info_tx, info_rx) = watch::channel(initial_info);
         let (clipboard_tx, clipboard_rx) = watch::channel(None);
@@ -5230,6 +5386,282 @@ mod tests {
         assert!(matches!(info.status, SessionState::Error(_)));
         assert!(info.last_error.unwrap().contains("NLA rejected on retry"));
         assert_eq!(info.reconnect_attempts, MAX_RECONNECT_ATTEMPTS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn identity_refusal_on_first_attempt_ends_session_without_retry() {
+        use crate::rdp::peer_identity::{IdentityRefusal, KeyKind};
+
+        let manager = SessionManager::new();
+        let (events, _) = RecordedEvents::new();
+        let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dials = Arc::new(AtomicUsize::new(0));
+        let dial_count = Arc::clone(&dials);
+        let refusal = IdentityRefusal::Unconfirmed {
+            endpoint: "host.example:3389".into(),
+            kind: KeyKind::TlsSpki,
+            observed_fingerprint: "SHA256:unconfirmed".into(),
+        };
+        let expected_refusal = refusal.clone();
+        let connect: ConnectFn = Arc::new(move |_, _, _, _| {
+            dial_count.fetch_add(1, Ordering::SeqCst);
+            let refusal = refusal.clone();
+            Box::pin(async move { ConnectionOutcome::IdentityRefused(refusal) })
+        });
+        let id = manager
+            .create_session_with_transport(
+                test_config("refused-initial"),
+                None,
+                scripted_frame_channel(&manager, FrameScript::Ok, frames),
+                SessionEventSink::recorded(events.clone()),
+                true,
+                None,
+                connect,
+            )
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        for delay in [2, 4, 8, 16, 30] {
+            tokio::time::advance(std::time::Duration::from_secs(delay)).await;
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        }
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+        let info = manager.get_session_info(&id).await.unwrap();
+        assert_eq!(
+            info.status,
+            SessionState::Error(expected_refusal.to_string())
+        );
+        assert_eq!(info.last_error, Some(expected_refusal.to_string()));
+        assert_eq!(info.identity_refusal, Some(expected_refusal));
+        assert_eq!(info.security, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn identity_refusal_during_reconnect_ends_session_without_further_attempts() {
+        use crate::rdp::peer_identity::{IdentityRefusal, KeyKind};
+
+        let manager = SessionManager::new();
+        let (events, _) = RecordedEvents::new();
+        let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dials = Arc::new(AtomicUsize::new(0));
+        let dial_count = Arc::clone(&dials);
+        let refusal = IdentityRefusal::Changed {
+            endpoint: "host.example:3389".into(),
+            kind: KeyKind::TlsSpki,
+            observed_fingerprint: Some("SHA256:rotated".into()),
+            confirmed_fingerprint: Some("SHA256:pinned".into()),
+        };
+        let expected_refusal = refusal.clone();
+        let connect: ConnectFn = Arc::new(move |_, _, _, _| {
+            let attempt = dial_count.fetch_add(1, Ordering::SeqCst) + 1;
+            let refusal = refusal.clone();
+            Box::pin(async move {
+                if attempt == 1 {
+                    let (client, server) = tokio::io::duplex(1024);
+                    drop(server);
+                    ConnectionOutcome::RealSessionLocal {
+                        connection_result: Box::new(
+                            crate::rdp::baseline::synthetic_connection_result(64, 64),
+                        ),
+                        framed: Box::new(ironrdp_tokio::TokioFramed::new(client)),
+                        codec_policy: Arc::new(CodecErrorPolicy::new()),
+                    }
+                } else {
+                    ConnectionOutcome::IdentityRefused(refusal)
+                }
+            })
+        });
+        let id = manager
+            .create_session_with_transport(
+                test_config("refused-retry"),
+                None,
+                scripted_frame_channel(&manager, FrameScript::Ok, frames),
+                SessionEventSink::recorded(events.clone()),
+                true,
+                None,
+                connect,
+            )
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        for delay in [2, 4, 8, 16, 30] {
+            tokio::time::advance(std::time::Duration::from_secs(delay)).await;
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        }
+        assert_eq!(dials.load(Ordering::SeqCst), 2);
+        let connected_event = info_events(&id, &events)
+            .into_iter()
+            .find(|(_, v)| status_string(v) == "connected")
+            .expect("initial connection should emit connected event");
+        assert_eq!(
+            connected_event.1["security"],
+            serde_json::json!({ "mode": "tls" })
+        );
+        let info = manager.get_session_info(&id).await.unwrap();
+        assert_eq!(
+            info.status,
+            SessionState::Error(expected_refusal.to_string())
+        );
+        assert_eq!(info.last_error, Some(expected_refusal.to_string()));
+        assert_eq!(info.identity_refusal, Some(expected_refusal));
+        assert_eq!(info.security, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unreadable_identity_store_reaches_session_details_as_store_unreadable() {
+        use crate::rdp::peer_identity::IdentityRefusal;
+        use std::sync::atomic::AtomicBool;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let saw_accept = Arc::clone(&accepted);
+        let accept_guard = tokio::spawn(async move {
+            if listener.accept().await.is_ok() {
+                saw_accept.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let mut config = test_config("unreadable-store");
+        config.host = "127.0.0.1".into();
+        config.port = port;
+        let connect = real_connect_with_shares(
+            Arc::new(|_| Vec::new()),
+            Arc::new(|_| Err(std::io::Error::other("corrupt pin file"))),
+            Arc::new(|| Err(crate::rdp::h264::connection::NotOffered::NotInstalled)),
+            Arc::new(|| crate::renderer::display_path::Showing {
+                path: crate::renderer::display_path::Path::Canvas,
+                adapter: crate::renderer::display_path::RenderAdapter::NotYet,
+            }),
+            None,
+            Arc::default(),
+        );
+
+        let manager = SessionManager::new();
+        let (events, _) = RecordedEvents::new();
+        let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let id = manager
+            .create_session_with_transport(
+                config,
+                None,
+                scripted_frame_channel(&manager, FrameScript::Ok, frames),
+                SessionEventSink::recorded(events),
+                true,
+                None,
+                connect,
+            )
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        for delay in [2, 4, 8, 16, 30] {
+            tokio::time::advance(std::time::Duration::from_secs(delay)).await;
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        }
+        accept_guard.abort();
+
+        assert!(
+            !accepted.load(Ordering::SeqCst),
+            "unreadable store must refuse before opening a socket"
+        );
+        let expected_refusal = IdentityRefusal::StoreUnreadable {
+            endpoint: format!("127.0.0.1:{port}"),
+        };
+        let info = manager.get_session_info(&id).await.unwrap();
+        assert_eq!(
+            info.status,
+            SessionState::Error(expected_refusal.to_string())
+        );
+        assert_eq!(info.last_error, Some(expected_refusal.to_string()));
+        assert_eq!(info.identity_refusal, Some(expected_refusal));
+        assert_eq!(info.security, None);
+    }
+
+    #[test]
+    fn session_security_and_identity_refusal_serialize_in_camel_case() {
+        use crate::rdp::peer_identity::{IdentityRefusal, KeyKind};
+
+        assert_eq!(
+            serde_json::to_value(SessionSecurity::Tls).unwrap(),
+            serde_json::json!({ "mode": "tls" })
+        );
+        assert_eq!(
+            serde_json::to_value(SessionSecurity::Legacy {
+                identity: LegacyIdentity::Confirmed,
+            })
+            .unwrap(),
+            serde_json::json!({ "mode": "legacy", "identity": "confirmed" })
+        );
+        assert_eq!(
+            serde_json::to_value(SessionSecurity::Legacy {
+                identity: LegacyIdentity::Unconfirmed,
+            })
+            .unwrap(),
+            serde_json::json!({ "mode": "legacy", "identity": "unconfirmed" })
+        );
+        let refusal = IdentityRefusal::Unconfirmed {
+            endpoint: "host.example:3389".into(),
+            kind: KeyKind::TlsSpki,
+            observed_fingerprint: "SHA256:obs".into(),
+        };
+        let mut info = SessionInfo {
+            hide_local_cursor: false,
+            pointer: None,
+            keyboard: None,
+            characters_unsupported: false,
+            display_paused: false,
+            display_pause_available: false,
+            display_pause_unavailable_reason: None,
+            idle_preview_state: IdlePreviewState::Off,
+            idle_preview_updated_at: None,
+            network: None,
+            graphics: Default::default(),
+            display_stalled: false,
+            id: "s1".into(),
+            connection_id: "c1".into(),
+            connection_name: "Host".into(),
+            host: "host.example".into(),
+            status: SessionState::Error(refusal.to_string()),
+            fps: 0.0,
+            latency: 0,
+            bandwidth: 0,
+            width: 800,
+            height: 600,
+            connected_at: None,
+            reconnect_attempts: 0,
+            max_reconnect_attempts: MAX_RECONNECT_ATTEMPTS,
+            last_error: Some(refusal.to_string()),
+            folder_shares: Vec::new(),
+            security: Some(SessionSecurity::Tls),
+            identity_refusal: Some(refusal),
+        };
+        let value = serde_json::to_value(&info).unwrap();
+        assert_eq!(value["security"], serde_json::json!({ "mode": "tls" }));
+        assert_eq!(
+            value["identityRefusal"],
+            serde_json::json!({
+                "cause": "unconfirmed",
+                "endpoint": "host.example:3389",
+                "kind": "tls-spki",
+                "observedFingerprint": "SHA256:obs"
+            })
+        );
+        info.security = None;
+        info.identity_refusal = None;
+        let cleared = serde_json::to_value(&info).unwrap();
+        assert!(cleared["security"].is_null());
+        assert!(cleared["identityRefusal"].is_null());
     }
 
     #[tokio::test(start_paused = true)]
