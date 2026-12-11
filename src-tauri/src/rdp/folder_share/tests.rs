@@ -291,6 +291,58 @@ mod links {
         assert!(link_count(&root, r"\bad<name>.txt").is_err());
     }
 
+    #[test]
+    fn link_count_through_a_junction_below_the_root_is_an_error() {
+        let (_dir, root) = real_dir();
+        let (_outside_dir, outside) = real_dir();
+        fs::write(outside.join("secret.txt"), b"x").unwrap();
+        fs::write(outside.join("linked.txt"), b"x").unwrap();
+        fs::hard_link(outside.join("linked.txt"), outside.join("alias.txt")).unwrap();
+
+        let make_junction = |link: &std::path::Path, target: &std::path::Path| {
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "mklink /J failed: {output:?}");
+        };
+
+        let junc = root.join("junc");
+        let dangling = root.join("dangling");
+        make_junction(&junc, &outside);
+        make_junction(&dangling, &outside.join("no-such-dir"));
+
+        assert!(
+            link_count(&root, r"\junc\secret.txt").is_err(),
+            "link_count must refuse existing targets behind a junction"
+        );
+        assert!(
+            link_count(&root, r"\junc\linked.txt").is_err(),
+            "link_count must refuse multiply linked targets outside root"
+        );
+        assert!(
+            link_count(&root, r"\junc\absent.txt").is_err(),
+            "link_count must refuse missing targets behind a junction without following it"
+        );
+        assert!(
+            link_count(&root, r"\junc").is_err(),
+            "link_count must refuse a reparse point directly below root"
+        );
+        assert!(
+            link_count(&root, r"\dangling\secret.txt").is_err(),
+            "link_count must refuse targets behind a dangling junction"
+        );
+        assert!(
+            link_count(&root, r"\dangling").is_err(),
+            "link_count must refuse a dangling junction directly below root"
+        );
+
+        fs::remove_dir(&junc).unwrap();
+        fs::remove_dir(&dangling).unwrap();
+    }
+
     #[derive(Debug, Default)]
     struct Recording(Arc<AtomicUsize>);
     ironrdp_core::impl_as_any!(Recording);
@@ -462,7 +514,11 @@ mod policy {
         ServerDriveSetSecurityRequest, SharedAccess,
     };
     use ironrdp_rdpdr_native::{RedirectedDrive, WindowsRdpdrBackendFactory};
-    use std::{fs, path::PathBuf, time::Duration};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        time::Duration,
+    };
 
     const SUCCESS: u32 = 0;
     const END_OF_FILE: u32 = 0xC000_0011;
@@ -503,8 +559,13 @@ mod policy {
 
     /// With `bind`, the root is bound before the drive opens, as in a session.
     fn drive_with(read_only: bool, bind: bool) -> Drive {
+        drive_with_setup(read_only, bind, |_| {})
+    }
+
+    fn drive_with_setup(read_only: bool, bind: bool, setup: impl FnOnce(&Path)) -> Drive {
         let (dir, root) = real_dir();
         fs::write(root.join("data.bin"), CONTENT).unwrap();
+        setup(&root);
         let bound = bind.then(|| {
             let (volume, file) = identity_of(&root);
             BoundRoot::bind(&root, volume, file).unwrap()
@@ -649,6 +710,19 @@ mod policy {
                     output_buffer_length,
                     input_buffer_length: 0,
                     io_control_code: AnyIoCtlCode(code),
+                },
+            ))
+        }
+
+        fn query_directory(&mut self, folder: u32, pattern: &str) -> Reply {
+            let mut device_io_request = self.io(MajorFunction::DirectoryControl, folder);
+            device_io_request.minor_function = MinorFunction::IRP_MN_QUERY_DIRECTORY;
+            self.send(ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(
+                ServerDriveQueryDirectoryRequest {
+                    device_io_request,
+                    file_info_class_lvl: FileInformationClassLevel::FILE_DIRECTORY_INFORMATION,
+                    initial_query: 1,
+                    path: pattern.into(),
                 },
             ))
         }

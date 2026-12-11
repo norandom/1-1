@@ -8,7 +8,8 @@ use ironrdp_rdpdr::pdu::efs::{
     Boolean, CreateDisposition, CreateOptions, DesiredAccess, DeviceCloseRequest,
     DeviceCreateRequest, DeviceIoRequest, DeviceReadRequest, DeviceWriteRequest, FileAttributes,
     FileDispositionInformation, FileEndOfFileInformation, FileInformationClass,
-    FileRenameInformation, MajorFunction, MinorFunction, SecurityInformation, ServerDriveIoRequest,
+    FileInformationClassLevel, FileRenameInformation, MajorFunction, MinorFunction,
+    SecurityInformation, ServerDriveIoRequest, ServerDriveQueryDirectoryRequest,
     ServerDriveSetInformationRequest, ServerDriveSetSecurityRequest, SharedAccess,
 };
 use ironrdp_rdpdr_native::backend::NixRdpdrBackend;
@@ -18,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const SUCCESS: u32 = 0;
+const NO_SUCH_FILE: u32 = 0xC000_000F;
 const ACCESS_DENIED: u32 = 0xC000_0022;
 const MEDIA_WRITE_PROTECTED: u32 = 0xC000_00A2;
 const FIRST: u32 = 27;
@@ -205,6 +207,19 @@ impl Drives {
             file_name: to.into(),
         });
         self.set_information(file_id, rename).status
+    }
+
+    fn query_directory(&mut self, folder: u32, pattern: &str) -> Reply {
+        let mut device_io_request = self.io(MajorFunction::DirectoryControl, folder);
+        device_io_request.minor_function = MinorFunction::IRP_MN_QUERY_DIRECTORY;
+        self.send(ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(
+            ServerDriveQueryDirectoryRequest {
+                device_io_request,
+                file_info_class_lvl: FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION,
+                initial_query: 1,
+                path: pattern.into(),
+            },
+        ))
     }
 
     fn set_security(&mut self, file_id: u32) -> Reply {
@@ -638,4 +653,242 @@ fn link_counts_resolve_below_the_held_folder_without_following_links() {
         "no link is followed"
     );
     assert!(link_count(&root, r"\a\..\twin").is_err());
+}
+
+#[test]
+fn symlinks_pointing_outside_are_refused_for_open_list_and_rename() {
+    use std::os::unix::fs::symlink;
+
+    let (dir, base) = real_dir();
+    let outside = base.join("outside");
+    let outside_missing = base.join("outside-missing");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), b"outside").unwrap();
+
+    let share = base.join("share0");
+    fs::create_dir(&share).unwrap();
+    fs::write(share.join("data.bin"), CONTENT).unwrap();
+    fs::create_dir(share.join("sub")).unwrap();
+    fs::write(share.join("sub/inside.txt"), b"inside").unwrap();
+
+    // Symlinks present before the share is bound and attached.
+    symlink(&outside, share.join("pre_dir")).unwrap();
+    symlink(&outside_missing, share.join("pre_dangling")).unwrap();
+    symlink(outside.join("secret.txt"), share.join("pre_file")).unwrap();
+    symlink(outside.join("absent.txt"), share.join("pre_dangling_file")).unwrap();
+
+    let bound = bind(&share).unwrap();
+    let roots = HashMap::from([(FIRST, bound.root())]);
+    let natives: HashMap<u32, Box<dyn RdpdrBackend>> = HashMap::from([(
+        FIRST,
+        Box::new(NixRdpdrBackend::new(bound.file_base().to_owned())) as Box<dyn RdpdrBackend>,
+    )]);
+    let backend = ShareBackend::with_roots(Box::new(DriveRouter::new(natives)), roots);
+    let mut drive = Drives {
+        backend,
+        _bound: vec![bound],
+        folders: vec![share.clone()],
+        base: base.clone(),
+        device: FIRST,
+        completion: 0,
+        _dir: dir,
+    };
+
+    let root_dir = drive.open(r"\", DesiredAccess::GENERIC_READ);
+    let movable = drive.open(r"\data.bin", DesiredAccess::DELETE);
+
+    // Pre-existing links: open, list and rename are refused with the same
+    // status whether the outside target exists, is missing, or the link dangles.
+    // (Depending on kernel / openat2 vs openat, O_DIRECTORY|O_NOFOLLOW on a
+    // symlink yields ENOTDIR -> OBJECT_PATH_NOT_FOUND / NOT_A_DIRECTORY or
+    // ELOOP -> ACCESS_DENIED; neither follows the link or returns SUCCESS /
+    // NO_SUCH_FILE.)
+    let open_existing_dir = drive
+        .create(
+            r"\pre_dir\secret.txt",
+            DesiredAccess::GENERIC_READ,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let open_absent_dir = drive
+        .create(
+            r"\pre_dir\absent.txt",
+            DesiredAccess::GENERIC_READ,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let open_dangling_dir = drive
+        .create(
+            r"\pre_dangling\secret.txt",
+            DesiredAccess::GENERIC_READ,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let open_existing_file = drive
+        .create(
+            r"\pre_file",
+            DesiredAccess::GENERIC_READ,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let open_dangling_file = drive
+        .create(
+            r"\pre_dangling_file",
+            DesiredAccess::GENERIC_READ,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    assert_ne!(open_existing_dir, SUCCESS);
+    assert_ne!(open_existing_dir, NO_SUCH_FILE);
+    assert_eq!(open_existing_dir, open_absent_dir);
+    assert_eq!(open_existing_dir, open_dangling_dir);
+    assert_eq!(open_existing_file, ACCESS_DENIED);
+    assert_eq!(open_existing_file, open_dangling_file);
+
+    // Mutating opens hit policy::link_count first and return ACCESS_DENIED
+    // identically regardless of outside target existence.
+    let write_existing_dir = drive
+        .create(
+            r"\pre_dir\secret.txt",
+            DesiredAccess::GENERIC_WRITE,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let write_absent_dir = drive
+        .create(
+            r"\pre_dir\absent.txt",
+            DesiredAccess::GENERIC_WRITE,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let write_dangling_dir = drive
+        .create(
+            r"\pre_dangling\secret.txt",
+            DesiredAccess::GENERIC_WRITE,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    assert_eq!(write_existing_dir, ACCESS_DENIED);
+    assert_eq!(write_existing_dir, write_absent_dir);
+    assert_eq!(write_existing_dir, write_dangling_dir);
+
+    let list_existing = drive.query_directory(root_dir, r"\pre_dir\*").status;
+    let list_dangling = drive.query_directory(root_dir, r"\pre_dangling\*").status;
+    assert_ne!(list_existing, SUCCESS);
+    assert_ne!(list_existing, NO_SUCH_FILE);
+    assert_eq!(list_existing, list_dangling);
+
+    for replace in [false, true] {
+        let rename_existing = drive.rename(movable, r"\pre_dir\secret.txt", replace);
+        let rename_absent = drive.rename(movable, r"\pre_dir\moved.txt", replace);
+        let rename_dangling = drive.rename(movable, r"\pre_dangling\moved.txt", replace);
+        assert_ne!(rename_existing, SUCCESS);
+        assert_ne!(rename_existing, NO_SUCH_FILE);
+        assert_eq!(rename_existing, rename_absent);
+        assert_eq!(rename_existing, rename_dangling);
+    }
+
+    // Confirm ordinary work inside `sub` works before swapping it out.
+    let inside_id = drive.open(r"\sub\inside.txt", DesiredAccess::GENERIC_READ);
+    assert_eq!(drive.read(inside_id, 0, 32).data(), b"inside");
+    assert_eq!(drive.close(inside_id), SUCCESS);
+    assert_eq!(drive.query_directory(root_dir, r"\sub\*").status, SUCCESS);
+
+    // Swap `sub` for a symlink pointing outside after the share began.
+    fs::rename(share.join("sub"), share.join("sub-old")).unwrap();
+    symlink(&outside, share.join("sub")).unwrap();
+
+    let swapped_open_existing = drive
+        .create(
+            r"\sub\secret.txt",
+            DesiredAccess::GENERIC_READ,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let swapped_open_absent = drive
+        .create(
+            r"\sub\absent.txt",
+            DesiredAccess::GENERIC_READ,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let swapped_write_existing = drive
+        .create(
+            r"\sub\secret.txt",
+            DesiredAccess::GENERIC_WRITE,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let swapped_write_absent = drive
+        .create(
+            r"\sub\absent.txt",
+            DesiredAccess::GENERIC_WRITE,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let swapped_list_existing = drive.query_directory(root_dir, r"\sub\*").status;
+    let swapped_rename_existing = drive.rename(movable, r"\sub\secret.txt", false);
+    let swapped_rename_absent = drive.rename(movable, r"\sub\moved.txt", false);
+    let swapped_replace_existing = drive.rename(movable, r"\sub\secret.txt", true);
+    let swapped_replace_absent = drive.rename(movable, r"\sub\moved.txt", true);
+
+    // Point the swapped link at a non-existent outside path and verify identical status.
+    fs::remove_file(share.join("sub")).unwrap();
+    symlink(&outside_missing, share.join("sub")).unwrap();
+
+    let swapped_open_missing = drive
+        .create(
+            r"\sub\secret.txt",
+            DesiredAccess::GENERIC_READ,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let swapped_write_missing = drive
+        .create(
+            r"\sub\secret.txt",
+            DesiredAccess::GENERIC_WRITE,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let swapped_list_missing = drive.query_directory(root_dir, r"\sub\*").status;
+    let swapped_rename_missing = drive.rename(movable, r"\sub\moved.txt", false);
+    let swapped_replace_missing = drive.rename(movable, r"\sub\moved.txt", true);
+
+    assert_ne!(swapped_open_existing, SUCCESS);
+    assert_ne!(swapped_open_existing, NO_SUCH_FILE);
+    assert_eq!(swapped_open_existing, swapped_open_absent);
+    assert_eq!(swapped_open_existing, swapped_open_missing);
+    assert_eq!(swapped_write_existing, ACCESS_DENIED);
+    assert_eq!(swapped_write_existing, swapped_write_absent);
+    assert_eq!(swapped_write_existing, swapped_write_missing);
+    assert_ne!(swapped_list_existing, SUCCESS);
+    assert_ne!(swapped_list_existing, NO_SUCH_FILE);
+    assert_eq!(swapped_list_existing, swapped_list_missing);
+    assert_ne!(swapped_rename_existing, SUCCESS);
+    assert_ne!(swapped_rename_existing, NO_SUCH_FILE);
+    assert_eq!(swapped_rename_existing, swapped_rename_absent);
+    assert_eq!(swapped_rename_existing, swapped_rename_missing);
+    assert_eq!(swapped_replace_existing, ACCESS_DENIED);
+    assert_eq!(swapped_replace_existing, swapped_replace_absent);
+    assert_eq!(swapped_replace_existing, swapped_replace_missing);
+
+    assert_eq!(drive.close(movable), SUCCESS);
+    assert_eq!(drive.close(root_dir), SUCCESS);
+    assert_eq!(fs::read(outside.join("secret.txt")).unwrap(), b"outside");
+    assert!(!outside.join("moved.txt").exists());
+    assert_eq!(fs::read(share.join("data.bin")).unwrap(), CONTENT);
 }

@@ -132,23 +132,65 @@ mod policy {
     /// The link count of the entry a remote path names below `root`. A stream
     /// name counts the file it belongs to. `Ok(None)` means nothing exists
     /// there yet; any other failure is an error, so callers fail closed.
+    ///
+    /// Walks each component from `root` with `FILE_FLAG_OPEN_REPARSE_POINT` so
+    /// intermediate junctions and symlinks are never followed (Req 4.3, 4.4),
+    /// and verifies the opened handle's final DOS path stays strictly below
+    /// `root`'s final DOS path.
     #[cfg(windows)]
     pub(super) fn link_count(root: &Path, remote_path: &str) -> io::Result<Option<u32>> {
+        if !lexically_inside(remote_path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "share path outside root",
+            ));
+        }
         let relative = remote_path.trim_start_matches(['\\', '/']);
         // NTFS names cannot contain ':', so the first one starts a stream name.
         let relative = relative.split(':').next().unwrap_or_default();
         if relative.is_empty() {
             return Ok(None);
         }
-        let opened = std::fs::File::options()
-            .access_mode(FILE_READ_ATTRIBUTES.0)
-            .share_mode(0x7)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(root.join(relative));
-        let file = match opened {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let root_final = super::windows_root::final_path_of(root)?;
+        let mut current = root.to_path_buf();
+        let mut target_file = None;
+        for component in relative.split(['\\', '/']) {
+            if component.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "empty component in share path",
+                ));
+            }
+            current.push(component);
+            let opened = std::fs::File::options()
+                .access_mode(FILE_READ_ATTRIBUTES.0)
+                .share_mode(0x7)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(&current);
+            let file = match opened {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if super::windows_root::is_reparse_point(&file)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "share path traverses a reparse point",
+                ));
+            }
+            if !super::windows_root::handle_resolves_below(
+                HANDLE(file.as_raw_handle()),
+                &root_final,
+            )? {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "share path resolves outside root",
+                ));
+            }
+            target_file = Some(file);
+        }
+        let Some(file) = target_file else {
+            return Ok(None);
         };
         let mut info = FILE_STANDARD_INFO::default();
         // SAFETY: The buffer is an owned struct of the size passed; the
@@ -583,6 +625,26 @@ mod policy {
     }
 }
 
+/// Whether normalized Windows DOS path `candidate` lies strictly below `root`.
+#[cfg(any(windows, test))]
+fn dos_path_below(candidate: &str, root: &str) -> bool {
+    let candidate = candidate
+        .strip_prefix(r"\\?\")
+        .unwrap_or(candidate)
+        .to_lowercase();
+    let root = root
+        .strip_prefix(r"\\?\")
+        .unwrap_or(root)
+        .trim_end_matches('\\')
+        .to_lowercase();
+    if root.is_empty() {
+        return false;
+    }
+    candidate
+        .strip_prefix(&root)
+        .is_some_and(|rest| rest.starts_with('\\') && !rest[1..].trim_matches('\\').is_empty())
+}
+
 #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
 mod path_gate_tests {
     use super::policy::{ShareBackend, ShareRoot, lexically_inside};
@@ -1009,6 +1071,25 @@ mod path_gate_tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), valid.len() * 4);
     }
+
+    #[test]
+    fn dos_path_below_requires_strict_descendant_on_component_boundary() {
+        use super::dos_path_below;
+
+        assert!(dos_path_below(r"C:\share\file.txt", r"C:\share"));
+        assert!(dos_path_below(r"C:\share\sub\file.txt", r"C:\share\"));
+        assert!(dos_path_below(r"c:\SHARE\Sub\File.txt", r"C:\share"));
+        assert!(dos_path_below(r"\\?\C:\share\file.txt", r"\\?\C:\share"));
+        assert!(dos_path_below(r"C:\file.txt", r"C:\"));
+
+        assert!(!dos_path_below(r"C:\share", r"C:\share"));
+        assert!(!dos_path_below(r"C:\share\", r"C:\share"));
+        assert!(!dos_path_below(r"C:\share\\", r"C:\share"));
+        assert!(!dos_path_below(r"C:\share-other\file.txt", r"C:\share"));
+        assert!(!dos_path_below(r"C:\outside\file.txt", r"C:\share"));
+        assert!(!dos_path_below(r"D:\share\file.txt", r"C:\share"));
+        assert!(!dos_path_below(r"\file.txt", ""));
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -1187,15 +1268,15 @@ mod windows_root {
         Ok(())
     }
 
-    /// Whether the open handle's final DOS path is `path` itself.
-    pub(crate) fn resolves_to(handle: HANDLE, path: &Path) -> Result<bool, String> {
+    /// The open handle's normalized final DOS path, with any `\\?\` prefix removed.
+    fn final_dos_path(target_handle: HANDLE) -> Result<String, String> {
         let mut buffer = vec![0u16; 512];
         loop {
             // SAFETY: The buffer is owned and its length is passed; the handle
             // belongs to an open file for the duration of the call.
             let length = unsafe {
                 GetFinalPathNameByHandleW(
-                    handle,
+                    target_handle,
                     &mut buffer,
                     GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0),
                 )
@@ -1205,12 +1286,44 @@ mod windows_root {
             }
             if length < buffer.len() {
                 let resolved = String::from_utf16_lossy(&buffer[..length]);
-                let resolved = resolved.strip_prefix(r"\\?\").unwrap_or(&resolved);
-                let chosen = path.to_string_lossy();
-                return Ok(resolved.to_lowercase() == chosen.trim_end_matches('\\').to_lowercase());
+                return Ok(resolved
+                    .strip_prefix(r"\\?\")
+                    .unwrap_or(&resolved)
+                    .to_owned());
             }
             buffer.resize(length + 1, 0);
         }
+    }
+
+    /// Whether the open handle's final DOS path is `path` itself.
+    pub(crate) fn resolves_to(target_handle: HANDLE, path: &Path) -> Result<bool, String> {
+        let resolved = final_dos_path(target_handle)?;
+        let chosen = path.to_string_lossy();
+        Ok(resolved.to_lowercase() == chosen.trim_end_matches('\\').to_lowercase())
+    }
+
+    /// The normalized final DOS path of `root` opened without following a reparse point.
+    pub(super) fn final_path_of(root: &Path) -> io::Result<String> {
+        let root_file = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .share_mode(0x7)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(root)?;
+        final_dos_path(handle(&root_file)).map_err(io::Error::other)
+    }
+
+    /// Whether `target_handle`'s final DOS path lies strictly below `root_final` (Req 4.3).
+    pub(super) fn handle_resolves_below(
+        target_handle: HANDLE,
+        root_final: &str,
+    ) -> io::Result<bool> {
+        let target_path = final_dos_path(target_handle).map_err(io::Error::other)?;
+        Ok(super::dos_path_below(&target_path, root_final))
+    }
+
+    /// Whether the open handle is a junction, symbolic link, or other reparse point.
+    pub(super) fn is_reparse_point(file: &File) -> io::Result<bool> {
+        Ok(attributes(file)? & FILE_ATTRIBUTE_REPARSE_POINT != 0)
     }
 
     fn handle(file: &File) -> HANDLE {

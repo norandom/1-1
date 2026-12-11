@@ -104,7 +104,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - Done when each refused spelling, with back and forward slashes, gets access denied while a recording backend saw nothing, and `%2e%2e` stays an ordinary name inside the folder
   - _Boundary: Share path gate_
   - _Requirements: 4.2, 4.4, 4.5_
-- [ ] 4.3 Pin that links and mounts inside a shared folder are not followed
+- [x] 4.3 Pin that links and mounts inside a shared folder are not followed
   - Tests on the real drive backend show that a link or junction inside the folder that points outside, also one swapped in after the share began, is refused for open, list and rename with the same status whether or not its target exists
   - On Windows the link count verifies that what it opened lies below the shared folder and otherwise refuses the change
   - Done when the Unix tests pass on this machine and the Windows tests and the link-count check compile under their platform condition and pass on the native Windows job; where that job was not run, the validation notes say "not checked on Windows"

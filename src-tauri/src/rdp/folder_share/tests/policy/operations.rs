@@ -9,6 +9,14 @@ const OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
 const SHARING_VIOLATION: u32 = 0xC000_0043;
 const DIRECTORY_NOT_EMPTY: u32 = 0xC000_0101;
 const CANNOT_DELETE: u32 = 0xC000_0121;
+const REPARSE_POINT_ENCOUNTERED: u32 = 0xC000_050B;
+
+fn assert_junction_refused(status: u32, label: &str) {
+    assert!(
+        matches!(status, ACCESS_DENIED | REPARSE_POINT_ENCOUNTERED),
+        "{label}: expected ACCESS_DENIED or STATUS_REPARSE_POINT_ENCOUNTERED, got {status:#010x}"
+    );
+}
 
 fn rw() -> DesiredAccess {
     DesiredAccess::GENERIC_READ | DesiredAccess::GENERIC_WRITE
@@ -262,6 +270,210 @@ fn nothing_reaches_outside_the_share_even_through_a_replaced_parent() {
         "the file stayed in place"
     );
     fs::remove_dir(drive.root.join("sub")).unwrap();
+}
+
+#[test]
+fn junctions_pointing_outside_are_refused_for_open_list_and_rename() {
+    let (_outside_dir, outside) = real_dir();
+    let (_missing_dir, outside_missing) = real_dir();
+    fs::write(outside.join("secret.txt"), b"outside").unwrap();
+    let before = names(&outside);
+    // Non-existent child under `outside_missing` so the dangling junction target is absent.
+    let missing_target = outside_missing.join("absent");
+
+    let mut drive = drive_with_setup(false, true, |root| {
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join(r"sub\inside.txt"), b"inside").unwrap();
+        junction(&root.join("pre_junc"), &outside);
+        junction(&root.join("pre_dangling"), &missing_target);
+    });
+
+    let root_reply = drive.open_folder(r"\", DesiredAccess::GENERIC_READ);
+    assert_eq!(root_reply.status, SUCCESS);
+    let root_dir = root_reply.word(0);
+    let movable = drive.new_file(r"\movable.txt", rw() | DesiredAccess::DELETE);
+    drive.write(movable, 0, b"inside");
+
+    // Pre-existing junctions: read-only open, list and non-replacing rename
+    // are refused by the native backend (OBJ_DONT_REPARSE ->
+    // STATUS_REPARSE_POINT_ENCOUNTERED or ACCESS_DENIED) with identical status
+    // whether the outside target exists, is missing, or the junction dangles.
+    let open_existing = drive
+        .create(
+            r"\pre_junc\secret.txt",
+            DesiredAccess::GENERIC_READ,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let open_missing = drive
+        .create(
+            r"\pre_junc\absent.txt",
+            DesiredAccess::GENERIC_READ,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let open_dangling = drive
+        .create(
+            r"\pre_dangling\secret.txt",
+            DesiredAccess::GENERIC_READ,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    assert_junction_refused(open_existing, "pre-existing junction read open");
+    assert_eq!(open_existing, open_missing);
+    assert_eq!(open_existing, open_dangling);
+
+    // Mutating opens hit policy::link_count first and return ACCESS_DENIED
+    // identically regardless of outside target existence.
+    for disposition in [CreateDisposition::FILE_OPEN, CreateDisposition::FILE_CREATE] {
+        let write_existing = drive
+            .create(
+                r"\pre_junc\secret.txt",
+                DesiredAccess::GENERIC_WRITE,
+                disposition,
+                CreateOptions::empty(),
+            )
+            .status;
+        let write_missing = drive
+            .create(
+                r"\pre_junc\absent.txt",
+                DesiredAccess::GENERIC_WRITE,
+                disposition,
+                CreateOptions::empty(),
+            )
+            .status;
+        let write_dangling = drive
+            .create(
+                r"\pre_dangling\secret.txt",
+                DesiredAccess::GENERIC_WRITE,
+                disposition,
+                CreateOptions::empty(),
+            )
+            .status;
+        assert_eq!(write_existing, ACCESS_DENIED);
+        assert_eq!(write_existing, write_missing);
+        assert_eq!(write_existing, write_dangling);
+    }
+
+    let list_existing = drive.query_directory(root_dir, r"\pre_junc\*").status;
+    let list_dangling = drive.query_directory(root_dir, r"\pre_dangling\*").status;
+    assert_junction_refused(list_existing, "pre-existing junction list");
+    assert_eq!(list_existing, list_dangling);
+
+    let rename_existing = drive.rename_to(movable, r"\pre_junc\secret.txt", false);
+    let rename_missing = drive.rename_to(movable, r"\pre_junc\moved.txt", false);
+    let rename_dangling = drive.rename_to(movable, r"\pre_dangling\moved.txt", false);
+    assert_junction_refused(rename_existing, "pre-existing junction rename");
+    assert_eq!(rename_existing, rename_missing);
+    assert_eq!(rename_existing, rename_dangling);
+
+    let replace_existing = drive.rename_to(movable, r"\pre_junc\secret.txt", true);
+    let replace_missing = drive.rename_to(movable, r"\pre_junc\moved.txt", true);
+    let replace_dangling = drive.rename_to(movable, r"\pre_dangling\moved.txt", true);
+    assert_eq!(replace_existing, ACCESS_DENIED);
+    assert_eq!(replace_existing, replace_missing);
+    assert_eq!(replace_existing, replace_dangling);
+
+    // Confirm ordinary work inside `sub` works before swapping it for a junction.
+    assert!(drive.listed(r"\sub", "inside.txt"));
+
+    // Swap `sub` for a junction pointing outside after the share began.
+    fs::rename(drive.root.join("sub"), drive.root.join("sub-old")).unwrap();
+    junction(&drive.root.join("sub"), &outside);
+
+    let swapped_open_existing = drive
+        .create(
+            r"\sub\secret.txt",
+            DesiredAccess::GENERIC_READ,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let swapped_open_absent = drive
+        .create(
+            r"\sub\absent.txt",
+            DesiredAccess::GENERIC_READ,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let swapped_write_existing = drive
+        .create(
+            r"\sub\secret.txt",
+            DesiredAccess::GENERIC_WRITE,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let swapped_write_absent = drive
+        .create(
+            r"\sub\absent.txt",
+            DesiredAccess::GENERIC_WRITE,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let swapped_list_existing = drive.query_directory(root_dir, r"\sub\*").status;
+    let swapped_rename_existing = drive.rename_to(movable, r"\sub\secret.txt", false);
+    let swapped_rename_absent = drive.rename_to(movable, r"\sub\moved.txt", false);
+    let swapped_replace_existing = drive.rename_to(movable, r"\sub\secret.txt", true);
+    let swapped_replace_absent = drive.rename_to(movable, r"\sub\moved.txt", true);
+
+    // Swap `sub` to a dangling junction pointing at a non-existent outside path.
+    fs::remove_dir(drive.root.join("sub")).unwrap();
+    junction(&drive.root.join("sub"), &missing_target);
+
+    let swapped_open_dangling = drive
+        .create(
+            r"\sub\secret.txt",
+            DesiredAccess::GENERIC_READ,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let swapped_write_dangling = drive
+        .create(
+            r"\sub\secret.txt",
+            DesiredAccess::GENERIC_WRITE,
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::empty(),
+        )
+        .status;
+    let swapped_list_dangling = drive.query_directory(root_dir, r"\sub\*").status;
+    let swapped_rename_dangling = drive.rename_to(movable, r"\sub\moved.txt", false);
+    let swapped_replace_dangling = drive.rename_to(movable, r"\sub\moved.txt", true);
+
+    assert_junction_refused(swapped_open_existing, "swapped junction read open");
+    assert_eq!(swapped_open_existing, swapped_open_absent);
+    assert_eq!(swapped_open_existing, swapped_open_dangling);
+
+    assert_eq!(swapped_write_existing, ACCESS_DENIED);
+    assert_eq!(swapped_write_existing, swapped_write_absent);
+    assert_eq!(swapped_write_existing, swapped_write_dangling);
+
+    assert_junction_refused(swapped_list_existing, "swapped junction list");
+    assert_eq!(swapped_list_existing, swapped_list_dangling);
+
+    assert_junction_refused(swapped_rename_existing, "swapped junction rename");
+    assert_eq!(swapped_rename_existing, swapped_rename_absent);
+    assert_eq!(swapped_rename_existing, swapped_rename_dangling);
+
+    assert_eq!(swapped_replace_existing, ACCESS_DENIED);
+    assert_eq!(swapped_replace_existing, swapped_replace_absent);
+    assert_eq!(swapped_replace_existing, swapped_replace_dangling);
+
+    assert_eq!(drive.close(movable), SUCCESS);
+    assert_eq!(drive.close(root_dir), SUCCESS);
+    assert_eq!(names(&outside), before, "nothing new outside");
+    assert_eq!(fs::read(outside.join("secret.txt")).unwrap(), b"outside");
+    assert_eq!(fs::read(drive.root.join("movable.txt")).unwrap(), b"inside");
+
+    fs::remove_dir(drive.root.join("sub")).unwrap();
+    fs::remove_dir(drive.root.join("pre_junc")).unwrap();
+    fs::remove_dir(drive.root.join("pre_dangling")).unwrap();
 }
 
 #[test]
