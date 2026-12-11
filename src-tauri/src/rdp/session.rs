@@ -127,13 +127,7 @@ pub struct SessionInfo {
 #[serde(tag = "mode", rename_all = "camelCase")]
 pub enum SessionSecurity {
     Tls,
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "constructed by task 3.4 for legacy sessions")
-    )]
-    Legacy {
-        identity: LegacyIdentity,
-    },
+    Legacy { identity: LegacyIdentity },
 }
 
 /// Whether a legacy session's server key had been confirmed before dialing.
@@ -1690,8 +1684,7 @@ impl SessionActor {
                 ))
             }
             ConnectionOutcome::RealSessionLegacy {
-                // Task 3.4 reports it as the session's security state.
-                identity: _,
+                identity,
                 connection_result,
                 framed,
                 codec_policy,
@@ -1700,7 +1693,7 @@ impl SessionActor {
             } => {
                 self.share_status = share;
                 self.network_counters = Some(network_counters);
-                self.security = None;
+                self.security = Some(SessionSecurity::Legacy { identity });
                 self.identity_refusal = None;
                 Some((
                     *connection_result,
@@ -3097,8 +3090,7 @@ impl SessionActor {
                     ))
                 }
                 ConnectionOutcome::RealSessionLegacy {
-                    // Task 3.4 reports it as the session's security state.
-                    identity: _,
+                    identity,
                     connection_result,
                     framed,
                     codec_policy,
@@ -3107,7 +3099,7 @@ impl SessionActor {
                 } => {
                     self.share_status = share;
                     self.network_counters = Some(network_counters);
-                    self.security = None;
+                    self.security = Some(SessionSecurity::Legacy { identity });
                     self.identity_refusal = None;
                     Some((
                         *connection_result,
@@ -5508,6 +5500,178 @@ mod tests {
         assert_eq!(
             connected_event.1["security"],
             serde_json::json!({ "mode": "tls" })
+        );
+        let info = manager.get_session_info(&id).await.unwrap();
+        assert_eq!(
+            info.status,
+            SessionState::Error(expected_refusal.to_string())
+        );
+        assert_eq!(info.last_error, Some(expected_refusal.to_string()));
+        assert_eq!(info.identity_refusal, Some(expected_refusal));
+        assert_eq!(info.security, None);
+    }
+
+    // ============ Task 3.4: the legacy state through the session ============
+
+    /// A framed legacy transport over a real local socket pair, whose far
+    /// end the caller holds (open to stay connected, dropped to reconnect).
+    async fn legacy_test_framed() -> (Box<crate::rdp::client::LegacyFramed>, tokio::net::TcpStream)
+    {
+        use crate::rdp::legacy_security::{LegacyStream, LegacyTrust};
+        use crate::rdp::network_metrics::MeasuredStream;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let near = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let far = accept.await.unwrap();
+        let framed = Box::new(ironrdp_tokio::TokioFramed::new(LegacyStream::new(
+            MeasuredStream::new(near, Arc::default()),
+            LegacyTrust::Unpinned,
+            Arc::new(std::sync::OnceLock::new()),
+        )));
+        (framed, far)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connected_legacy_session_reports_its_security_and_identity() {
+        for identity in [LegacyIdentity::Confirmed, LegacyIdentity::Unconfirmed] {
+            let manager = SessionManager::new();
+            let (events, _) = RecordedEvents::new();
+            let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (framed, far) = legacy_test_framed().await;
+            let slot = Arc::new(std::sync::Mutex::new(Some(framed)));
+            let connect: ConnectFn = Arc::new(move |_, _, _, _| {
+                let framed = slot.lock().unwrap().take().expect("one connection");
+                Box::pin(async move {
+                    ConnectionOutcome::RealSessionLegacy {
+                        identity,
+                        connection_result: Box::new(
+                            crate::rdp::baseline::synthetic_connection_result(64, 64),
+                        ),
+                        framed,
+                        network_counters: Arc::default(),
+                        codec_policy: Arc::new(CodecErrorPolicy::new()),
+                        share: Vec::new(),
+                    }
+                })
+            });
+            let id = manager
+                .create_session_with_transport(
+                    test_config("legacy-security"),
+                    None,
+                    scripted_frame_channel(&manager, FrameScript::Ok, frames),
+                    SessionEventSink::recorded(events.clone()),
+                    true,
+                    None,
+                    connect,
+                )
+                .await
+                .unwrap();
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            let info = manager.get_session_info(&id).await.unwrap();
+            assert_eq!(
+                info.status,
+                SessionState::Connected,
+                "the far end is held open, so the session stays connected"
+            );
+            assert_eq!(
+                info.security,
+                Some(SessionSecurity::Legacy { identity }),
+                "a connected legacy session says what its transport is"
+            );
+            let connected_event = info_events(&id, &events)
+                .into_iter()
+                .find(|(_, v)| status_string(v) == "connected")
+                .expect("the connected event carries the security state");
+            assert_eq!(
+                connected_event.1["security"],
+                serde_json::json!({
+                    "mode": "legacy",
+                    "identity": if matches!(identity, LegacyIdentity::Confirmed) { "confirmed" } else { "unconfirmed" }
+                })
+            );
+            drop(far);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_legacy_key_ends_the_session_without_further_attempts() {
+        use crate::rdp::peer_identity::{IdentityRefusal, KeyKind};
+
+        let manager = SessionManager::new();
+        let (events, _) = RecordedEvents::new();
+        let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dials = Arc::new(AtomicUsize::new(0));
+        let dial_count = Arc::clone(&dials);
+        let refusal = IdentityRefusal::Changed {
+            endpoint: "host.example:3389".into(),
+            kind: KeyKind::LegacyRsa,
+            observed_fingerprint: Some("SHA256:rotated".into()),
+            confirmed_fingerprint: Some("SHA256:pinned".into()),
+        };
+        let expected_refusal = refusal.clone();
+        let connect: ConnectFn = Arc::new(move |_, _, _, _| {
+            let attempt = dial_count.fetch_add(1, Ordering::SeqCst) + 1;
+            let refusal = refusal.clone();
+            Box::pin(async move {
+                if attempt == 1 {
+                    // A legacy session whose far end is already gone: the
+                    // transport fails and the session reconnects.
+                    let (framed, far) = legacy_test_framed().await;
+                    drop(far);
+                    ConnectionOutcome::RealSessionLegacy {
+                        identity: LegacyIdentity::Confirmed,
+                        connection_result: Box::new(
+                            crate::rdp::baseline::synthetic_connection_result(64, 64),
+                        ),
+                        framed,
+                        network_counters: Arc::default(),
+                        codec_policy: Arc::new(CodecErrorPolicy::new()),
+                        share: Vec::new(),
+                    }
+                } else {
+                    ConnectionOutcome::IdentityRefused(refusal)
+                }
+            })
+        });
+        let id = manager
+            .create_session_with_transport(
+                test_config("legacy-changed-key"),
+                None,
+                scripted_frame_channel(&manager, FrameScript::Ok, frames),
+                SessionEventSink::recorded(events.clone()),
+                true,
+                None,
+                connect,
+            )
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        for delay in [2, 4, 8, 16, 30] {
+            tokio::time::advance(std::time::Duration::from_secs(delay)).await;
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        }
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            2,
+            "a changed legacy key is terminal: no third attempt"
+        );
+        let connected_event = info_events(&id, &events)
+            .into_iter()
+            .find(|(_, v)| status_string(v) == "connected")
+            .expect("the first connection reported its legacy security");
+        assert_eq!(
+            connected_event.1["security"],
+            serde_json::json!({ "mode": "legacy", "identity": "confirmed" })
         );
         let info = manager.get_session_info(&id).await.unwrap();
         assert_eq!(

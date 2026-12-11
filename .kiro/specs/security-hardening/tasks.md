@@ -77,7 +77,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Boundary: Client connect path_
   - _Depends: 1.1, 2.2_
   - _Requirements: 2.1, 2.6, 2.7, 2.8, 2.9, 2.12_
-- [ ] 3.4 Carry the legacy state through the session
+- [x] 3.4 Carry the legacy state through the session
   - A connected legacy session reports its security as Legacy with the identity confirmed or not; a refused legacy identity is terminal like a TLS one, at connect and in the reconnect loop
   - Done when the session tests show the legacy security state in the details for both cases and no further attempt after a changed legacy key
   - _Boundary: Session actor additions_

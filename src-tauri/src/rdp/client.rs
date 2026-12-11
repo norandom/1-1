@@ -127,10 +127,6 @@ pub enum ConnectionOutcome {
     /// was confirmed for this connection; no folder is shared over it,
     /// whatever the identity.
     RealSessionLegacy {
-        #[allow(
-            dead_code,
-            reason = "reported by task 3.4 as the session's security state"
-        )]
         identity: LegacyIdentity,
         connection_result: Box<ConnectionResult>,
         framed: Box<LegacyFramed>,
