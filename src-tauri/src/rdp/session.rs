@@ -1019,6 +1019,18 @@ impl SessionActor {
         self.publish_info();
     }
 
+    /// The server announced a desktop outside the bound (task 4.1, Req 5.1):
+    /// the session ends for good, with the size in the error, and nothing is
+    /// reserved for the picture.
+    fn record_desktop_refusal(&mut self, refused: &crate::rdp::display::OversizedDesktop) {
+        let text = refused.to_string();
+        log::warn!("Session {}: {}", self.id, text);
+        self.security = None;
+        self.state = SessionState::Error(text.clone());
+        self.last_error = Some(text);
+        self.publish_info();
+    }
+
     /// The hardware H.264 decoder of this connection failed (`failed`, spec
     /// rdp-h264-zero-copy, task 7.3): the stream cannot go on with another
     /// decoder, since that lacks the pictures the stream refers to. The host
@@ -1730,20 +1742,30 @@ impl SessionActor {
 
         match real_session {
             Some((connection_result, transport, codec_policy)) => {
+                let desktop_size = match DesktopSize::announced(
+                    connection_result.desktop_size.width,
+                    connection_result.desktop_size.height,
+                ) {
+                    Ok(size) => size,
+                    Err(refused) => {
+                        self.record_desktop_refusal(&refused);
+                        return;
+                    }
+                };
                 log::info!("Session {} entered real RDP session", self.id);
                 self.state = SessionState::Connected;
                 self.connected_at = Some(Utc::now());
 
                 // Update dimensions from the server's negotiated desktop size
-                self.width = connection_result.desktop_size.width as u32;
-                self.height = connection_result.desktop_size.height as u32;
+                self.width = u32::from(desktop_size.width());
+                self.height = u32::from(desktop_size.height());
                 self.reset_idle_preview(connection_result.suppress_output_support);
                 self.note_input_support(connection_result.input_flags);
                 self.publish_info();
 
                 // Run the real RDP session loop
                 let disconnect_reason = self
-                    .run_real_session_loop(connection_result, transport, codec_policy)
+                    .run_real_session_loop(connection_result, desktop_size, transport, codec_policy)
                     .await;
 
                 if self.reconnects_after(&disconnect_reason) {
@@ -1779,6 +1801,7 @@ impl SessionActor {
     async fn run_real_session_loop(
         &mut self,
         connection_result: ironrdp_connector::ConnectionResult,
+        desktop_size: DesktopSize,
         transport: SessionTransport,
         codec_policy: Arc<CodecErrorPolicy>,
     ) -> DisconnectReason {
@@ -1804,6 +1827,7 @@ impl SessionActor {
                 self.run_framed_session_loop(
                     activation_factory,
                     active_stage,
+                    desktop_size,
                     reader,
                     writer,
                     codec_policy,
@@ -1815,6 +1839,7 @@ impl SessionActor {
                 self.run_framed_session_loop(
                     activation_factory,
                     active_stage,
+                    desktop_size,
                     reader,
                     writer,
                     codec_policy,
@@ -1826,6 +1851,7 @@ impl SessionActor {
                 self.run_framed_session_loop(
                     activation_factory,
                     active_stage,
+                    desktop_size,
                     reader,
                     writer,
                     codec_policy,
@@ -2114,6 +2140,7 @@ impl SessionActor {
         &mut self,
         activation_factory: ironrdp_connector::connection_activation::ConnectionActivationFactory,
         mut active_stage: ironrdp_session::ActiveStage,
+        desktop_size: DesktopSize,
         mut reader: ironrdp_tokio::Framed<SR>,
         mut writer: ironrdp_tokio::Framed<SW>,
         codec_policy: Arc<CodecErrorPolicy>,
@@ -2126,8 +2153,11 @@ impl SessionActor {
         use ironrdp_session::ActiveStageOutput;
         use ironrdp_session::image::DecodedImage;
         use ironrdp_tokio::FramedWrite;
-        let mut image =
-            DecodedImage::new(PixelFormat::RgbA32, self.width as u16, self.height as u16);
+        let mut image = DecodedImage::new(
+            PixelFormat::RgbA32,
+            desktop_size.width(),
+            desktop_size.height(),
+        );
         // Drains the graphics pipeline into `image` when the tap serves the
         // graphics channel (spec rdp-h264-zero-copy, task 2.3); lives as
         // long as `active_stage`.
@@ -2418,7 +2448,9 @@ impl SessionActor {
                                 continue 'session;
                             }
                             ReactivationOutcome::Stop(reason) => {
-                                self.redial_with_requested_size();
+                                if reason == DisconnectReason::ConnectionLost {
+                                    self.redial_with_requested_size();
+                                }
                                 return reason;
                             }
                         }
@@ -2963,7 +2995,15 @@ impl SessionActor {
                     pointer_software_rendering,
                     ..
                 } => {
-                    let size = (desktop_size.width, desktop_size.height);
+                    let announced =
+                        match DesktopSize::announced(desktop_size.width, desktop_size.height) {
+                            Ok(size) => size,
+                            Err(refused) => {
+                                self.record_desktop_refusal(&refused);
+                                return ReactivationOutcome::Stop(DisconnectReason::DesktopRefused);
+                            }
+                        };
+                    let size = (announced.width(), announced.height());
                     let rearmed = active_stage.reactivate(
                         factory.io_channel_id(),
                         factory.user_channel_id(),
@@ -2981,13 +3021,13 @@ impl SessionActor {
                         return ReactivationOutcome::Stop(DisconnectReason::ConnectionLost);
                     }
 
-                    let new_width = u32::from(desktop_size.width);
-                    let new_height = u32::from(desktop_size.height);
+                    let new_width = u32::from(announced.width());
+                    let new_height = u32::from(announced.height());
                     if (image.width(), image.height()) != size {
                         *image = DecodedImage::new(
                             PixelFormat::RgbA32,
-                            desktop_size.width,
-                            desktop_size.height,
+                            announced.width(),
+                            announced.height(),
                         );
                     }
                     self.pointer = Default::default();
@@ -3023,7 +3063,9 @@ impl SessionActor {
         match reason {
             DisconnectReason::ConnectionLost => self.auto_reconnect,
             DisconnectReason::HardwareDecoderFailed => true,
-            DisconnectReason::UserDisconnect | DisconnectReason::CodecTerminal => false,
+            DisconnectReason::UserDisconnect
+            | DisconnectReason::CodecTerminal
+            | DisconnectReason::DesktopRefused => false,
         }
     }
 
@@ -3134,11 +3176,21 @@ impl SessionActor {
 
             match real_session {
                 Some((connection_result, transport, codec_policy)) => {
+                    let desktop_size = match DesktopSize::announced(
+                        connection_result.desktop_size.width,
+                        connection_result.desktop_size.height,
+                    ) {
+                        Ok(size) => size,
+                        Err(refused) => {
+                            self.record_desktop_refusal(&refused);
+                            return;
+                        }
+                    };
                     self.state = SessionState::Connected;
                     self.reconnect_attempts = 0;
                     self.last_error = None;
-                    self.width = connection_result.desktop_size.width as u32;
-                    self.height = connection_result.desktop_size.height as u32;
+                    self.width = u32::from(desktop_size.width());
+                    self.height = u32::from(desktop_size.height());
                     self.reset_idle_preview(connection_result.suppress_output_support);
                     self.note_input_support(connection_result.input_flags);
                     self.publish_info();
@@ -3150,7 +3202,12 @@ impl SessionActor {
 
                     let connected_at = tokio::time::Instant::now();
                     let reason = self
-                        .run_real_session_loop(connection_result, transport, codec_policy)
+                        .run_real_session_loop(
+                            connection_result,
+                            desktop_size,
+                            transport,
+                            codec_policy,
+                        )
                         .await;
                     match reason {
                         DisconnectReason::UserDisconnect => return,
@@ -3180,7 +3237,11 @@ impl SessionActor {
                         // reconnected session is still terminal — the
                         // incompatible-configuration rule (Req 9.6) applies
                         // per connection, not per attempt.
-                        DisconnectReason::CodecTerminal => return,
+                        // Spec security-hardening 4.1 (Req 5.1/5.3): an
+                        // oversized reactivated desktop is also terminal.
+                        DisconnectReason::CodecTerminal | DisconnectReason::DesktopRefused => {
+                            return;
+                        }
                     }
                 }
                 None => {
@@ -3204,7 +3265,9 @@ impl SessionActor {
                         | DisconnectReason::HardwareDecoderFailed => continue,
                         // Unreachable from the mock loop (no EGFX traffic),
                         // but a terminal stays terminal by construction.
-                        DisconnectReason::CodecTerminal => return,
+                        DisconnectReason::CodecTerminal | DisconnectReason::DesktopRefused => {
+                            return;
+                        }
                     }
                 }
             }
@@ -3402,6 +3465,10 @@ enum DisconnectReason {
     /// the actor ends and only a NEW Connect gesture restarts (task 7.1
     /// admission).
     CodecTerminal,
+    /// Spec security-hardening 4.1 (Req 5.1/5.3): the server announced a
+    /// desktop outside `1..=MAX_DESKTOP_AXIS` during reactivation. Terminal:
+    /// no picture is reserved and no automatic reconnect follows.
+    DesktopRefused,
 }
 
 /// The framed transport a real session runs over.
@@ -4572,6 +4639,7 @@ mod tests {
                 .run_framed_session_loop(
                     activation,
                     stage,
+                    DesktopSize::announced(64, 64).unwrap(),
                     reader,
                     writer,
                     Arc::new(CodecErrorPolicy::new()),
@@ -5830,6 +5898,153 @@ mod tests {
         let cleared = serde_json::to_value(&info).unwrap();
         assert!(cleared["security"].is_null());
         assert!(cleared["identityRefusal"].is_null());
+    }
+
+    // ============ Task 4.1: oversized desktop bounds ============
+
+    async fn assert_connect_desktop_refused(width: u16, height: u16) {
+        use crate::rdp::display::OversizedDesktop;
+
+        let manager = SessionManager::new();
+        let (events, _) = RecordedEvents::new();
+        let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dials = Arc::new(AtomicUsize::new(0));
+        let dial_count = Arc::clone(&dials);
+        let connect: ConnectFn = Arc::new(move |_, _, _, _| {
+            dial_count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let (client, _server) = tokio::io::duplex(1024);
+                ConnectionOutcome::RealSessionLocal {
+                    connection_result: Box::new(crate::rdp::baseline::synthetic_connection_result(
+                        width, height,
+                    )),
+                    framed: Box::new(ironrdp_tokio::TokioFramed::new(client)),
+                    codec_policy: Arc::new(CodecErrorPolicy::new()),
+                }
+            })
+        });
+        let id = manager
+            .create_session_with_transport(
+                test_config("oversized-connect"),
+                None,
+                scripted_frame_channel(&manager, FrameScript::Ok, frames),
+                SessionEventSink::recorded(events.clone()),
+                true,
+                None,
+                connect,
+            )
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        for delay in [2, 4, 8, 16, 30] {
+            tokio::time::advance(std::time::Duration::from_secs(delay)).await;
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let expected = OversizedDesktop {
+            width: u32::from(width),
+            height: u32::from(height),
+        }
+        .to_string();
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+        let statuses = statuses_of(&info_events(&id, &events));
+        assert!(
+            !statuses.iter().any(|s| s == "connected"),
+            "refused connect desktop must not enter connected (got {statuses:?})"
+        );
+        assert!(
+            !statuses.iter().any(|s| s == "reconnecting"),
+            "refused connect desktop must not reconnect (got {statuses:?})"
+        );
+        let info = manager.get_session_info(&id).await.unwrap();
+        assert_eq!(info.status, SessionState::Error(expected.clone()));
+        assert_eq!(info.last_error, Some(expected));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oversized_desktop_at_connect_ends_session_without_reconnect() {
+        assert_connect_desktop_refused(65535, 65535).await;
+        assert_connect_desktop_refused(0, 100).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oversized_desktop_at_reconnect_ends_session_without_further_attempts() {
+        use crate::rdp::display::OversizedDesktop;
+
+        for (width, height) in [(9000u16, 100u16), (65535, 65535), (100, 0)] {
+            let manager = SessionManager::new();
+            let (events, _) = RecordedEvents::new();
+            let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let dials = Arc::new(AtomicUsize::new(0));
+            let dial_count = Arc::clone(&dials);
+            let connect: ConnectFn = Arc::new(move |_, _, _, _| {
+                let attempt = dial_count.fetch_add(1, Ordering::SeqCst) + 1;
+                Box::pin(async move {
+                    let (client, server) = tokio::io::duplex(1024);
+                    if attempt == 1 {
+                        drop(server);
+                        ConnectionOutcome::RealSessionLocal {
+                            connection_result: Box::new(
+                                crate::rdp::baseline::synthetic_connection_result(64, 64),
+                            ),
+                            framed: Box::new(ironrdp_tokio::TokioFramed::new(client)),
+                            codec_policy: Arc::new(CodecErrorPolicy::new()),
+                        }
+                    } else {
+                        let _keep = server;
+                        ConnectionOutcome::RealSessionLocal {
+                            connection_result: Box::new(
+                                crate::rdp::baseline::synthetic_connection_result(width, height),
+                            ),
+                            framed: Box::new(ironrdp_tokio::TokioFramed::new(client)),
+                            codec_policy: Arc::new(CodecErrorPolicy::new()),
+                        }
+                    }
+                })
+            });
+            let id = manager
+                .create_session_with_transport(
+                    test_config("oversized-reconnect"),
+                    None,
+                    scripted_frame_channel(&manager, FrameScript::Ok, frames),
+                    SessionEventSink::recorded(events.clone()),
+                    true,
+                    None,
+                    connect,
+                )
+                .await
+                .unwrap();
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            for delay in [2, 4, 8, 16, 30] {
+                tokio::time::advance(std::time::Duration::from_secs(delay)).await;
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            let expected = OversizedDesktop {
+                width: u32::from(width),
+                height: u32::from(height),
+            }
+            .to_string();
+            assert_eq!(dials.load(Ordering::SeqCst), 2);
+            let statuses = statuses_of(&info_events(&id, &events));
+            assert!(
+                !statuses
+                    .iter()
+                    .skip_while(|s| *s != "reconnecting")
+                    .any(|s| s == "connected"),
+                "refused reconnect desktop must not enter connected (got {statuses:?})"
+            );
+            let info = manager.get_session_info(&id).await.unwrap();
+            assert_eq!(info.status, SessionState::Error(expected.clone()));
+            assert_eq!(info.last_error, Some(expected));
+            assert_eq!(info.security, None);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -7484,6 +7699,10 @@ mod tests {
 
         /// All server frames of a complete Deactivation-Reactivation Sequence.
         pub(super) fn reactivation_script_frames() -> Vec<Vec<u8>> {
+            reactivation_script_frames_for(REACTIVATION_WIDTH, REACTIVATION_HEIGHT)
+        }
+
+        fn reactivation_script_frames_for(width: u16, height: u16) -> Vec<Vec<u8>> {
             use ironrdp_pdu::rdp::capability_sets::SERVER_CHANNEL_ID;
             use ironrdp_pdu::rdp::finalization_messages::{
                 ControlAction, ControlPdu, FontPdu, SynchronizePdu,
@@ -7507,7 +7726,10 @@ mod tests {
                 ShareDataPdu::FontMap(FontPdu::default()),
             ];
 
-            let mut frames = vec![deactivate_all_frame(), demand_active_frame()];
+            let mut frames = vec![
+                deactivate_all_frame(),
+                demand_active_frame_for(width, height),
+            ];
             frames.extend(server_finalization.into_iter().map(finalization_frame));
             frames
         }
@@ -8768,6 +8990,65 @@ mod tests {
                 "cancel during reactivation must not error (got {statuses:?})"
             );
             assert_eq!(session.connect_calls.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn oversized_desktop_at_reactivation_ends_session_without_reconnect() {
+            use crate::rdp::display::OversizedDesktop;
+
+            for (width, height) in [(9000u16, 100u16), (0, 100)] {
+                let manager = SessionManager::new();
+                let session = create_scripted_real_session(
+                    &manager,
+                    "react-oversized",
+                    true,
+                    reactivation_script_frames_for(width, height),
+                    true,
+                )
+                .await;
+                let mut rx = session.events_rx.clone();
+
+                let expected = OversizedDesktop {
+                    width: u32::from(width),
+                    height: u32::from(height),
+                }
+                .to_string();
+                let expected_status = format!("error:{expected}");
+
+                let errored = tokio::time::timeout(
+                    std::time::Duration::from_secs(600),
+                    wait_for(&session.id, &session.events, &mut rx, |events| {
+                        events
+                            .last()
+                            .map(|(_, v)| status_string(v) == expected_status)
+                            .unwrap_or(false)
+                    }),
+                )
+                .await;
+                assert!(
+                    errored.is_ok(),
+                    "oversized reactivation ({width}x{height}) must end in error; recorded statuses: {:?}",
+                    statuses_of(&info_events(&session.id, &session.events))
+                );
+
+                for delay in [2, 4, 8, 16, 30] {
+                    tokio::time::advance(std::time::Duration::from_secs(delay)).await;
+                    for _ in 0..20 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+
+                let statuses = statuses_of(&info_events(&session.id, &session.events));
+                assert!(
+                    !statuses.iter().any(|s| s == "reconnecting"),
+                    "oversized reactivation must not reconnect (got {statuses:?})"
+                );
+                assert_eq!(session.connect_calls.load(Ordering::SeqCst), 1);
+                let info = manager.get_session_info(&session.id).await.unwrap();
+                assert_eq!(info.status, SessionState::Error(expected.clone()));
+                assert_eq!(info.last_error, Some(expected));
+                assert_eq!(info.security, None);
+            }
         }
     }
 

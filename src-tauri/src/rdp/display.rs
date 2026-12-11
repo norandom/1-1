@@ -16,7 +16,6 @@ pub(crate) struct DesktopSize {
 
 /// Error returned when a server-announced desktop size is outside `1..=MAX_DESKTOP_AXIS`.
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "consumed by task 4.1"))]
 pub(crate) struct OversizedDesktop {
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -36,7 +35,6 @@ impl std::error::Error for OversizedDesktop {}
 
 impl DesktopSize {
     /// A size the server announced. Refused outside the bound.
-    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by task 4.1"))]
     pub(crate) fn announced(width: u16, height: u16) -> Result<Self, OversizedDesktop> {
         let (Some(w), Some(h)) = (NonZeroU16::new(width), NonZeroU16::new(height)) else {
             return Err(OversizedDesktop {

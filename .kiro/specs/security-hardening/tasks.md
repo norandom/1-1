@@ -92,7 +92,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Requirements: 2.4, 2.5_
 
 - [ ] 4. Bound what a server can ask for
-- [ ] 4.1 Refuse an oversized desktop at connect, reconnect and reactivation
+- [x] 4.1 Refuse an oversized desktop at connect, reconnect and reactivation
   - The announced size is checked before the session reserves a picture for it, at all three places
   - A refusal ends the session with the size in the error and without a reconnect
   - Done when a scripted reactivation to 9000 x 100 and a connection result of 65535 x 65535 each end the session with that error and no further attempt, and sizes within the bound behave as before
