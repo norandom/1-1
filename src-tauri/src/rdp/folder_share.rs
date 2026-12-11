@@ -199,6 +199,87 @@ mod policy {
         }
     }
 
+    /// Whether a server path stays inside a shared folder as written: no `.` or
+    /// `..` part, not rooted beyond one leading separator, no drive or device prefix.
+    ///
+    /// Expects `/` already normalized to `\`, and also treats `/` as a separator
+    /// if called directly.
+    pub(super) fn lexically_inside(remote_path: &str) -> bool {
+        if remote_path.contains('\0') {
+            return false;
+        }
+        // At most one leading separator is the RDPDR share-root prefix.
+        let rest = remote_path.strip_prefix(['\\', '/']).unwrap_or(remote_path);
+        if rest.starts_with(['\\', '/']) {
+            return false;
+        }
+        if rest.is_empty() {
+            return true;
+        }
+        let mut parts = rest.split(['\\', '/']).peekable();
+        let mut index = 0usize;
+        while let Some(part) = parts.next() {
+            let is_last = parts.peek().is_none();
+            // Reject empty components (`a\\b`, trailing separator), `.`, `..`,
+            // and dot/space-only forms that Win32 strips down to `.` or `..`.
+            if part.trim_end_matches(['.', ' ']).is_empty() {
+                return false;
+            }
+            if index == 0 && has_drive_prefix(part) {
+                return false;
+            }
+            // NT object-manager prefix (`\??\...`, `??\...`) when followed by more path;
+            // a lone final `??` remains a valid two-character directory query pattern.
+            if index == 0 && !is_last && part == "??" {
+                return false;
+            }
+            // NTFS stream names (`file:stream`) are only valid on the final component,
+            // and their base name must itself be non-empty and not a dot component.
+            if let Some((base, _stream)) = part.split_once(':')
+                && (!is_last || base.trim_end_matches(['.', ' ']).is_empty())
+            {
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
+
+    fn has_drive_prefix(part: &str) -> bool {
+        let bytes = part.as_bytes();
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    }
+
+    fn request_path(req: &ServerDriveIoRequest) -> Option<&str> {
+        match req {
+            ServerDriveIoRequest::ServerCreateDriveRequest(create) => Some(&create.path),
+            ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(query) => Some(&query.path),
+            ServerDriveIoRequest::ServerDriveSetInformationRequest(set) => {
+                if let FileInformationClass::Rename(rename) = &set.set_buffer {
+                    Some(&rename.file_name)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Refuse paths that leave the shared folder from text alone, before any
+    /// link-count lookup or drive backend call (Req 4.2, 4.4, 4.5).
+    fn path_refusal(req: &ServerDriveIoRequest) -> PduResult<Option<SvcMessage>> {
+        let Some(path) = request_path(req) else {
+            return Ok(None);
+        };
+        if lexically_inside(path) {
+            return Ok(None);
+        }
+        Ok(Some(super::worker::error_reply(
+            req,
+            NtStatus::ACCESS_DENIED,
+        )?))
+    }
+
     /// A change is safe only for a new entry or one with a single name.
     fn may_change(root: &ShareRoot, remote_path: &str) -> bool {
         matches!(link_count(root, remote_path), Ok(None | Some(0 | 1)))
@@ -432,6 +513,9 @@ mod policy {
             mut req: ServerDriveIoRequest,
         ) -> PduResult<Vec<SvcMessage>> {
             normalize_separators(&mut req);
+            if let Some(refusal) = path_refusal(&req)? {
+                return Ok(vec![refusal]);
+            }
             if let Some(refusal) = privilege_refusal(&req)? {
                 return Ok(vec![refusal]);
             }
@@ -496,6 +580,434 @@ mod policy {
         fn reject_printer_write(&mut self, req: DeviceIoRequest) -> PduResult<Vec<SvcMessage>> {
             self.inner.reject_printer_write(req)
         }
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+mod path_gate_tests {
+    use super::policy::{ShareBackend, ShareRoot, lexically_inside};
+    use super::worker::error_reply;
+    use ironrdp_pdu::PduResult;
+    use ironrdp_rdpdr::backend::RdpdrBackend;
+    use ironrdp_rdpdr::pdu::efs::{
+        Boolean, CreateDisposition, CreateOptions, DesiredAccess, DeviceControlRequest,
+        DeviceCreateRequest, DeviceIoRequest, FileAttributes, FileInformationClass,
+        FileInformationClassLevel, FileRenameInformation, MajorFunction, MinorFunction, NtStatus,
+        ServerDeviceAnnounceResponse, ServerDriveIoRequest, ServerDriveQueryDirectoryRequest,
+        ServerDriveSetInformationRequest, SharedAccess,
+    };
+    use ironrdp_rdpdr::pdu::esc::{ScardCall, ScardIoCtlCode};
+    use ironrdp_svc::SvcMessage;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const ACCESS_DENIED: u32 = 0xC000_0022;
+
+    #[derive(Debug, Default)]
+    struct Recording {
+        calls: Arc<AtomicUsize>,
+        paths: Arc<Mutex<Vec<String>>>,
+    }
+    ironrdp_core::impl_as_any!(Recording);
+
+    impl RdpdrBackend for Recording {
+        fn handle_server_device_announce_response(
+            &mut self,
+            _pdu: ServerDeviceAnnounceResponse,
+        ) -> PduResult<()> {
+            Ok(())
+        }
+
+        fn handle_scard_call(
+            &mut self,
+            _req: DeviceControlRequest<ScardIoCtlCode>,
+            _call: ScardCall,
+        ) -> PduResult<Vec<SvcMessage>> {
+            unreachable!("no smart cards on a drive")
+        }
+
+        fn handle_drive_io_request(
+            &mut self,
+            req: ServerDriveIoRequest,
+        ) -> PduResult<Vec<SvcMessage>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let path = match &req {
+                ServerDriveIoRequest::ServerCreateDriveRequest(c) => Some(c.path.clone()),
+                ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(q) => Some(q.path.clone()),
+                ServerDriveIoRequest::ServerDriveSetInformationRequest(s) => {
+                    if let FileInformationClass::Rename(r) = &s.set_buffer {
+                        Some(r.file_name.clone())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(p) = path {
+                self.paths.lock().unwrap().push(p);
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    #[cfg(windows)]
+    fn test_root(path: &Path) -> ShareRoot {
+        path.to_path_buf()
+    }
+
+    #[cfg(not(windows))]
+    fn test_root(path: &Path) -> ShareRoot {
+        let real = fs::canonicalize(path).expect("canonicalize temp share root");
+        Arc::new(super::unix::open_folder(&real).expect("open temp share root"))
+    }
+
+    fn encode_reply(message: &SvcMessage) -> (u32, u32, Vec<u8>) {
+        let bytes = message.encode_unframed_pdu().expect("encode reply");
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        (word(8), word(12), bytes)
+    }
+
+    fn create_req(
+        path: &str,
+        completion_id: u32,
+        access: DesiredAccess,
+        disposition: CreateDisposition,
+    ) -> ServerDriveIoRequest {
+        ServerDriveIoRequest::ServerCreateDriveRequest(DeviceCreateRequest {
+            device_io_request: DeviceIoRequest {
+                device_id: 1,
+                file_id: 0,
+                completion_id,
+                major_function: MajorFunction::Create,
+                minor_function: MinorFunction::from(0),
+            },
+            desired_access: access,
+            allocation_size: 0,
+            file_attributes: FileAttributes::empty(),
+            shared_access: SharedAccess::empty(),
+            create_disposition: disposition,
+            create_options: CreateOptions::empty(),
+            path: path.into(),
+        })
+    }
+
+    fn query_dir_req(path: &str, completion_id: u32) -> ServerDriveIoRequest {
+        ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(ServerDriveQueryDirectoryRequest {
+            device_io_request: DeviceIoRequest {
+                device_id: 1,
+                file_id: 2,
+                completion_id,
+                major_function: MajorFunction::DirectoryControl,
+                minor_function: MinorFunction::IRP_MN_QUERY_DIRECTORY,
+            },
+            file_info_class_lvl: FileInformationClassLevel::FILE_DIRECTORY_INFORMATION,
+            initial_query: 1,
+            path: path.into(),
+        })
+    }
+
+    fn rename_req(path: &str, completion_id: u32, replace: bool) -> ServerDriveIoRequest {
+        ServerDriveIoRequest::ServerDriveSetInformationRequest(ServerDriveSetInformationRequest {
+            device_io_request: DeviceIoRequest {
+                device_id: 1,
+                file_id: 3,
+                completion_id,
+                major_function: MajorFunction::SetInformation,
+                minor_function: MinorFunction::from(0),
+            },
+            set_buffer: FileInformationClass::Rename(FileRenameInformation {
+                replace_if_exists: if replace {
+                    Boolean::True
+                } else {
+                    Boolean::False
+                },
+                file_name: path.into(),
+            }),
+        })
+    }
+
+    #[test]
+    fn lexically_inside_refuses_escape_rooted_and_device_spellings() {
+        // Single leading `/` is xrdp's share-root prefix (normalized to `\`,
+        // e.g. `/docs/report.pdf` -> `\docs\report.pdf`); rooted forms beyond
+        // one leading separator (`\/etc/passwd`, `//etc/passwd`, `\\server\share\x`),
+        // dot/dot-dot components, drive prefixes, and NT device prefixes are refused.
+        let refused = [
+            r"..",
+            r"\..",
+            "/..",
+            r"..\x",
+            "../x",
+            r"\..\x",
+            "/../x",
+            r"a\..\..\x",
+            "a/../../x",
+            r".\x",
+            "./x",
+            r"\.\x",
+            "/./x",
+            ".",
+            r"\.",
+            "/.",
+            r"a\.\b",
+            "a/./b",
+            r"\.. \x",
+            r"\..:stream",
+            r"\.:stream",
+            r"\:stream",
+            r"\\server\share\x",
+            "//server/share/x",
+            r"\\?\C:\x",
+            "//?/C:/x",
+            r"\\.\C:\x",
+            "//./C:/x",
+            r"\\.\NUL",
+            "//./NUL",
+            r"\/etc/passwd",
+            "//etc/passwd",
+            r"\\etc\passwd",
+            r"/\etc\passwd",
+            r"\\",
+            "//",
+            r"C:\x",
+            "C:/x",
+            r"\C:\x",
+            "/C:/x",
+            r"c:\x",
+            "C:x",
+            r"\C:x",
+            r"\??\C:\x",
+            "/??/C:/x",
+            r"??\etc\passwd",
+            "??/etc/passwd",
+            r"\a\\b",
+            r"\a\",
+            "\\a\0b",
+        ];
+        for path in refused {
+            assert!(!lexically_inside(path), "expected refusal for {path:?}");
+        }
+
+        let allowed = [
+            "",
+            r"\",
+            "/",
+            r"\file.txt",
+            "/data.bin",
+            "/docs/report.pdf",
+            r"Documents\report.txt",
+            r"\.hidden",
+            r"\..hidden",
+            r"\%2e%2e\x",
+            r"%2e%2e\x",
+            "/%2e%2e/x",
+            r"\*",
+            "*",
+            r"\sub\*.txt",
+            r"\??",
+            r"\linked.txt:notes",
+            r"\linked.txt::$DATA",
+            r"\sub\a:notes",
+            r"\bad<name>.txt",
+            r"\CON",
+        ];
+        for path in allowed {
+            assert!(lexically_inside(path), "expected acceptance for {path:?}");
+        }
+    }
+
+    #[test]
+    fn share_backend_refuses_escape_paths_for_open_create_query_and_rename_without_calling_inner() {
+        let base = tempfile::tempdir().unwrap();
+        let share_dir = base.path().join("share");
+        fs::create_dir(&share_dir).unwrap();
+        // Outside file with two hard links: must not leak existence or link count (Req 4.4).
+        let outside_existing = base.path().join("secret.txt");
+        fs::write(&outside_existing, b"secret").unwrap();
+        fs::hard_link(&outside_existing, base.path().join("secret-alias.txt")).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let mut backend = ShareBackend::with_roots(
+            Box::new(Recording {
+                calls: Arc::clone(&calls),
+                paths: Arc::clone(&paths),
+            }),
+            HashMap::from([(1, test_root(&share_dir))]),
+        );
+
+        let refused = [
+            r"..\secret.txt",
+            "../secret.txt",
+            r"\..\secret.txt",
+            "/../secret.txt",
+            r"..\missing.txt",
+            "../missing.txt",
+            r"a\..\..\x",
+            "a/../../x",
+            r".\x",
+            "./x",
+            r"\.\x",
+            "/./x",
+            r"\\server\share\x",
+            "//server/share/x",
+            r"\\?\C:\x",
+            "//?/C:/x",
+            r"\\.\NUL",
+            "//./NUL",
+            r"\/etc/passwd",
+            "//etc/passwd",
+            r"C:\x",
+            "C:/x",
+            r"\C:\x",
+            "/C:/x",
+            "C:x",
+            r"\??\C:\x",
+            "/??/C:/x",
+        ];
+
+        for (i, path) in refused.iter().enumerate() {
+            let cid = (i as u32 + 1) * 10;
+            let requests = [
+                create_req(
+                    path,
+                    cid,
+                    DesiredAccess::GENERIC_READ,
+                    CreateDisposition::FILE_OPEN,
+                ),
+                create_req(
+                    path,
+                    cid + 1,
+                    DesiredAccess::GENERIC_WRITE,
+                    CreateDisposition::FILE_CREATE,
+                ),
+                query_dir_req(path, cid + 2),
+                rename_req(path, cid + 3, false),
+                rename_req(path, cid + 4, true),
+            ];
+            for req in requests {
+                let expected = encode_reply(&error_reply(&req, NtStatus::ACCESS_DENIED).unwrap());
+                let replies = backend.handle_drive_io_request(req).unwrap();
+                assert_eq!(replies.len(), 1, "one refusal reply for {path:?}");
+                let actual = encode_reply(&replies[0]);
+                assert_eq!(actual.1, ACCESS_DENIED, "ACCESS_DENIED for {path:?}");
+                assert_eq!(
+                    actual, expected,
+                    "reply must match request shape for {path:?}"
+                );
+            }
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "inner backend must see nothing for refused paths"
+        );
+
+        // Req 4.4: identical reply bytes for the same refused path whether nothing,
+        // a single file, or a multiply-linked file exists at that outside target.
+        let outside_probe = base.path().join("probe.txt");
+        let probe_replies = |backend: &mut ShareBackend| {
+            [
+                encode_reply(
+                    &backend
+                        .handle_drive_io_request(create_req(
+                            r"..\probe.txt",
+                            901,
+                            DesiredAccess::GENERIC_WRITE,
+                            CreateDisposition::FILE_OPEN,
+                        ))
+                        .unwrap()[0],
+                ),
+                encode_reply(
+                    &backend
+                        .handle_drive_io_request(query_dir_req(r"..\probe.txt", 902))
+                        .unwrap()[0],
+                ),
+                encode_reply(
+                    &backend
+                        .handle_drive_io_request(rename_req(r"..\probe.txt", 903, true))
+                        .unwrap()[0],
+                ),
+            ]
+        };
+        let when_missing = probe_replies(&mut backend);
+        fs::write(&outside_probe, b"outside").unwrap();
+        let when_single = probe_replies(&mut backend);
+        fs::hard_link(&outside_probe, base.path().join("probe-alias.txt")).unwrap();
+        let when_linked = probe_replies(&mut backend);
+        assert_eq!(when_missing, when_single);
+        assert_eq!(when_missing, when_linked);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn share_backend_forwards_percent_encoded_dotdot_and_valid_paths() {
+        let base = tempfile::tempdir().unwrap();
+        let share_dir = base.path().join("share");
+        fs::create_dir(&share_dir).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let mut backend = ShareBackend::with_roots(
+            Box::new(Recording {
+                calls: Arc::clone(&calls),
+                paths: Arc::clone(&paths),
+            }),
+            HashMap::from([(1, test_root(&share_dir))]),
+        );
+
+        let valid = [
+            (r"\%2e%2e\x", r"\%2e%2e\x"),
+            (r"%2e%2e\x", r"%2e%2e\x"),
+            ("/%2e%2e/x", r"\%2e%2e\x"),
+            ("/docs/report.pdf", r"\docs\report.pdf"),
+            (r"\sub\*", r"\sub\*"),
+        ];
+        for (i, (input, expected_normalized)) in valid.iter().enumerate() {
+            let cid = (i as u32 + 1) * 10;
+            assert!(
+                backend
+                    .handle_drive_io_request(create_req(
+                        input,
+                        cid,
+                        DesiredAccess::GENERIC_READ,
+                        CreateDisposition::FILE_OPEN,
+                    ))
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                backend
+                    .handle_drive_io_request(create_req(
+                        input,
+                        cid + 1,
+                        DesiredAccess::GENERIC_WRITE,
+                        CreateDisposition::FILE_CREATE,
+                    ))
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                backend
+                    .handle_drive_io_request(query_dir_req(input, cid + 2))
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                backend
+                    .handle_drive_io_request(rename_req(input, cid + 3, true))
+                    .unwrap()
+                    .is_empty()
+            );
+            let seen = paths.lock().unwrap();
+            assert!(seen.iter().rev().take(4).all(|p| p == expected_normalized));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), valid.len() * 4);
     }
 }
 

@@ -99,7 +99,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Boundary: Session actor additions_
   - _Depends: 1.2, 2.3_
   - _Requirements: 5.1, 5.3_
-- [ ] 4.2 (P) Refuse share paths that leave the folder before any file call
+- [x] 4.2 (P) Refuse share paths that leave the folder before any file call
   - Paths for open, create, directory listing and rename target are checked as text after separators are normalised: a dot or dot-dot part, a rooted form or a drive or device prefix gets the access-denied reply of the request's shape and reaches neither the link count nor the drive backend
   - Done when each refused spelling, with back and forward slashes, gets access denied while a recording backend saw nothing, and `%2e%2e` stays an ordinary name inside the folder
   - _Boundary: Share path gate_
