@@ -118,13 +118,13 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Boundary: Share worker admission_
   - _Requirements: 5.6, 5.7_
 
-- [ ] 5. Restrict the app window
+- [x] 5. Restrict the app window
 - [x] 5.1 (P) Remove the window's access to saved passwords
   - The command that returns a saved password, its registration and its wrapper are removed; asking whether a password is saved stays
   - Done when a frontend test shows that no wrapper invokes a password-returning command and both type checks pass
   - _Boundary: Password command removal_
   - _Requirements: 3.5_
-- [ ] 5.2 (P) Set the window's content security policy
+- [x] 5.2 (P) Set the window's content security policy
   - The released policy allows scripts, styles, fonts and images from the bundle, inline-data images, and connections to the backend only; plugins, base changes, form targets and embedding are forbidden
   - The development policy adds only what the development server needs
   - Done when the configuration carries both policies as the design lists them and the app starts in development and as a release build on this machine without a policy violation in the console on the start screen
