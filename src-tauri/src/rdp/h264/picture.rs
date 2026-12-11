@@ -31,9 +31,9 @@ use crate::store::connections::GraphicsChoice;
 pub const PICTURE_ENV: &str = "ONE_ONE_H264_PICTURE";
 
 /// `ONE_ONE_H264_PICTURE`: unset lets the platform's defaults decide
-/// ([`PictureDefaults::of`]): on Windows no copy, with the system's hardware
-/// decoder where it can be made and today's path otherwise; on macOS and
-/// Linux today's path.
+/// ([`PictureDefaults::of`]): on Windows and macOS no copy, with the
+/// system's hardware decoder where it can be made and today's path
+/// otherwise; on Linux today's path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PictureOverride {
     /// Unset: the platform's defaults decide.
@@ -321,12 +321,15 @@ impl PictureDefaults {
     /// The defaults on `platform`. A line changes with a measurement on
     /// that platform recorded in `measurements.md` (requirements 7.3, 9.3,
     /// 9.4), or by the maintainer's decision: no copy on Windows (8
-    /// December 2026, before the measurements of tasks 3.9, 4.3 and 8.4).
-    /// `ONE_ONE_H264_PICTURE=cpu` turns every step off on every platform.
+    /// December 2026, before the measurements of tasks 3.9, 4.3 and 8.4)
+    /// and on macOS (10 December 2026, before the measurements of task
+    /// 9.4, with the decoder of 9.2 and the import of 9.3 tested on the
+    /// machine). `ONE_ONE_H264_PICTURE=cpu` turns every step off on every
+    /// platform.
     pub const fn of(platform: Platform) -> Self {
         match platform {
             Platform::Windows => Self::NO_COPY,
-            Platform::MacOs => Self::TODAY,
+            Platform::MacOs => Self::NO_COPY,
             Platform::Linux => Self::TODAY,
             Platform::Other => Self::TODAY,
         }
@@ -1093,8 +1096,8 @@ mod tests {
         };
         for platform in PLATFORMS {
             let expected = match platform {
-                Platform::Windows => windows,
-                Platform::MacOs | Platform::Linux | Platform::Other => today,
+                Platform::Windows | Platform::MacOs => windows,
+                Platform::Linux | Platform::Other => today,
             };
             assert_eq!(
                 PictureDefaults::of(platform),
@@ -1116,17 +1119,25 @@ mod tests {
                             imports,
                         };
                         let path = match (platform, output, imports) {
-                            (Platform::Windows, PictureOutput::Surfaces, Imports::NoneFailed) => {
-                                choice(PicturePath::NoCopy, PictureReason::PlatformDefault(codec))
+                            (
+                                Platform::Windows | Platform::MacOs,
+                                PictureOutput::Surfaces,
+                                Imports::NoneFailed,
+                            ) => choice(PicturePath::NoCopy, PictureReason::PlatformDefault(codec)),
+                            (Platform::Windows | Platform::MacOs, _, Imports::Failed(error)) => {
+                                choice(
+                                    PicturePath::CpuConversion,
+                                    PictureReason::ImportFailed(error),
+                                )
                             }
-                            (Platform::Windows, _, Imports::Failed(error)) => choice(
-                                PicturePath::CpuConversion,
-                                PictureReason::ImportFailed(error),
-                            ),
-                            (Platform::Windows, PictureOutput::Planes, Imports::NoneFailed) => {
+                            (
+                                Platform::Windows | Platform::MacOs,
+                                PictureOutput::Planes,
+                                Imports::NoneFailed,
+                            ) => {
                                 choice(PicturePath::CpuConversion, PictureReason::NoDecoderSurfaces)
                             }
-                            (Platform::MacOs | Platform::Linux | Platform::Other, _, _) => choice(
+                            (Platform::Linux | Platform::Other, _, _) => choice(
                                 PicturePath::CpuConversion,
                                 PictureReason::PlatformDefault(codec),
                             ),
@@ -1476,18 +1487,18 @@ mod tests {
                 };
                 let default = choose_picture_path(&facts(PictureOverride::Defaults));
                 let (expected, line) = match (platform, output) {
-                    (Platform::Windows, PictureOutput::Surfaces) => (
+                    (Platform::Windows | Platform::MacOs, PictureOutput::Surfaces) => (
                         choice(
                             PicturePath::NoCopy,
                             PictureReason::PlatformDefault(H264Codec::Avc444),
                         ),
                         "no copy (the default for AVC444 on this platform)",
                     ),
-                    (Platform::Windows, PictureOutput::Planes) => (
+                    (Platform::Windows | Platform::MacOs, PictureOutput::Planes) => (
                         choice(PicturePath::CpuConversion, PictureReason::NoDecoderSurfaces),
                         "conversion on the CPU (the decoder hands over planes in main memory)",
                     ),
-                    (Platform::MacOs | Platform::Linux | Platform::Other, _) => (
+                    (Platform::Linux | Platform::Other, _) => (
                         choice(
                             PicturePath::CpuConversion,
                             PictureReason::PlatformDefault(H264Codec::Avc444),
@@ -1588,8 +1599,9 @@ mod tests {
                 }
             }
         }
-        // Unset, each platform's defaults decide: Windows tries it (the
-        // maintainer's decision of 8 December 2026), the others never.
+        // Unset, each platform's defaults decide: Windows and macOS try it
+        // (the maintainer's decisions of 8 and 10 December 2026), the
+        // others never.
         let native = |platform| PictureConditions {
             display: Path::Native,
             store: Present,
@@ -1599,10 +1611,8 @@ mod tests {
         };
         for platform in PLATFORMS {
             let expected = match platform {
-                Platform::Windows => HardwareSearch::Try(RenderAdapter::Unnamed),
-                Platform::MacOs | Platform::Linux | Platform::Other => {
-                    HardwareSearch::Skip(Skipped::NotChosen)
-                }
+                Platform::Windows | Platform::MacOs => HardwareSearch::Try(RenderAdapter::Unnamed),
+                Platform::Linux | Platform::Other => HardwareSearch::Skip(Skipped::NotChosen),
             };
             for codec in CODECS {
                 assert_eq!(

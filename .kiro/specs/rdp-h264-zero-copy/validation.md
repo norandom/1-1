@@ -47,7 +47,8 @@ Its tests run on the machine's GPU, and all pass:
 ## Sessions on the machine, and what nobody has run
 
 - No session against a real H.264 host was run. The maintainer opened the app built from `master` with `ONE_ONE_H264_PICTURE=convert` (10 December, 17:55) but did not connect, and decided that the tests above suffice for the commits.
-- Not run, and needed to finish the group: the session of 9.3's done-when (`ONE_ONE_H264_PICTURE=nocopy` against an H.264 host showing "Picture: no copy" with the hardware decoder's name) and the measurements of 9.4 (cpu, convert and nocopy on the same release build, Retina at 200 %), after which the macOS defaults decision is the maintainer's.
+- **The defaults decision came the same evening, the maintainer's** (10 December, before 9.4's measurements): no copy is the default on macOS for AVC420 and AVC444, as on Windows — `PictureDefaults::of`. Where the decoder cannot be made or its pictures imported, the pictures take today's path with the reason in the details, as without step 2.
+- Not run, and needed to finish the group: the session of 9.3's done-when (`ONE_ONE_H264_PICTURE=nocopy` against an H.264 host showing "Picture: no copy" with the hardware decoder's name — with the new default, an ordinary session shows it) and the measurements of 9.4 (cpu, convert and nocopy on the same release build, Retina at 200 %), which `measurements.md` still holds open.
 - The ignored stream tests did not run: no recorded stream exists on this machine (`ONE_ONE_H264_STREAMS` unset). The fixtures carry the same equality proof, per the probe.
 
 ## What was not checked
