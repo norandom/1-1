@@ -1,5 +1,6 @@
 use super::{
-    ConfirmedPin, ConnectionTarget, Endpoint, ObservedPeer, discover, endpoint_key, fingerprint,
+    ConfirmedPin, Endpoint, KeyKind, LegacyKeyId, ObservedIdentity, ObservedPeer, SavedIdentity,
+    endpoint_key, fingerprint,
 };
 use crate::store::{
     atomic_write::write_atomic, connections::ConnectionConfig, library::LibraryStore,
@@ -20,13 +21,34 @@ const STALE: &str = "This review has expired or closed. Review the server identi
 #[cfg(test)]
 mod tests;
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct IdentityReview {
     pub(crate) selection: Uuid,
     pub(crate) endpoint: String,
+    pub(crate) kind: KeyKind,
+    pub(crate) key_bits: Option<u32>,
     pub(crate) previous_fingerprint: Option<String>,
     pub(crate) observed_fingerprint: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum StoredKind {
+    #[default]
+    TlsSpki,
+    LegacyRsa,
+    #[serde(other)]
+    Unknown,
+}
+
+impl From<KeyKind> for StoredKind {
+    fn from(kind: KeyKind) -> Self {
+        match kind {
+            KeyKind::TlsSpki => Self::TlsSpki,
+            KeyKind::LegacyRsa => Self::LegacyRsa,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,11 +56,13 @@ pub(crate) struct IdentityReview {
 struct PinRecord {
     revision: Uuid,
     spki_sha256: [u8; 32],
+    #[serde(default)]
+    kind: StoredKind,
 }
 
 struct Draft {
     host: Arc<ConnectionConfig>,
-    peer: ObservedPeer,
+    observed: ObservedIdentity,
     previous: Option<PinRecord>,
     expires: Instant,
 }
@@ -67,6 +91,23 @@ impl PinStore {
         }
     }
 
+    pub(crate) fn saved(&self, endpoint: &Endpoint) -> io::Result<SavedIdentity> {
+        let pins = self.read()?;
+        let Some(pin) = pins.get(&endpoint_key(endpoint)) else {
+            return Ok(SavedIdentity::None);
+        };
+        Ok(match pin.kind {
+            StoredKind::TlsSpki => {
+                SavedIdentity::Tls(ConfirmedPin::from_operator_confirmation(ObservedPeer {
+                    endpoint: endpoint.clone(),
+                    spki_sha256: pin.spki_sha256,
+                }))
+            }
+            StoredKind::LegacyRsa => SavedIdentity::Legacy(LegacyKeyId(pin.spki_sha256)),
+            StoredKind::Unknown => SavedIdentity::Unknown,
+        })
+    }
+
     /// Used by credential and share checks before verifying their own TLS sockets.
     #[cfg_attr(
         not(test),
@@ -76,40 +117,38 @@ impl PinStore {
         )
     )]
     pub(crate) fn lookup(&self, endpoint: &Endpoint) -> io::Result<Option<ConfirmedPin>> {
-        Ok(self.read()?.get(&endpoint_key(endpoint)).map(|pin| {
-            ConfirmedPin::from_operator_confirmation(ObservedPeer {
-                endpoint: endpoint.clone(),
-                spki_sha256: pin.spki_sha256,
-            })
-        }))
+        match self.saved(endpoint)? {
+            SavedIdentity::Tls(pin) => Ok(Some(pin)),
+            SavedIdentity::None | SavedIdentity::Legacy(_) | SavedIdentity::Unknown => Ok(None),
+        }
     }
 
-    pub(crate) async fn review(
+    /// The host as selected for a review; the caller observes its key next.
+    pub(crate) fn select(
         &self,
         library: &LibraryStore,
         id: &str,
-    ) -> io::Result<IdentityReview> {
-        let host = library.select_host_for_review(id)?;
-        let target = ConnectionTarget::new(&host.host, host.port)?;
-        let peer = discover(&target).await?;
-        self.offer(library, &host, peer)
+    ) -> io::Result<Arc<ConnectionConfig>> {
+        library.select_host_for_review(id)
     }
 
-    fn offer(
+    pub(crate) fn offer(
         &self,
         library: &LibraryStore,
         host: &Arc<ConnectionConfig>,
-        peer: ObservedPeer,
+        observed: ObservedIdentity,
     ) -> io::Result<IdentityReview> {
         library.with_reviewed_host(host, || {
-            let endpoint = endpoint_key(&peer.endpoint);
+            let endpoint = endpoint_key(&observed.endpoint);
             let previous = self.read()?.remove(&endpoint);
             let selection = Uuid::new_v4();
             let review = IdentityReview {
                 selection,
                 endpoint,
+                kind: observed.kind,
+                key_bits: observed.key_bits,
                 previous_fingerprint: previous.as_ref().map(|p| fingerprint(&p.spki_sha256)),
-                observed_fingerprint: fingerprint(&peer.spki_sha256),
+                observed_fingerprint: fingerprint(&observed.sha256),
             };
             let now = Instant::now();
             let mut drafts = self.drafts.lock().expect("identity review lock poisoned");
@@ -118,7 +157,7 @@ impl PinStore {
                 selection,
                 Draft {
                     host: host.clone(),
-                    peer,
+                    observed,
                     previous,
                     expires: now + REVIEW_LIFETIME,
                 },
@@ -157,7 +196,7 @@ impl PinStore {
                 return Err(io::Error::other(STALE));
             }
             let mut pins = self.read()?;
-            let key = endpoint_key(&draft.peer.endpoint);
+            let key = endpoint_key(&draft.observed.endpoint);
             if pins.get(&key) != draft.previous.as_ref() {
                 return Err(io::Error::other(
                     "The saved fingerprint changed. Review the server identity again.",
@@ -167,7 +206,8 @@ impl PinStore {
                 key,
                 PinRecord {
                     revision: Uuid::new_v4(),
-                    spki_sha256: draft.peer.spki_sha256,
+                    spki_sha256: draft.observed.sha256,
+                    kind: StoredKind::from(draft.observed.kind),
                 },
             );
             let data = serde_json::to_vec_pretty(&pins)?;

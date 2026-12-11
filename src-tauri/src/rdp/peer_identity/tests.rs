@@ -254,11 +254,27 @@ async fn review_confirms_self_signed_key_for_a_fresh_socket_and_rejects_rotation
         .unwrap();
     let path = dir.path().join("server-pins.json");
     let pins = PinStore::new(path.clone());
-    let (review, ()) = tokio::join!(pins.review(&library, &connection.id), async {
+    let host = pins.select(&library, &connection.id).unwrap();
+    let target = ConnectionTarget::new(&host.host, host.port).unwrap();
+    let (peer, ()) = tokio::join!(discover(&target), async {
         respond_to_review(listener.accept().await.unwrap().0).await
     });
-    let review = review.unwrap();
+    let peer = peer.unwrap();
+    let review = pins
+        .offer(
+            &library,
+            &host,
+            ObservedIdentity {
+                endpoint: peer.endpoint,
+                kind: KeyKind::TlsSpki,
+                sha256: peer.spki_sha256,
+                key_bits: None,
+            },
+        )
+        .unwrap();
     assert_eq!(review.endpoint, format!("127.0.0.1:{port}"));
+    assert_eq!(review.kind, KeyKind::TlsSpki);
+    assert_eq!(review.key_bits, None);
     assert!(review.previous_fingerprint.is_none());
     let destination = endpoint("127.0.0.1", port);
     assert!(pins.lookup(&destination).unwrap().is_none());

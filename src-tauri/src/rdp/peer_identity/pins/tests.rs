@@ -1,3 +1,4 @@
+use super::super::{ConnectionTarget, KeyKind, LegacyKeyId, ObservedIdentity, SavedIdentity};
 use super::*;
 use crate::store::connections::ConnectionInput;
 
@@ -18,9 +19,11 @@ fn offer(
     pins.offer(
         library,
         host,
-        ObservedPeer {
+        ObservedIdentity {
             endpoint,
-            spki_sha256: [key; 32],
+            kind: KeyKind::TlsSpki,
+            sha256: [key; 32],
+            key_bits: None,
         },
     )
     .unwrap()
@@ -35,6 +38,8 @@ fn rotation_displays_both_keys_and_cancel_expiry_and_write_failure_preserve_the_
     let pins = PinStore::new(dir.path().join("server-pins.json"));
     let first = offer(&pins, &lib, &host, 0);
     assert_eq!(first.endpoint, "mixed.case.test:3391");
+    assert_eq!(first.kind, KeyKind::TlsSpki);
+    assert_eq!(first.key_bits, None);
     assert_eq!(
         first.observed_fingerprint,
         "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
@@ -101,13 +106,15 @@ fn stale_review_is_invalid_after_host_edits_deletion_reload_or_concurrent_repin(
     lib.update_connection(&id, input("changed.test")).unwrap();
     lib.update_connection(&id, input(&host.host)).unwrap();
     assert!(pins.confirm(&lib, stale.selection).is_err());
-    let peer = ObservedPeer {
+    let observed = ObservedIdentity {
         endpoint: ConnectionTarget::new(&host.host, host.port)
             .unwrap()
             .endpoint,
-        spki_sha256: [0; 32],
+        kind: KeyKind::TlsSpki,
+        sha256: [0; 32],
+        key_bits: None,
     };
-    assert!(pins.offer(&lib, &host, peer).is_err()); // edit during discovery
+    assert!(pins.offer(&lib, &host, observed).is_err()); // edit during discovery
     assert!(!pins.path.exists());
 
     let host = lib.select_host_for_review(&id).unwrap();
@@ -225,7 +232,145 @@ fn invalid_private_file_cannot_be_treated_as_first_use_or_overwritten() {
     let endpoint = ConnectionTarget::new(&host.host, host.port)
         .unwrap()
         .endpoint;
+    assert!(pins.saved(&endpoint).is_err());
     assert!(pins.lookup(&endpoint).is_err());
     assert!(pins.confirm(&lib, draft.selection).is_err());
     assert_eq!(fs::read(&pins.path).unwrap(), b"{");
+
+    let dir_as_file = PinStore::new(dir.path().join("unreadable-dir"));
+    fs::create_dir(&dir_as_file.path).unwrap();
+    assert!(dir_as_file.saved(&endpoint).is_err());
+}
+
+#[test]
+fn pre_change_pin_file_without_kind_reads_as_tls_for_saved_and_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let pins = PinStore::new(dir.path().join("server-pins.json"));
+    let endpoint = ConnectionTarget::new("legacy-file.test", 3389)
+        .unwrap()
+        .endpoint;
+    let hash = [7u8; 32];
+    let payload = serde_json::json!({
+        "legacy-file.test:3389": {
+            "revision": Uuid::new_v4(),
+            "spkiSha256": hash,
+        }
+    });
+    fs::write(&pins.path, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
+
+    match pins.saved(&endpoint).unwrap() {
+        SavedIdentity::Tls(pin) => assert_eq!(pin.spki_sha256(), [7; 32]),
+        other => panic!("expected SavedIdentity::Tls, got {other:?}"),
+    }
+    let looked_up = pins.lookup(&endpoint).unwrap().unwrap();
+    assert_eq!(looked_up.spki_sha256(), [7; 32]);
+}
+
+#[test]
+fn legacy_rsa_entry_persists_kind_reads_as_legacy_and_is_hidden_from_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = LibraryStore::open(dir.path().join("connections.json"));
+    let id = lib.create_connection(input("legacy.test")).unwrap().id;
+    let host = lib.select_host_for_review(&id).unwrap();
+    let endpoint = ConnectionTarget::new(&host.host, host.port)
+        .unwrap()
+        .endpoint;
+    let pins = PinStore::new(dir.path().join("server-pins.json"));
+
+    let review = pins
+        .offer(
+            &lib,
+            &host,
+            ObservedIdentity {
+                endpoint: endpoint.clone(),
+                kind: KeyKind::LegacyRsa,
+                sha256: [3; 32],
+                key_bits: Some(2048),
+            },
+        )
+        .unwrap();
+    assert_eq!(review.kind, KeyKind::LegacyRsa);
+    assert_eq!(review.key_bits, Some(2048));
+    let review_json = serde_json::to_value(&review).unwrap();
+    assert_eq!(review_json["kind"], "legacy-rsa");
+    assert_eq!(review_json["keyBits"], 2048);
+
+    pins.confirm(&lib, review.selection).unwrap();
+
+    let stored: serde_json::Value = serde_json::from_slice(&fs::read(&pins.path).unwrap()).unwrap();
+    assert_eq!(stored["legacy.test:3391"]["kind"], "legacy-rsa");
+    assert_eq!(
+        pins.saved(&endpoint).unwrap(),
+        SavedIdentity::Legacy(LegacyKeyId([3; 32]))
+    );
+    assert!(pins.lookup(&endpoint).unwrap().is_none());
+
+    // Switching from legacy to TLS keeps previous_fingerprint regardless of previous kind.
+    let next = pins
+        .offer(
+            &lib,
+            &host,
+            ObservedIdentity {
+                endpoint: endpoint.clone(),
+                kind: KeyKind::TlsSpki,
+                sha256: [4; 32],
+                key_bits: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(next.kind, KeyKind::TlsSpki);
+    assert_eq!(next.key_bits, None);
+    assert_eq!(
+        next.previous_fingerprint.as_deref(),
+        Some(fingerprint(&[3; 32]).as_str())
+    );
+}
+
+#[test]
+fn unknown_kind_matches_nothing_while_other_entries_still_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let pins = PinStore::new(dir.path().join("server-pins.json"));
+    let unknown_ep = ConnectionTarget::new("unknown.test", 3389)
+        .unwrap()
+        .endpoint;
+    let tls_ep = ConnectionTarget::new("tls.test", 3389).unwrap().endpoint;
+    let legacy_ep = ConnectionTarget::new("legacy.test", 3389).unwrap().endpoint;
+
+    let hash = |b: u8| vec![b; 32];
+    let payload = serde_json::json!({
+        "unknown.test:3389": {
+            "revision": Uuid::new_v4(),
+            "spkiSha256": hash(9),
+            "kind": "future-algo",
+        },
+        "tls.test:3389": {
+            "revision": Uuid::new_v4(),
+            "spkiSha256": hash(5),
+            "kind": "tls-spki",
+        },
+        "legacy.test:3389": {
+            "revision": Uuid::new_v4(),
+            "spkiSha256": hash(6),
+            "kind": "legacy-rsa",
+        },
+    });
+    fs::write(&pins.path, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
+
+    assert_eq!(pins.saved(&unknown_ep).unwrap(), SavedIdentity::Unknown);
+    assert!(pins.lookup(&unknown_ep).unwrap().is_none());
+
+    match pins.saved(&tls_ep).unwrap() {
+        SavedIdentity::Tls(pin) => assert_eq!(pin.spki_sha256(), [5; 32]),
+        other => panic!("expected SavedIdentity::Tls, got {other:?}"),
+    }
+    assert_eq!(
+        pins.lookup(&tls_ep).unwrap().unwrap().spki_sha256(),
+        [5; 32]
+    );
+
+    assert_eq!(
+        pins.saved(&legacy_ep).unwrap(),
+        SavedIdentity::Legacy(LegacyKeyId([6; 32]))
+    );
+    assert!(pins.lookup(&legacy_ep).unwrap().is_none());
 }

@@ -3,7 +3,7 @@
 Group 1 lays the shared types. Group 2 closes the high findings on the TLS session path. Group 3 hardens Legacy security. Group 4 bounds what a server can ask for. Group 5 restricts the app window. Group 6 is the window's side of groups 2, 3 and 1.3. Group 7 validates the whole. Work is test-first; a group ends with every sub-task checked, reviewed and committed, then holds (steering, workflow).
 
 - [ ] 1. Foundation: the values the other groups build on
-- [ ] 1.1 Give a saved server identity a kind
+- [x] 1.1 Give a saved server identity a kind
   - A saved identity is either a TLS key or a legacy key; a file written before this change reads as TLS keys, and an entry of a kind this build does not know matches nothing while the rest of the file still reads
   - The session's read returns none, a TLS key, a legacy key or an unknown entry, and a file that cannot be read stays an error
   - The read used by folder shares and credential tests returns nothing for a legacy entry

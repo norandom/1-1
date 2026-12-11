@@ -13,6 +13,7 @@ use rustls::crypto::{
 };
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::{TlsConnector, client::TlsStream};
@@ -83,12 +84,44 @@ pub(crate) fn host_endpoint_key(host: &str, port: u16) -> Option<String> {
         .map(|target| endpoint_key(&target.endpoint))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum KeyKind {
+    TlsSpki,
+    LegacyRsa,
+}
+
+/// SHA-256 over the legacy RSA key as presented: modulus, little-endian
+/// without padding, then the exponent as four little-endian bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LegacyKeyId(pub(crate) [u8; 32]);
+
+/// What is confirmed for one address, read once per connection attempt.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SavedIdentity {
+    None,
+    Tls(ConfirmedPin),
+    Legacy(LegacyKeyId),
+    /// A record this build cannot interpret. Matches nothing.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObservedIdentity {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) kind: KeyKind,
+    pub(crate) sha256: [u8; 32],
+    /// The RSA modulus size for a legacy key.
+    pub(crate) key_bits: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ObservedPeer {
     pub(crate) endpoint: Endpoint,
     pub(crate) spki_sha256: [u8; 32],
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ConfirmedPin(ObservedPeer);
 
 impl ConfirmedPin {
