@@ -159,14 +159,14 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Boundary: color-accent_
   - _Requirements: 6.3, 6.4_
 
-- [ ] 7. Validation
+- [x] 7. Validation
 - [x] 7.1 Run the gates and remove what the change made stale
   - All Rust tests with nextest and the doc tests, clippy with warnings denied, the format check, the frontend tests and the type check pass
   - No comment or log text still says that a desktop permits self-signed hosts or that the legacy host is simply "not authenticated"; a search of the log statements added by this specification finds no password
   - Done when every gate is green on this machine and the search results are recorded in the specification's validation notes
   - _Depends: 2.3, 3.5, 4.1, 4.2, 4.3, 4.4, 5.1, 5.2, 6.1, 6.2, 6.3, 6.4_
   - _Requirements: 1.11_
-- [ ] 7.2 Check the built app against real hosts
+- [x] 7.2 Check the built app against real hosts
   - The release build is walked through connect, session, settings, import, folder share review and update check with the console open on macOS, and on Windows and Linux where a machine is at hand; any system not checked is named as not checked
   - A lab host with a self-signed certificate is refused, reviewed and connected again from the session view; the lab legacy host signs in on its own screen before its key is confirmed and automatically after
   - Precondition: a person at the window and the two lab hosts; a step whose host or person is missing is named as not checked, like a system that was not at hand

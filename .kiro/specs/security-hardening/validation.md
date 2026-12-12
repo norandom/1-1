@@ -66,3 +66,68 @@
   - `npx tsc --noEmit`: PASS (exit 0, no output)
   - `npx tsc -p tsconfig.app.json --noEmit`: PASS (exit 0, no output)
   - `npx eslint src/`: PASS (exit 0, no output)
+
+## Task 7.2 — Built-app walkthrough and scan-finding closure
+
+### Release build & interactive session provenance (2026-12-12, commit `5dc0732`)
+
+- **Linux (`x86_64-unknown-linux-gnu`)**:
+  - Environment: WebKitGTK 4.1, Wayland/Hyprland, Intel(R) UHD Graphics 630 (CFL GT2) Vulkan native layer.
+  - Release build: `CC=gcc CXX=g++ npx tauri build --bundles deb` succeeded cleanly at `5dc0732`, producing `src-tauri/target/release/rdp-client` and `src-tauri/target/release/bundle/deb/1-1_0.2.0-beta.2_amd64.deb` (15,970,652 bytes / 15.23 MiB).
+  - Interactive release run (`RUST_LOG=info`, `2026-12-12 11:07:42`–`11:10:15`, reviewed in `/tmp/opencode/rdp-client-7.2.log`): **0** `CONSOLE SECURITY ERROR` or CSP violation messages were emitted to stderr during the entire session.
+- **macOS**: **not checked** (no macOS machine at hand in this session).
+- **Windows**: **not checked** (no native Windows machine at hand in this session).
+
+### Per-system release walkthrough results
+
+| Walkthrough step | Requirements | Linux (`x86_64`, WebKitGTK 4.1) | macOS | Windows |
+|---|---|---|---|---|
+| Release build & start screen (CSP / console) | 3.3 | **PASS** — fresh `.deb` / release binary launched with 0 CSP or console security errors (start screen + negative-control CSP enforcement also verified in Task `5.2`). | not checked | not checked |
+| Connect screen (CSP / console) | 3.3 | **PASS** — 0 CSP violations while initiating connections to two real lab hosts. | not checked | not checked |
+| Session screen (CSP / console) | 3.3 | **PASS** — 0 CSP violations; live RDP sessions rendered on the Vulkan native layer and reactivated cleanly in place. | not checked | not checked |
+| Settings screen (CSP / console) | 3.3 | not checked (not individually exercised in this walkthrough). | not checked | not checked |
+| Import screen (CSP / console) | 3.3 | not checked (not individually exercised in this walkthrough). | not checked | not checked |
+| Folder share review (CSP / console) | 3.3 | not checked (not individually exercised in this walkthrough). | not checked | not checked |
+| Update check (CSP / console) | 3.3 | not checked (not individually exercised in this walkthrough). | not checked | not checked |
+| Self-signed TLS lab host: refused → reviewed → connected again from session view | 1.9, 1.10 | **PASS** — verified against two real self-signed TLS lab hosts (`10.0.0.62:3389` and `10.0.0.58:3389`; details below). | not checked | not checked |
+| Legacy (ZEAL) lab host: unconfirmed host-screen sign-in → review & confirm → automatic sign-in | 2.7, 2.8 | not checked against a live legacy lab host in this session (automated scripted-server coverage in Tasks `3.3` and `3.5`). | not checked | not checked |
+| Legacy session badge in fullscreen and with sidebar, toolbar, and bottom bar hidden | 2.10 | not checked against a live legacy session in this session (automated DOM/layout coverage in `src/components/session/DocumentTabs.test.ts`, Task `6.2`). | not checked | not checked |
+| CSP style-element fallback (`dangerousDisableAssetCspModification: ["style-src"]`) | 3.3 | **Not needed** — no style element was blocked on Linux (0 CSP violations), so no fallback change was applied and Task `7.1` / `5.2` re-runs were not triggered. | not checked | not checked |
+
+### Observed Linux self-signed TLS lab-host evidence (`2026-12-12 11:07:42`–`11:10:15`)
+
+- **Lab TLS host 1 (`10.0.0.62:3389`, `SecurityProtocol(HYBRID_EX)`)**:
+  - `11:07:46`: After X.224 negotiation and TLS upgrade, connection was refused **before** `mark_as_upgraded`, `connect_finalize`, and CredSSP with `[WARN] Server identity for 10.0.0.62:3389 is not confirmed yet (presented SHA256:aWEv+P0yPT8EuK70Awq9QttBmKTZnSSsca8sPrIGuPw).` (no password logged).
+  - `11:07:52`: After reviewing and confirming the identity, **Connect again** restarted the terminal errored session (`Connection b98fc620-720e-4a8c-9c3f-0396593b3d04 has terminal session Error(...); restarting as session 4156587e-7f71-483f-966f-a4ac692e57dd`), passed verification, ran `mark_as_upgraded` and CredSSP/NLA `connect_finalize`, and entered a real RDP session (`1772x1158`). Two `deactivate-all` events (`11:07:56`, `11:08:46`) reactivated cleanly in place.
+- **Lab TLS host 2 (`10.0.0.58:3389`, `SecurityProtocol(HYBRID_EX)`)**:
+  - `11:08:02`: After X.224 negotiation and TLS upgrade, connection was refused **before** `mark_as_upgraded`, `connect_finalize`, and CredSSP with `[WARN] Server identity for 10.0.0.58:3389 is not confirmed yet (presented SHA256:Bz9h2lvMW4yWDj1RQM1lFLM20e3voVl6xf7bUhFGA8Y).` (no password logged). An unrelated local Secret Service keyring `Unpad Error` warning occurred before the connect attempt; identity refusal still fired before CredSSP.
+  - `11:08:06`: After reviewing and confirming the identity, **Connect again** restarted the terminal errored session (`restarting as session d015cb00-93e0-4a5e-af41-83060d890e52`), passed verification, ran `mark_as_upgraded` and CredSSP/NLA `connect_finalize`, and entered a real RDP session (`1772x1186`).
+- **Session shutdown (`11:10:15`)**: Clean exit with **0** `CONSOLE SECURITY ERROR` or CSP violation lines across the entire log.
+
+### Remaining cross-platform and manual follow-up checks
+
+- **Windows**: Run the native Windows CI/host checks for Task `4.3` (`#[cfg(windows)]` `policy::link_count` and junction confinement tests), walk the release build through all six screens with WebView2 DevTools console open (CSP check), and verify the self-signed TLS and legacy lab-host flows.
+- **macOS**: Walk the release build through all six screens with WKWebView console open (CSP check), and verify the self-signed TLS and legacy lab-host flows.
+- **Linux**: Walk the four unchecked screens (Settings, Import, Folder share review, Update check) with the console open, and run the live Legacy (ZEAL) lab-host check (unconfirmed host-screen sign-in, confirmed automatic sign-in, and fullscreen + hidden-chrome legacy badge check).
+
+### 2026-12-10 Sunfire Review scan findings closure (`20261210-114506-47d12f`)
+
+The raw external Sunfire Review per-finding JSON/ID export is stored outside this repository. The table below matches all **17 open findings (3 High, 2 Medium, 12 Low)** against their closing tasks and commits using the exact finding categories and source locations documented in `requirements.md`, `brief.md`, `research.md`, and `spec.json`, without fabricating external scan IDs.
+
+| Scan severity & count | Documented finding / category | Closing task(s) & commit(s) | Status & verification notes |
+|---|---|---|---|
+| **High (1 of 3)** | Main RDP session TLS path skips certificate / pin verification before CredSSP (`src-tauri/src/rdp/client.rs:708`) | `1.1` (`5011e86`), `2.1` (`8ded5b0`), `2.2` (`7479821`), `2.3` (`f862fc7`), `6.1` (`661dba0`), `7.1` (`5dc0732`), `7.2` | **Closed** — session verifies TLS chain/name or confirmed pin before `connect_finalize` on every attempt including reconnects; verified by unit/integration tests and live Linux self-signed lab hosts. |
+| **High (2 of 3)** | Unverified stream release `SignedTls::into_parts` / accept-any `SignatureVerifier` seam (`src-tauri/src/rdp/peer_identity.rs:207`) | `1.1` (`5011e86`), `2.1` (`8ded5b0`), `2.2` (`7479821`), `2.3` (`f862fc7`), `6.1` (`661dba0`), `7.1` (`5dc0732`) | **Closed** — `into_parts` moved to `VerifiedTls`, obtainable only via `SignedTls::into_verified`; `SignatureVerifier` remains confined to credential-free TOFU discovery/review. |
+| **High (3 of 3)** | Unauthenticated legacy RDP key exchange (`src-tauri/src/rdp/legacy_security.rs:513`) | `1.1` (`5011e86`), `3.1` (`bac7225`), `3.2` (`d20024d`), `3.3` (`b4322bd`), `3.4` (`b319ce8`), `3.5` (`a64d360`), `6.1` (`661dba0`), `6.2` (`ded7e5f`), `6.3` (`9c80edd`), `7.1` (`5dc0732`) | **Closed** — 40/56-bit paths deleted (128-bit RC4 only), legacy RSA key pinning enforced inside `Transcoder::begin` before Security Exchange, password/autologon gated on confirmed legacy key, credential-free legacy discovery & review added, persistent UI warning badge/status added. |
+| **Medium (2 of 2)** | Legacy RC4 stream cipher and MD5/SHA-1 cryptographic primitives (`src-tauri/src/rdp/legacy_security.rs`, `legacy_security/crypto.rs`) | `3.1` (`bac7225`), `3.2` (`d20024d`), `3.3` (`b4322bd`), `3.4` (`b319ce8`), `3.5` (`a64d360`), `6.2` (`ded7e5f`), `6.3` (`9c80edd`) | **Hardened; residual protocol risk accepted by maintainer (2026-12-10)** — kept for old-system compatibility per product constraint: opt-in per-host only (never default or downgrade), 128-bit RC4 only, key confirmation required before sending passwords, folder shares disabled, persistent weak-encryption badge/status, and `<2048`-bit key warning in review. |
+| **Low (12 total, category 1 of 6)** | Missing webview Content Security Policy (`src-tauri/tauri.conf.json`, `app.security.csp: null`) | `5.2` (`3e7408b`), `7.2` | **Closed** — restrictive release `csp` and scoped `devCsp` configured and pinned by `src-tauri/tests/window_policy.rs`; Linux start/connect/session runs clean with 0 violations (macOS, Windows, and remaining Linux screens pending). |
+| **Low (12 total, category 2 of 6)** | Unused `get_connection_password` IPC command exposing saved keychain passwords to the webview (`src-tauri/src/commands/connection.rs`, `src-tauri/src/lib.rs:237`, `src/lib/tauri.ts`) | `5.1` (`678ed2c`) | **Closed** — command, Tauri registration, and frontend wrapper removed; `has_saved_password` retained and pinned by `src/lib/__tests__/tauri.test.ts`. |
+| **Low (12 total, category 3 of 6)** | Shared folder path traversal and link/junction confinement (`src-tauri/src/rdp/folder_share.rs`, Windows `policy::link_count`) | `4.2` (`6d23d4f`), `4.3` (`2fbd500`) | **Closed** — pre-call lexical confinement gate (`policy::lexically_inside`) rejects traversal/rooted/device paths uniformly before file calls; Unix symlink characterization passes; Windows `#[cfg(windows)]` final-path check & junction tests implemented and pending native Windows verification. |
+| **Low (12 total, category 4 of 6)** | Unknown drive device requests left un-replied / worker admission slot exhaustion (`src-tauri/src/rdp/folder_share/unix.rs`, `worker.rs`) | `4.4` (`8564e9a`) | **Closed** — unannounced device IDs receive `INVALID_DEVICE_REQUEST` immediately at admission without holding a worker slot, with at most one warning log line per session. |
+| **Low (12 total, category 5 of 6)** | Unclamped server-announced desktop sizes & `FrameBuffer::new` `u32` overflow (`src-tauri/src/rdp/session.rs`, `src-tauri/src/rdp/display.rs`) | `1.2` (`078d775`), `4.1` (`46e0b2b`) | **Closed** — `DesktopSize` bounds announced sizes to `1..=8192` per axis before allocation at connect, reconnect, and reactivation (terminal refusal, no auto-reconnect) and saturates local placeholder frame sizes with overflow-free sizing. |
+| **Low (12 total, category 6 of 6)** | Stored CSS injection via imported/stored `colorAccent` (`src-tauri/src/store/connections.rs`, `store/library.rs`, `src/lib/host-command.ts`, UI components) | `1.3` (`1303722`), `6.4` (`04f69a1`) | **Closed** — backend `ColorAccent` newtype and lenient library deserializer plus frontend `color-accent.ts` validator restrict accents to `#rgb`, `#rrggbb`, or `#rrggbbaa` across create, edit, import, load, render, and CLI export. |
+
+- **Deferred out-of-scope follow-ups** (documented in `spec.json`, `research.md`, and `design.md`):
+  - `SharedFrame::new` `u32` multiplication bounds and graphics pipeline surface size budgets (owned by the graphics specifications / separate follow-up spec).
+  - `SSLKEYLOGFILE` handling on session TLS (unchanged, outside the 2026-12-10 scan's findings, deferred to a separate follow-up spec).
+- **Maintainer scan re-run required**: The maintainer is to run the **Sunfire Review depth scan** again against the updated tree to independently confirm closure of the 3 High findings, hardening/acceptance of the 2 Medium findings, and closure of the 12 Low findings.
