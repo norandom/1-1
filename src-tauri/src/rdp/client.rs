@@ -15,7 +15,6 @@ use crate::rdp::h264::picture::{HostDecoder, PictureConditions};
 use crate::rdp::legacy_security::{KeyMatch, LegacyReport, LegacyTrust};
 use crate::rdp::network_metrics::{MeasuredStream, NetworkCounters};
 use crate::rdp::peer_identity::{self, ConnectionTarget};
-use crate::rdp::session::LegacyIdentity;
 use crate::store::connections::ConnectionConfig;
 
 /// Commands that can be sent to a running session actor.
@@ -100,6 +99,14 @@ pub type TlsFramed = TokioFramed<ironrdp_tls::TlsStream<MeasuredStream<TcpStream
 /// (`rdp/legacy_security.rs`).
 pub type LegacyFramed =
     TokioFramed<crate::rdp::legacy_security::LegacyStream<MeasuredStream<TcpStream>>>;
+
+/// Whether a legacy session's server key had been confirmed before dialing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LegacyIdentity {
+    Confirmed,
+    Unconfirmed,
+}
 
 /// What one attempt may trust. Replaces the `share` parameter of `AttemptFn`
 /// and of `attempt_rdp_connection_with_share`.
@@ -851,24 +858,32 @@ pub(crate) async fn attempt_rdp_connection_with_share(
         Ok(stream) => stream,
         Err(e) => return ConnectionOutcome::Failed(format!("RDP negotiation failed: {e}")),
     };
-    let tls = match tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        peer_identity::handshake(stream, &target.endpoint),
-    )
+    enum TlsStageError {
+        Handshake(std::io::Error),
+        Refused(peer_identity::IdentityRefusal),
+    }
+
+    let verified = match tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let tls = peer_identity::handshake(stream, &target.endpoint)
+            .await
+            .map_err(TlsStageError::Handshake)?;
+        // Verify the server's identity on this TLS connection before deciding
+        // folder shares or releasing credentials via CredSSP/NLA.
+        tls.into_verified(&saved_identity)
+            .await
+            .map_err(TlsStageError::Refused)
+    })
     .await
     {
-        Ok(Ok(tls)) => tls,
-        Ok(Err(e)) => return ConnectionOutcome::Failed(format!("TLS upgrade failed: {e}")),
-        Err(_) => return ConnectionOutcome::Failed("TLS upgrade timed out".to_string()),
-    };
-    // Verify the server's identity on this TLS connection before deciding
-    // folder shares or releasing credentials via CredSSP/NLA.
-    let verified = match tls.into_verified(&saved_identity).await {
-        Ok(verified) => verified,
-        Err(refusal) => {
+        Ok(Ok(verified)) => verified,
+        Ok(Err(TlsStageError::Handshake(e))) => {
+            return ConnectionOutcome::Failed(format!("TLS upgrade failed: {e}"));
+        }
+        Ok(Err(TlsStageError::Refused(refusal))) => {
             log::warn!("{refusal}");
             return ConnectionOutcome::IdentityRefused(refusal);
         }
+        Err(_) => return ConnectionOutcome::Failed("TLS upgrade timed out".to_string()),
     };
     // The drive channel is decided here, before the channel list is sent.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

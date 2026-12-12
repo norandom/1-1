@@ -130,13 +130,7 @@ pub enum SessionSecurity {
     Legacy { identity: LegacyIdentity },
 }
 
-/// Whether a legacy session's server key had been confirmed before dialing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum LegacyIdentity {
-    Confirmed,
-    Unconfirmed,
-}
+pub use crate::rdp::client::LegacyIdentity;
 
 /// Lightweight handle to a running session actor.
 /// Stored in SessionManager instead of the full Session struct.
