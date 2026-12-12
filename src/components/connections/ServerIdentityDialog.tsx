@@ -5,6 +5,8 @@ import { useToastStore } from '../../stores/toastStore';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 
+const MIN_STRONG_LEGACY_KEY_BITS = 2048;
+
 export function ServerIdentityDialog({
   id,
   name,
@@ -63,6 +65,13 @@ export function ServerIdentityDialog({
   }
 
   const changed = review?.previousFingerprint && review.previousFingerprint !== review.observedFingerprint;
+  const isLegacy = review?.kind === 'legacy-rsa';
+  const legacyKeyLabel = isLegacy
+    ? review.keyBits != null
+      ? `Legacy RDP key, ${review.keyBits} bits`
+      : 'Legacy RDP key'
+    : null;
+  const weakLegacyKey = isLegacy && review.keyBits != null && review.keyBits < MIN_STRONG_LEGACY_KEY_BITS;
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !saving) onClose(); }}>
       <DialogContent showCloseButton={false}>
@@ -73,8 +82,17 @@ export function ServerIdentityDialog({
         {error ? <p role="alert">{error}</p> : review ? (
           <div className="grid gap-3">
             {changed && <p role="alert">The server key has changed.</p>}
+            {weakLegacyKey && (
+              <p role="alert" className="text-amber-700 dark:text-[var(--color-warning)]">
+                This {review.keyBits}-bit legacy key is below 2048 bits: the key itself is weak even after you confirm it.
+              </p>
+            )}
             <dl className="grid gap-2">
               <dt>Endpoint</dt><dd className="font-mono break-all">{review.endpoint}</dd>
+              {legacyKeyLabel && <>
+                <dt>Key</dt>
+                <dd>{legacyKeyLabel}</dd>
+              </>}
               {changed && <>
                 <dt>Previously confirmed fingerprint</dt>
                 <dd className="font-mono break-all">{review.previousFingerprint}</dd>

@@ -146,7 +146,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Boundary: SecurityStatus and tab badge_
   - _Depends: 3.4_
   - _Requirements: 2.10, 2.11_
-- [ ] 6.3 Show a legacy key in the identity review
+- [x] 6.3 Show a legacy key in the identity review
   - The review names a legacy key as such with its size and warns below 2048 bits that the key itself is weak; a TLS key looks as before
   - Done when the dialog test shows the label, the size and the warning for a 512-bit legacy key and neither for a TLS key
   - _Boundary: Identity review_

@@ -1,7 +1,7 @@
 import { DEFAULT_HOST_PROFILE } from '../host-profile';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
-import type { CascadedIds, ConnectionSummary, DeletionReport, Folder, Library, LibraryTree } from '../../types';
+import type { CascadedIds, ConnectionSummary, DeletionReport, Folder, Library, LibraryTree, ServerIdentityReview } from '../../types';
 
 import * as tauri from '../tauri';
 import {
@@ -45,7 +45,14 @@ beforeEach(() => {
 });
 
 it('reviews only a saved ID and submits only the native selection to confirm or cancel', async () => {
-  const review = { selection: 'opaque', endpoint: '[::1]:3390', previousFingerprint: null, observedFingerprint: 'AA' };
+  const review: ServerIdentityReview = {
+    selection: 'opaque',
+    endpoint: '[::1]:3390',
+    kind: 'tls-spki',
+    keyBits: null,
+    previousFingerprint: null,
+    observedFingerprint: 'AA',
+  };
   invokeMock.mockResolvedValueOnce(review);
   expect(await reviewServerIdentity('profile')).toEqual(review);
   await confirmServerIdentity(review.selection);

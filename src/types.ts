@@ -3,6 +3,8 @@ import type { PointerImage } from './lib/remote-cursor';
 export interface ServerIdentityReview {
   selection: string;
   endpoint: string;
+  kind: KeyKind;
+  keyBits: number | null;
   previousFingerprint: string | null;
   observedFingerprint: string;
 }

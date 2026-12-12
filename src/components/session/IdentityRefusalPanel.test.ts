@@ -348,6 +348,8 @@ describe('IdentityRefusalPanel review and connect-again flow (Req 1.9, 1.10, 2.9
     tauriMocks.reviewServerIdentity.mockResolvedValueOnce({
       selection: 'sel-cancel',
       endpoint: 'lab.example:3389',
+      kind: 'tls-spki',
+      keyBits: null,
       previousFingerprint: null,
       observedFingerprint: 'SHA256:lab-key-1',
     });
@@ -384,6 +386,8 @@ describe('IdentityRefusalPanel review and connect-again flow (Req 1.9, 1.10, 2.9
     tauriMocks.reviewServerIdentity.mockResolvedValueOnce({
       selection: 'sel-confirm',
       endpoint: 'lab.example:3389',
+      kind: 'tls-spki',
+      keyBits: null,
       previousFingerprint: null,
       observedFingerprint: 'SHA256:lab-key-1',
     });
@@ -455,6 +459,8 @@ describe('IdentityRefusalPanel review and connect-again flow (Req 1.9, 1.10, 2.9
     tauriMocks.reviewServerIdentity.mockResolvedValueOnce({
       selection: 'sel-expired',
       endpoint: 'legacy.example:3389',
+      kind: 'legacy-rsa',
+      keyBits: 2048,
       previousFingerprint: 'SHA256:old-legacy',
       observedFingerprint: 'SHA256:new-legacy',
     });
@@ -512,6 +518,8 @@ describe('IdentityRefusalPanel review and connect-again flow (Req 1.9, 1.10, 2.9
     tauriMocks.reviewServerIdentity.mockResolvedValueOnce({
       selection: 'sel-legacy-ok',
       endpoint: 'legacy.example:3389',
+      kind: 'legacy-rsa',
+      keyBits: 2048,
       previousFingerprint: 'SHA256:legacy-old',
       observedFingerprint: 'SHA256:legacy-new',
     });
