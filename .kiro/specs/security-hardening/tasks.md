@@ -132,7 +132,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Requirements: 3.1, 3.2, 3.4_
 
 - [ ] 6. The window's side
-- [ ] 6.1 Show a refused identity with review and connect again
+- [x] 6.1 Show a refused identity with review and connect again
   - The session's details in the window carry the security state and the refusal; the error view shows the address, what happened, the presented fingerprint and for a change the confirmed one
   - "Review server identity" opens the existing review for the host; after a confirmation the main action is "Connect again", which connects the host from the same view; for unreadable identities only the message and "Connect again" appear
   - Done when the component tests show each cause's text and fingerprints, the review opening, and the main action changing after a confirmation and calling the connect action

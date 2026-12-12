@@ -14,7 +14,8 @@ import {
   prepareCanvasSurface,
   type CanvasSurface,
 } from '../../lib/canvas-compositor';
-import type { SessionStatus } from '../../types';
+import type { IdentityRefusal, SessionStatus } from '../../types';
+import { IdentityRefusalPanel } from './IdentityRefusalPanel';
 import { remoteCursor, type PointerImage } from '../../lib/remote-cursor';
 import { useDisplayPath } from '../../lib/display-path';
 import { reportNativeView, visibleView } from '../../lib/native-view';
@@ -28,6 +29,7 @@ interface MouseSurfaceBounds {
 }
 
 const liveDisplay = () => false;
+const noop = () => {};
 
 interface Props {
   /** The session shown here; the native layer draws it by id. */
@@ -46,6 +48,10 @@ interface Props {
   onRefreshDisplay?: () => void;
   status: SessionStatus;
   lastError?: string | null;
+  identityRefusal?: IdentityRefusal | null;
+  connectionId?: string;
+  connectionName?: string;
+  onConnectAgain?: () => void;
   reconnectAttempts?: number;
   maxReconnectAttempts?: number;
   surfaceWidth: number;
@@ -74,6 +80,10 @@ export function SessionCanvas({
   onRefreshDisplay,
   status,
   lastError,
+  identityRefusal = null,
+  connectionId,
+  connectionName,
+  onConnectAgain,
   reconnectAttempts = 0,
   maxReconnectAttempts = 5,
   surfaceWidth,
@@ -341,9 +351,9 @@ export function SessionCanvas({
     }
   }, [status]);
 
-  // Keyboard events — listen on window so keys work even if canvas loses focus
+  // Keyboard events — listen on window only while the canvas is mounted
   useEffect(() => {
-    if (inputBlocked) return;
+    if (inputBlocked || (status !== 'connected' && status !== 'reconnecting')) return;
     return subscribeCanvasKeyboard(window, document.getElementById('session-options-trigger'), onKeyDown, onKeyUp,
       { isPaused: isDisplayPaused, canvas: canvasRef.current });
   }, [onKeyDown, onKeyUp, status, inputBlocked, isDisplayPaused]);
@@ -460,6 +470,18 @@ export function SessionCanvas({
   }
 
   if (status === 'error' || status === 'disconnected') {
+    if (status === 'error' && identityRefusal) {
+      return (
+        <div className="flex flex-col items-center justify-center h-full bg-[var(--color-surface-0)] p-6">
+          <IdentityRefusalPanel
+            refusal={identityRefusal}
+            connectionId={connectionId ?? ''}
+            connectionName={connectionName || identityRefusal.endpoint}
+            onConnectAgain={onConnectAgain ?? noop}
+          />
+        </div>
+      );
+    }
     return (
       <div className="flex flex-col items-center justify-center h-full bg-[var(--color-surface-0)]">
         <div className="flex items-center justify-center w-16 h-16 rounded-2xl bg-[var(--color-surface-2)] mb-4">

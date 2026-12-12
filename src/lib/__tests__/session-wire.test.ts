@@ -154,4 +154,66 @@ describe('Rust session error wire integration', () => {
     expect(await getSessionInfo('missing')).toBeNull();
   });
 
+  it('passes security and identityRefusal from Rust SessionInfoWire through store into SessionCanvas', async () => {
+    const refusal = {
+      cause: 'unconfirmed' as const,
+      endpoint: 'selfsigned.example:3389',
+      kind: 'tls-spki' as const,
+      observedFingerprint: 'SHA256:wire-observed',
+    };
+    const refusedWire = {
+      ...wire,
+      status: { error: 'Server identity for selfsigned.example:3389 is not confirmed yet.' },
+      lastError: 'Server identity for selfsigned.example:3389 is not confirmed yet.',
+      security: null,
+      identityRefusal: refusal,
+    };
+    ipc.invoke.mockImplementation(async (command) =>
+      command === 'connect' ? refusedWire.id : command === 'list_sessions' ? [refusedWire] : refusedWire);
+
+    await connectSession('failed');
+    const refused = useSessionStore.getState().sessions.get(refusedWire.id)!;
+    expect(refused.status).toBe('error');
+    expect(refused.security).toBeNull();
+    expect(refused.identityRefusal).toEqual(refusal);
+
+    const noop = () => {};
+    const html = renderToStaticMarkup(createElement(SessionCanvas, {
+      status: refused.status,
+      lastError: refused.lastError,
+      identityRefusal: refused.identityRefusal,
+      connectionId: refused.connectionId,
+      connectionName: refused.connectionName,
+      onConnectAgain: noop,
+      surfaceWidth: refused.width,
+      surfaceHeight: refused.height,
+      subscribeToFrames: () => noop,
+      onKeyDown: noop,
+      onKeyUp: noop,
+      onMouseMove: noop,
+      onMouseDown: noop,
+      onMouseUp: noop,
+      onWheel: noop,
+    }));
+    expect(html).toContain('selfsigned.example:3389');
+    expect(html).toContain('SHA256:wire-observed');
+    expect(html).toContain('Review server identity');
+
+    // Restarting after confirmation clears the refusal and preserves the new security state.
+    const connectedWire = {
+      ...wire,
+      status: 'connected' as const,
+      lastError: null,
+      security: { mode: 'legacy' as const, identity: 'confirmed' as const },
+      identityRefusal: null,
+    };
+    ipc.invoke.mockImplementation(async (command) =>
+      command === 'connect' ? connectedWire.id : connectedWire);
+    await connectSession('failed', true);
+    const reconnected = useSessionStore.getState().sessions.get(connectedWire.id)!;
+    expect(reconnected.status).toBe('connected');
+    expect(reconnected.identityRefusal).toBeNull();
+    expect(reconnected.security).toEqual({ mode: 'legacy', identity: 'confirmed' });
+  });
+
 });

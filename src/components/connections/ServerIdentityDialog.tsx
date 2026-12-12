@@ -5,7 +5,17 @@ import { useToastStore } from '../../stores/toastStore';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 
-export function ServerIdentityDialog({ id, name, onClose }: { id: string; name: string; onClose: () => void }) {
+export function ServerIdentityDialog({
+  id,
+  name,
+  onClose,
+  onConfirmed,
+}: {
+  id: string;
+  name: string;
+  onClose: () => void;
+  onConfirmed?: () => void;
+}) {
   const [review, setReview] = useState<ServerIdentityReview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -43,6 +53,7 @@ export function ServerIdentityDialog({ id, name, onClose }: { id: string; name: 
     try {
       await confirmServerIdentity(review.selection);
       addToast({ message: `Server identity saved for ${review.endpoint}.`, type: 'success' });
+      onConfirmed?.();
       onClose();
     } catch (cause) {
       setSaving(false);

@@ -156,7 +156,31 @@ export interface SessionInfo {
   lastError?: string | null;
   /** What each of this connection's shared folders achieved, from protocol evidence. */
   folderShares?: FolderShareStatus[];
+  /** How the active session protects its connection (TLS or hardened Legacy). */
+  security?: SessionSecurity | null;
+  /** Why the connection attempt refused the server's identity. */
+  identityRefusal?: IdentityRefusal | null;
 }
+
+/** Mirrors `rdp::peer_identity::KeyKind`, serialized in kebab-case. */
+export type KeyKind = 'tls-spki' | 'legacy-rsa';
+
+/** Mirrors `rdp::peer_identity::IdentityRefusal`, tagged by `cause` in camelCase. */
+export type IdentityRefusal =
+  | { cause: 'unconfirmed'; endpoint: string; kind: KeyKind; observedFingerprint: string }
+  | {
+      cause: 'changed';
+      endpoint: string;
+      kind: KeyKind;
+      observedFingerprint: string | null;
+      confirmedFingerprint: string | null;
+    }
+  | { cause: 'storeUnreadable'; endpoint: string };
+
+/** Mirrors `rdp::session::SessionSecurity`, tagged by `mode` in camelCase. */
+export type SessionSecurity =
+  | { mode: 'tls' }
+  | { mode: 'legacy'; identity: 'confirmed' | 'unconfirmed' };
 
 /** Mirrors `rdp::folder_share::status::ShareStatus`. */
 export type FolderShareStatus = (

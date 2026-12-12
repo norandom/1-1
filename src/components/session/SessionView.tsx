@@ -4,6 +4,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { AlertTriangle } from 'lucide-react';
 import { useRdpSession } from '../../hooks/useRdpSession';
 import { useClipboard } from '../../hooks/useClipboard';
+import { useConnectAction } from '../../hooks/useConnectAction';
 import { useConnectionStore } from '../../stores/connectionStore';
 import { useSessionStore } from '../../stores/sessionStore';
 import { SessionCanvas } from './SessionCanvas';
@@ -37,6 +38,7 @@ export function SessionView() {
 function SessionContent() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const { connectById } = useConnectAction();
   const connections = useConnectionStore((s) => s.connections);
   const sessions = useSessionStore((s) => s.sessions);
   const setActive = useSessionStore((s) => s.setActive);
@@ -308,6 +310,11 @@ function SessionContent() {
   // Resolved through the session (D1): the route id never names the
   // connection directly once a session exists.
   const hostname = connectionInfo?.host ?? 'Unknown';
+  const refusalConnectionId = resolvedConnectionId ?? sessionResolution?.connectionId;
+  const refusalConnectionName = connectionInfo?.name || sessionResolution?.connectionName || hostname;
+  const handleConnectAgain = useCallback(() => {
+    if (refusalConnectionId) connectById(refusalConnectionId);
+  }, [refusalConnectionId, connectById]);
   const surfaceWidth = sessionResolution?.width
     ?? connectionInfo?.displayWidth
     ?? 1920;
@@ -332,6 +339,10 @@ function SessionContent() {
           isDisplayPaused={isDisplayPaused}
           inputBlocked={showDisconnectConfirm}
           lastError={sessionResolution?.lastError}
+          identityRefusal={sessionResolution?.identityRefusal}
+          connectionId={refusalConnectionId}
+          connectionName={refusalConnectionName}
+          onConnectAgain={handleConnectAgain}
           overlays={
             <>
               {/* Toolbar */}
