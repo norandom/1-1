@@ -79,7 +79,7 @@ export interface HostProfile {
   keyboardKeys: 'automatic' | 'physical';
   /** Super chords reach the remote as Ctrl chords; Super alone stays the Windows key. */
   superAsCtrl: boolean;
-  /** Automatic is TLS with NLA where offered; Legacy is RC4 for hosts that refuse both, without server authentication. */
+  /** Automatic is TLS with NLA where offered; Legacy is 128-bit RC4 for hosts that refuse both, with confirmable legacy RSA key pinning (no password is sent until the key is confirmed). */
   security: 'automatic' | 'legacy';
   /** Codecs offered at connect: Automatic (no H.264), H.264 AVC420 or AVC444 (need OpenH264), or RemoteFX without the graphics pipeline. */
   graphics: 'automatic' | 'avc420' | 'avc444' | 'remotefx';

@@ -160,7 +160,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Requirements: 6.3, 6.4_
 
 - [ ] 7. Validation
-- [ ] 7.1 Run the gates and remove what the change made stale
+- [x] 7.1 Run the gates and remove what the change made stale
   - All Rust tests with nextest and the doc tests, clippy with warnings denied, the format check, the frontend tests and the type check pass
   - No comment or log text still says that a desktop permits self-signed hosts or that the legacy host is simply "not authenticated"; a search of the log statements added by this specification finds no password
   - Done when every gate is green on this machine and the search results are recorded in the specification's validation notes

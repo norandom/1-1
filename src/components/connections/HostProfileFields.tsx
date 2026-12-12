@@ -93,7 +93,7 @@ export function HostProfileFields({ profile, fontSmoothing, onChange }: Props) {
       <label className="flex items-center justify-between gap-3 text-sm">Security
         <select className={selectClass} aria-describedby="security-help" value={profile.security} onChange={(e) => onChange({ ...profile, security: e.target.value as HostProfile['security'] }, fontSmoothing)}>
           <option value="automatic">Automatic (TLS, NLA)</option>
-          <option value="legacy">Legacy (RC4, host not verified)</option>
+          <option value="legacy">Legacy (128-bit RC4, weak encryption)</option>
         </select>
       </label>
       <p id="security-help" className="text-xs text-muted-foreground">{SECURITY_HELP}</p>
@@ -123,7 +123,7 @@ export function HostProfileFields({ profile, fontSmoothing, onChange }: Props) {
   </div>;
 }
 
-const SECURITY_HELP = 'Automatic encrypts with TLS and signs in with NLA where the host offers it. Legacy is for hosts that refuse both: RC4 encryption that is easy to break and no check that the host is the right one, so someone on the network path could read the session and the password. Use it only on a network you trust; shared folders stay off.';
+const SECURITY_HELP = "Automatic encrypts with TLS and signs in with NLA where the host offers it. Legacy is for hosts that refuse both: 128-bit RC4 encryption is weak, and no password is sent until you review and confirm the host's legacy key. Use it only on a network you trust; shared folders stay off.";
 
 /** Spec rdp-keyboard-layout, task 1.3. */
 function KeyboardFields({ profile, onChange }: { profile: HostProfile; onChange: (profile: HostProfile) => void }) {

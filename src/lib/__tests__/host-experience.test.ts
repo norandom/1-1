@@ -74,3 +74,14 @@ it('rates every Graphics value in the codec guide behind a (?) next to the selec
   expect(html).toContain('aria-label="What each codec is good for"');
   expect(html).toContain('for="host-graphics"');
 });
+
+it('describes hardened Legacy security accurately without claiming the host cannot be checked', () => {
+  const html = renderToStaticMarkup(createElement(HostProfileFields, { profile: { ...DEFAULT_HOST_PROFILE, security: 'legacy' }, fontSmoothing: false, onChange: () => {} }));
+  expect(html).toContain('value="automatic"');
+  expect(html).toContain('value="legacy"');
+  expect(html).toContain('128-bit RC4');
+  expect(html).toContain('no password is sent until you review and confirm');
+  expect(html).not.toMatch(/host not verified/i);
+  expect(html).not.toMatch(/not authenticated/i);
+  expect(html).not.toMatch(/no check that the host/i);
+});

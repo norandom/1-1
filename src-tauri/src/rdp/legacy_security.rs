@@ -14,11 +14,11 @@
 //!   the way out, and checked, decrypted and stripped of its security
 //!   header on the way in.
 //!
-//! This mode is weak by design of the protocol, not of this module: RC4, an
-//! MD5/SHA-1 MAC, and no authentication of the server (its key is not
-//! certified by anything a client can check), so a machine in the network
-//! path can read and change the session, the password included. It is used
-//! only for a host whose Security setting says Legacy.
+//! This mode is weak by design of the protocol, not of this module: 128-bit
+//! RC4 and an MD5/SHA-1 MAC, and the protocol carries no CA-verified server
+//! certificate. The server's RSA key can be reviewed and confirmed per host;
+//! without a confirmed key, no password is sent, and a different key ends the
+//! connection. It is used only for a host whose Security setting says Legacy.
 
 mod crypto;
 mod stream;

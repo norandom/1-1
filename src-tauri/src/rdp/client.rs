@@ -96,7 +96,7 @@ impl std::error::Error for RdpError {}
 /// The framed TLS stream type used after TLS upgrade.
 pub type TlsFramed = TokioFramed<ironrdp_tls::TlsStream<MeasuredStream<TcpStream>>>;
 
-/// The framed stream of a legacy-security session: RC4 over plain TCP
+/// The framed stream of a legacy-security session: 128-bit RC4 over plain TCP
 /// (`rdp/legacy_security.rs`).
 pub type LegacyFramed =
     TokioFramed<crate::rdp::legacy_security::LegacyStream<MeasuredStream<TcpStream>>>;
@@ -496,8 +496,8 @@ fn negotiation_failure_text(error: &connector::ConnectorError) -> String {
     );
     if refuses_tls {
         "This host accepts only legacy RDP security, without TLS or NLA. To connect anyway, set \
-         Security to Legacy in the host's settings: the encryption is weak and the host is not \
-         authenticated."
+         Security to Legacy in the host's settings: encryption is weak (128-bit RC4), and no \
+         password is sent until you review and confirm the host's legacy key."
             .to_owned()
     } else {
         format!("RDP negotiation begin failed: {error}")
@@ -1150,6 +1150,13 @@ mod tests {
         );
         let text = negotiation_failure_text(&refused);
         assert!(text.contains("Security to Legacy"), "{text}");
+        assert!(
+            !text.contains("not authenticated"),
+            "legacy guidance should describe key confirmation instead of calling the host simply not authenticated: {text}"
+        );
+        assert!(text.contains("128-bit RC4"), "{text}");
+        assert!(text.contains("no password is sent"), "{text}");
+        assert!(text.contains("review and confirm"), "{text}");
         let other = connector::ConnectorError::new(
             "negotiation failure",
             connector::ConnectorErrorKind::Negotiation(

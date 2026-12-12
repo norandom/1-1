@@ -3481,7 +3481,7 @@ enum DisconnectReason {
 /// Sequence — without network I/O.
 enum SessionTransport {
     Tls(Box<crate::rdp::client::TlsFramed>),
-    /// Standard RDP Security: RC4 over plain TCP (`rdp/legacy_security.rs`).
+    /// Standard RDP Security: 128-bit RC4 over plain TCP (`rdp/legacy_security.rs`).
     Legacy(Box<crate::rdp::client::LegacyFramed>),
     Local(Box<ironrdp_tokio::TokioFramed<tokio::io::DuplexStream>>),
 }

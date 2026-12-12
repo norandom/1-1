@@ -217,8 +217,9 @@ pub enum SecurityLayer {
     /// TLS, with NLA where the server offers it.
     #[default]
     Automatic,
-    /// Standard RDP Security (RC4) for hosts that refuse TLS and NLA. The
-    /// server is not authenticated; see `rdp/legacy_security.rs`.
+    /// Standard RDP Security (128-bit RC4) for hosts that refuse TLS and NLA.
+    /// The server's RSA key can be reviewed and confirmed per host; without a
+    /// confirmed key, no password is sent. See `rdp/legacy_security.rs`.
     Legacy,
 }
 
