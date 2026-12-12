@@ -74,3 +74,85 @@ it('shows the bar with the top toolbar for a host that chose it, and as a row ev
   expect(render('/session/session-id')).toContain('>Hide</span>');
   expect(render('/')).not.toContain('>Hide</span>');
 });
+
+it('shows legacy security status beside KeyboardStatus for an active legacy session and nothing for TLS or non-session routes', () => {
+  const decodeHtml = (html: string) => html.replaceAll('&#x27;', "'");
+  const base: SessionInfo = {
+    id: 'base',
+    connectionId: 'host-base',
+    connectionName: 'Host',
+    host: 'host.invalid',
+    status: 'connected',
+    fps: 0,
+    latency: 0,
+    bandwidth: 0,
+    width: 1280,
+    height: 720,
+    reconnectAttempts: 0,
+    maxReconnectAttempts: 5,
+    keyboard: { klid: 0x0409, short: 'US', name: 'US', source: 'detected', local: 'US' },
+  };
+  const confirmed: SessionInfo = {
+    ...base,
+    id: 'legacy-confirmed',
+    connectionId: 'host-confirmed',
+    security: { mode: 'legacy', identity: 'confirmed' },
+  };
+  const unconfirmed: SessionInfo = {
+    ...base,
+    id: 'legacy-unconfirmed',
+    connectionId: 'host-unconfirmed',
+    security: { mode: 'legacy', identity: 'unconfirmed' },
+  };
+  const tls: SessionInfo = {
+    ...base,
+    id: 'tls-session',
+    connectionId: 'host-tls',
+    security: { mode: 'tls' },
+  };
+  const disconnectedLegacy: SessionInfo = {
+    ...base,
+    id: 'legacy-reconnecting',
+    connectionId: 'host-reconnecting',
+    status: 'reconnecting',
+    security: { mode: 'legacy', identity: 'unconfirmed' },
+  };
+
+  useSessionStore.getInitialState().sessions = new Map([
+    [confirmed.id, confirmed],
+    [unconfirmed.id, unconfirmed],
+    [tls.id, tls],
+    [disconnectedLegacy.id, disconnectedLegacy],
+  ]);
+  useSessionStore.getInitialState().activeSessionId = confirmed.id;
+
+  const render = (path: string) =>
+    decodeHtml(
+      renderToStaticMarkup(
+        createElement(MemoryRouter, { initialEntries: [path] }, createElement(StatusBar)),
+      ),
+    );
+
+  const confirmedHtml = render('/session/legacy-confirmed');
+  expect(confirmedHtml).toContain('role="status"');
+  expect(confirmedHtml).toContain('Legacy security, weak encryption. Host identity confirmed.');
+  expect(confirmedHtml).toContain('aria-label="Keyboard layout: US, the local layout"');
+  expect(confirmedHtml.indexOf('Legacy security, weak encryption. Host identity confirmed.')).toBeLessThan(
+    confirmedHtml.indexOf('aria-label="Keyboard layout: US, the local layout"'),
+  );
+  expect(confirmedHtml).not.toContain('no password was sent');
+
+  useSessionStore.getInitialState().activeSessionId = unconfirmed.id;
+  const unconfirmedHtml = render('/session/legacy-unconfirmed');
+  expect(unconfirmedHtml).toContain(
+    "Legacy security, weak encryption. Host identity not confirmed: no password was sent. Review the host's identity to sign in automatically.",
+  );
+
+  // TLS, non-connected, and non-session routes show no legacy marker text.
+  useSessionStore.getInitialState().activeSessionId = confirmed.id;
+  for (const path of ['/session/tls-session', '/session/legacy-reconnecting', '/', '/settings', '/session/stale']) {
+    const html = render(path);
+    expect(html, path).not.toContain('Legacy security, weak encryption');
+    expect(html, path).not.toContain('Host identity');
+  }
+});

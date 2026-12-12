@@ -139,7 +139,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Boundary: IdentityRefusalPanel_
   - _Depends: 2.3_
   - _Requirements: 1.5, 1.9, 1.10, 2.9_
-- [ ] 6.2 Mark legacy sessions
+- [x] 6.2 Mark legacy sessions
   - A legacy session's tab carries a badge named "Legacy security: weak encryption"; the status bar states for the active legacy session whether the host's identity is confirmed and, if not, that no password was sent and how to change that
   - A TLS session shows neither
   - Done when the component tests show badge and both texts for a legacy session and nothing for a TLS session, and a test or the walk of 7.2 shows the badge in fullscreen and with the sidebar, toolbar and bottom bar hidden

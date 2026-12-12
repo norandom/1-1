@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Monitor, Plus, X } from 'lucide-react';
+import { Monitor, Plus, ShieldAlert, X } from 'lucide-react';
 import { useConnectionStore } from '../../stores/connectionStore';
 import { useLibraryStore } from '../../stores/libraryStore';
 import { useSessionStore } from '../../stores/sessionStore';
@@ -149,6 +149,11 @@ export function DocumentTabs() {
       <AnimatePresence mode="popLayout" initial={false}>
         {tabs.map((tab) => {
           const isActive = tab.tabId === activeTabId;
+          const session = sessions.get(tab.tabId);
+          const legacySecurity =
+            session?.status === 'connected' && session.security?.mode === 'legacy'
+              ? session.security
+              : null;
           return (
             <motion.div
               key={tab.tabId}
@@ -184,6 +189,20 @@ export function DocumentTabs() {
               )}
               <Monitor size={12} />
               <span>{tab.name}</span>
+              {legacySecurity && (
+                <span
+                  role="img"
+                  aria-label="Legacy security: weak encryption"
+                  title={
+                    legacySecurity.identity === 'confirmed'
+                      ? 'Legacy security, weak encryption. Host identity confirmed.'
+                      : "Legacy security, weak encryption. Host identity not confirmed: no password was sent. Review the host's identity to sign in automatically."
+                  }
+                  className="inline-flex shrink-0 items-center text-amber-700 dark:text-[var(--color-warning)]"
+                >
+                  <ShieldAlert size={12} aria-hidden="true" />
+                </span>
+              )}
               {/* Textual live status — never color-only (10.4). */}
               <span className="text-[10px] font-normal text-[var(--color-text-muted)]">
                 {tab.statusText}
