@@ -27,6 +27,7 @@ import {
 import { Separator } from '@/components/ui/separator';
 import { HostProfileFields } from './HostProfileFields';
 import { FolderShareSummary } from './FolderShareSummary';
+import { DEFAULT_ACCENT, accentOrDefault } from '../../lib/color-accent';
 import { normalizeHostProfile } from '../../lib/host-profile';
 
 interface Props {
@@ -35,7 +36,7 @@ interface Props {
 }
 
 const PRESET_COLORS = [
-  '#6366f1', '#ec4899', '#f59e0b', '#22c55e', '#06b6d4', '#f43f5e',
+  DEFAULT_ACCENT, '#ec4899', '#f59e0b', '#22c55e', '#06b6d4', '#f43f5e',
 ];
 
 const RESOLUTIONS = [
@@ -70,7 +71,7 @@ export function ConnectionForm({ connection, onClose }: Props) {
   const [username, setUsername] = useState(connection?.username ?? '');
   const [password, setPassword] = useState(connection?.password ?? '');
   const [domain, setDomain] = useState(connection?.domain ?? '');
-  const [colorAccent, setColorAccent] = useState(connection?.colorAccent || PRESET_COLORS[0]);
+  const [colorAccent, setColorAccent] = useState(() => accentOrDefault(connection?.colorAccent));
   const [tagsInput, setTagsInput] = useState(connection?.tags.join(', ') ?? '');
   const [fontSmoothing, setFontSmoothing] = useState(connection?.fontSmoothing ?? true);
   const [hostProfile, setHostProfile] = useState(() => normalizeHostProfile(connection?.hostProfile));

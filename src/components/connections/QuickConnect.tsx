@@ -5,6 +5,7 @@ import { useConnectionStore } from '../../stores/connectionStore';
 // Task 8.5 (Req 10.6): quick connect goes through the ONE shared
 // connect action, exactly like the tree and the dashboard.
 import { useConnectAction } from '../../hooks/useConnectAction';
+import { accentOrDefault, translucentAccent } from '../../lib/color-accent';
 import {
   CommandDialog,
   Command,
@@ -57,35 +58,39 @@ export function QuickConnect() {
             </div>
           </CommandEmpty>
           <CommandGroup heading="Connections">
-            {connections.map((conn) => (
-              <CommandItem
-                key={conn.id}
-                value={conn.id}
-                onSelect={() => handleConnect(conn.id)}
-                className="flex items-center justify-between"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div
-                    className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0"
-                    style={{ background: (conn.colorAccent || '#6366f1') + '22' }}
-                  >
-                    <Monitor className="size-3.5" style={{ color: conn.colorAccent || '#6366f1' }} />
+            {connections.map((conn) => {
+              const accent = accentOrDefault(conn.colorAccent);
+              const accentBackground = translucentAccent(conn.colorAccent);
+              return (
+                <CommandItem
+                  key={conn.id}
+                  value={conn.id}
+                  onSelect={() => handleConnect(conn.id)}
+                  className="flex items-center justify-between"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div
+                      className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0"
+                      style={accentBackground ? { background: accentBackground } : undefined}
+                    >
+                      <Monitor className="size-3.5" style={{ color: accent }} />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium truncate">
+                        {conn.name}
+                      </p>
+                      <p className="text-[11px] text-muted-foreground font-mono truncate">
+                        {conn.host}:{conn.port}
+                      </p>
+                    </div>
                   </div>
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium truncate">
-                      {conn.name}
-                    </p>
-                    <p className="text-[11px] text-muted-foreground font-mono truncate">
-                      {conn.host}:{conn.port}
-                    </p>
+                  <div className="flex items-center gap-1 text-muted-foreground">
+                    <span className="text-[10px] font-medium">Connect</span>
+                    <ArrowRight className="size-3" />
                   </div>
-                </div>
-                <div className="flex items-center gap-1 text-muted-foreground">
-                  <span className="text-[10px] font-medium">Connect</span>
-                  <ArrowRight className="size-3" />
-                </div>
-              </CommandItem>
-            ))}
+                </CommandItem>
+              );
+            })}
           </CommandGroup>
         </CommandList>
         {/* Footer hints */}

@@ -1,5 +1,6 @@
 import { Play, Clock } from 'lucide-react';
 import type { ConnectionConfig, NodeId } from '../../types';
+import { accentOrDefault } from '../../lib/color-accent';
 import type { DashboardCardModel } from '../../lib/dashboard-view';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -22,8 +23,6 @@ const STATUS_COLORS: Record<DashboardCardModel['status'], string> = {
   disconnected: 'var(--color-text-muted)',
 };
 
-const DEFAULT_ACCENT = '#6366f1';
-
 interface Props {
   card: DashboardCardModel;
   /** Full config when the connectionStore join hits (tags, port, …). */
@@ -43,7 +42,7 @@ export function DashboardCard({ card, detail, onConnect }: Props) {
       {/* Color accent strip */}
       <div
         className="h-[3px] w-full"
-        style={{ background: detail?.colorAccent || DEFAULT_ACCENT }}
+        style={{ background: accentOrDefault(detail?.colorAccent) }}
       />
 
       <div className="min-w-0 p-5">

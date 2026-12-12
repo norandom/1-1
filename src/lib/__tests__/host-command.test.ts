@@ -108,4 +108,93 @@ describe('host command line', () => {
       if (!parsed.ok) expect(parsed.error).toMatch(error);
     }
   });
+
+  it('writes and reads valid #rgb, #rrggbb, and #rrggbbaa accents in either case', () => {
+    const accepted = [
+      '#abc',
+      '#ABC',
+      '#aBc',
+      '#ff8800',
+      '#FF8800',
+      '#aB12cD',
+      '#11223344',
+      '#AABBCCDD',
+      '#12ab34EF',
+    ];
+    for (const accent of accepted) {
+      const command = hostCommand(host({ colorAccent: accent }), { windows: false });
+      expect(command, accent).toContain(`--color-accent '${accent}'`);
+      const parsed = parseHostCommand(splitCommand(command).slice(1));
+      expect(parsed.ok, accent).toBe(true);
+      if (parsed.ok) expect(parsed.value.input.colorAccent).toBe(accent);
+    }
+  });
+
+  it('omits --color-accent when writing a host with an invalid accent', () => {
+    const refused = [
+      'url(https://evil.example/x)',
+      'url(https://example.test/x)',
+      'red',
+      '#fff; background: url(x)',
+      'ff0000',
+      '#12',
+      '#1234',
+      '#12345',
+      '#1234567',
+      '#123456789',
+      '#zzzzzz',
+      '#gggggg',
+      ' #ff0000 ',
+      '#ff0000 ',
+      '',
+      '#',
+      '#ff0000\n',
+    ];
+    for (const bad of refused) {
+      for (const windows of [false, true]) {
+        const command = hostCommand(host({ colorAccent: bad }), { windows });
+        expect(command, `${windows ? 'win' : 'posix'} ${JSON.stringify(bad)}`).not.toContain('--color-accent');
+      }
+    }
+    expect(hostCommand(host({ colorAccent: null }), { windows: false })).not.toContain('--color-accent');
+  });
+
+  it('reads a command line with an invalid --color-accent as no accent without failing the host', () => {
+    const refused = [
+      'url(https://evil.example/x)',
+      'url(https://example.test/x)',
+      'red',
+      '#fff; background: url(x)',
+      'ff0000',
+      '#12',
+      '#1234',
+      '#12345',
+      '#1234567',
+      '#123456789',
+      '#zzzzzz',
+      '#gggggg',
+      ' #ff0000 ',
+      '#ff0000 ',
+      '',
+      '#',
+      '#ff0000\n',
+    ];
+    for (const bad of refused) {
+      const parsed = parseHostCommand([
+        'import',
+        '--name', 'Box',
+        '--host', 'box.lan',
+        '--port', '3390',
+        '--color-accent', bad,
+        '--tag', 'prod',
+      ]);
+      expect(parsed.ok, JSON.stringify(bad)).toBe(true);
+      if (!parsed.ok) continue;
+      expect(parsed.value.input.colorAccent, JSON.stringify(bad)).toBeNull();
+      expect(parsed.value.input.name).toBe('Box');
+      expect(parsed.value.input.host).toBe('box.lan');
+      expect(parsed.value.input.port).toBe(3390);
+      expect(parsed.value.input.tags).toEqual(['prod']);
+    }
+  });
 });

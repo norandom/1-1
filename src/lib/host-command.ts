@@ -1,4 +1,5 @@
 import type { ConnectionConfig, ConnectionInput, HostProfile } from '../types';
+import { isAccent } from './color-accent';
 import { DEFAULT_HOST_PROFILE, normalizeHostProfile } from './host-profile';
 
 /**
@@ -70,7 +71,7 @@ export function hostCommand(host: ConnectionConfig, options: HostCommandOptions)
     args.push(['display-width', String(host.displayWidth)], ['display-height', String(host.displayHeight)]);
   }
   args.push(['font-smoothing', String(host.fontSmoothing)]);
-  if (host.colorAccent) args.push(['color-accent', host.colorAccent]);
+  if (isAccent(host.colorAccent)) args.push(['color-accent', host.colorAccent]);
   for (const tag of host.tags) args.push(['tag', tag]);
   const profile = normalizeHostProfile(host.hostProfile);
   for (const key of Object.keys(PROFILE) as (keyof HostProfile)[]) {
@@ -176,7 +177,7 @@ export function parseHostCommand(args: readonly string[]): ParsedHostCommand {
         port: port as number,
         username: host.username ?? '',
         domain: host.domain ?? '',
-        colorAccent: host['color-accent'] ?? null,
+        colorAccent: isAccent(host['color-accent']) ? host['color-accent'] : null,
         tags,
         displayWidth: width,
         displayHeight: height,

@@ -131,7 +131,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Boundary: Window policy_
   - _Requirements: 3.1, 3.2, 3.4_
 
-- [ ] 6. The window's side
+- [x] 6. The window's side
 - [x] 6.1 Show a refused identity with review and connect again
   - The session's details in the window carry the security state and the refusal; the error view shows the address, what happened, the presented fingerprint and for a change the confirmed one
   - "Review server identity" opens the existing review for the host; after a confirmation the main action is "Connect again", which connects the host from the same view; for unreadable identities only the message and "Connect again" appear
@@ -152,7 +152,7 @@ Group 1 lays the shared types. Group 2 closes the high findings on the TLS sessi
   - _Boundary: Identity review_
   - _Depends: 3.5_
   - _Requirements: 2.4_
-- [ ] 6.4 (P) Apply the accent rule wherever the window shows or writes an accent
+- [x] 6.4 (P) Apply the accent rule wherever the window shows or writes an accent
   - One function decides whether a value is an accent; the dashboard card, the host form and quick connect show the default for anything else, and the translucent variant is derived only from a six-digit value
   - A host command line is written and read without an accent that fails the rule
   - Done when the frontend tests use the same accepted and refused values as the backend test and a bad stored accent renders the default
